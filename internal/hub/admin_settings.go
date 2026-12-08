@@ -1,0 +1,382 @@
+package hub
+
+import (
+	"errors"
+	"io"
+	"maps"
+	"net"
+	"net/http"
+	"slices"
+	"strings"
+	"time"
+
+	"unified2api/internal/buildinfo"
+)
+
+func (s *AdminServer) handleOverview(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	providers := s.buildProviderSummaries(r)
+	overall := "ok"
+	modelsSeen := make(map[string]struct{})
+
+	for _, summary := range providers {
+		if summary.Enabled && summary.Status != "ok" {
+			overall = "degraded"
+		}
+		if !summary.Enabled {
+			continue
+		}
+		if p, ok := s.registry.Get(summary.ID); ok {
+			if models, err := p.Models(r.Context()); err == nil {
+				for _, m := range models {
+					if m.ID != "" {
+						modelsSeen[m.ID] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+
+	maskedKeys := s.keys.ListMasked()
+	enabledKeys := 0
+	var totalRequests int64
+	for _, k := range maskedKeys {
+		if k.Enabled {
+			enabledKeys++
+		}
+		totalRequests += k.Usage.Requests
+	}
+
+	resp := hubOverviewResponse{
+		Version:       buildinfo.Version,
+		Status:        overall,
+		UptimeSeconds: max(int64(0), int64(time.Since(s.startedAt).Seconds())),
+		Listeners: listenerSummary{
+			GatewayListen: s.effective.GatewayListen,
+			WebUIListen:   s.effective.WebUIListen,
+			WebUIEnabled:  s.effective.WebUIEnabled,
+		},
+		APIKeys: apiKeysSummary{
+			Total:         len(maskedKeys),
+			Enabled:       enabledKeys,
+			TotalRequests: totalRequests,
+		},
+		ModelsTotal: len(modelsSeen),
+		Providers:   providers,
+	}
+	if snap, ok := s.updates.CachedSnapshot(); ok {
+		resp.Updates = &snap
+	}
+	writeAuthJSON(w, http.StatusOK, resp)
+}
+
+func (s *AdminServer) handleProviders(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeAuthJSON(w, http.StatusOK, map[string]any{
+		"providers": s.buildProviderSummaries(r),
+	})
+}
+
+func (s *AdminServer) buildProviderSummaries(r *http.Request) []providerSummaryView {
+	all := s.registry.All()
+	out := make([]providerSummaryView, 0, len(all))
+	for _, p := range all {
+		st := p.Status(r.Context())
+		mirrorActive := false
+		if entry, ok := s.store.ProviderEntry(p.ID()); ok && entry.Mirror != nil {
+			mirrorActive = entry.Mirror.Enabled
+		}
+		out = append(out, providerSummaryView{
+			ID:           st.ID,
+			Name:         st.Name,
+			Enabled:      st.Enabled,
+			Status:       st.Status,
+			ModelsCount:  st.ModelsCount,
+			MaxBodyBytes: st.MaxBodyBytes,
+			HasMirror:    st.HasMirror,
+			MirrorListen: st.MirrorListen,
+			MirrorActive: mirrorActive,
+			Capabilities: st.Capabilities,
+			Summary:      st.Summary,
+		})
+	}
+	return out
+}
+
+func (s *AdminServer) handleModels(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	snap := s.store.Snapshot()
+	ordered := orderedRegisteredProviders(s.registry, snap.Hub.Routing)
+
+	byID := make(map[string]*unifiedModelView)
+	order := make([]string, 0)
+	for _, p := range ordered {
+		if !p.Enabled() {
+			continue
+		}
+		models, err := p.Models(r.Context())
+		if err != nil {
+			continue
+		}
+		pid := string(p.ID())
+		for _, m := range models {
+			if m.ID == "" {
+				continue
+			}
+			item, exists := byID[m.ID]
+			if !exists {
+				item = &unifiedModelView{
+					ID:        m.ID,
+					Name:      m.Name,
+					OwnedBy:   m.OwnedBy,
+					Provider:  pid,
+					Providers: []string{pid},
+				}
+				byID[m.ID] = item
+				order = append(order, m.ID)
+				continue
+			}
+			if !slices.Contains(item.Providers, pid) {
+				item.Providers = append(item.Providers, pid)
+			}
+		}
+	}
+
+	out := make([]unifiedModelView, 0, len(order))
+	for _, id := range order {
+		out = append(out, *byID[id])
+	}
+	writeAuthJSON(w, http.StatusOK, map[string]any{"models": out})
+}
+
+func orderedRegisteredProviders(reg *Registry, routing RoutingConfig) []Provider {
+	seen := make(map[ProviderID]struct{})
+	out := make([]Provider, 0)
+	addID := func(id ProviderID) {
+		if id == "" {
+			return
+		}
+		if _, dup := seen[id]; dup {
+			return
+		}
+		if p, ok := reg.Get(id); ok {
+			seen[id] = struct{}{}
+			out = append(out, p)
+		}
+	}
+	for _, id := range routing.Priority {
+		addID(id)
+	}
+	addID(routing.DefaultProvider)
+	for _, p := range reg.All() {
+		addID(p.ID())
+	}
+	return out
+}
+
+func (s *AdminServer) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeAuthJSON(w, http.StatusOK, s.buildSettingsView())
+}
+
+func (s *AdminServer) handlePutSettings(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 256<<10))
+	if err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Could not read settings payload.")
+		return
+	}
+	var input struct {
+		GatewayListen   *string         `json:"gateway_listen"`
+		WebUIListen     *string         `json:"webui_listen"`
+		WebUIEnabled    *bool           `json:"webui_enabled"`
+		Routing         *RoutingConfig  `json:"routing"`
+		ProviderToggles map[string]bool `json:"provider_toggles"`
+	}
+	if err := decodeStrictObject(body, &input); err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+
+	for idStr := range input.ProviderToggles {
+		id := ProviderID(strings.TrimSpace(idStr))
+		if _, ok := s.registry.Get(id); !ok {
+			writeAuthError(w, http.StatusBadRequest, "unknown_provider", "Unknown provider in provider_toggles: "+idStr)
+			return
+		}
+	}
+
+	if input.GatewayListen != nil {
+		addr := strings.TrimSpace(*input.GatewayListen)
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			writeAuthError(w, http.StatusBadRequest, "invalid_listen_address", "gateway_listen must be host:port.")
+			return
+		}
+		*input.GatewayListen = addr
+	}
+	if input.WebUIListen != nil {
+		addr := strings.TrimSpace(*input.WebUIListen)
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			writeAuthError(w, http.StatusBadRequest, "invalid_listen_address", "webui_listen must be host:port.")
+			return
+		}
+		*input.WebUIListen = addr
+	}
+	if input.Routing != nil {
+		if err := s.validateRoutingUpdate(input.Routing); err != nil {
+			writeAuthError(w, http.StatusBadRequest, "invalid_routing", err.Error())
+			return
+		}
+	}
+
+	if input.GatewayListen != nil || input.WebUIListen != nil || input.WebUIEnabled != nil || input.Routing != nil {
+		_, err = s.store.UpdateHub(func(cfg *HubConfig) error {
+			if input.GatewayListen != nil {
+				cfg.GatewayListen = *input.GatewayListen
+			}
+			if input.WebUIListen != nil {
+				cfg.WebUIListen = *input.WebUIListen
+			}
+			if input.WebUIEnabled != nil {
+				cfg.WebUIEnabled = *input.WebUIEnabled
+			}
+			if input.Routing != nil {
+				cfg.Routing = cloneRouting(*input.Routing)
+			}
+			return nil
+		})
+		if err != nil {
+			writeAuthError(w, http.StatusBadRequest, "settings_rejected", err.Error())
+			return
+		}
+	}
+
+	for idStr, enabled := range input.ProviderToggles {
+		if err := s.store.SetProviderEnabled(ProviderID(strings.TrimSpace(idStr)), enabled); err != nil {
+			writeAuthError(w, http.StatusBadRequest, "provider_toggle_failed", err.Error())
+			return
+		}
+	}
+
+	s.store.RefreshRedactor(s.registry.AllSecrets()...)
+	writeAuthJSON(w, http.StatusOK, s.buildSettingsView())
+}
+
+func (s *AdminServer) validateRoutingUpdate(r *RoutingConfig) error {
+	r.DefaultProvider = ProviderID(strings.TrimSpace(string(r.DefaultProvider)))
+	if r.DefaultProvider != "" {
+		if _, ok := s.registry.Get(r.DefaultProvider); !ok {
+			return errors.New("default_provider does not match a registered provider")
+		}
+	}
+	cleanedPriority := make([]ProviderID, 0, len(r.Priority))
+	for _, id := range r.Priority {
+		trimmed := ProviderID(strings.TrimSpace(string(id)))
+		if trimmed == "" {
+			continue
+		}
+		if _, ok := s.registry.Get(trimmed); !ok {
+			return errors.New("priority contains unknown provider: " + string(trimmed))
+		}
+		if !slices.Contains(cleanedPriority, trimmed) {
+			cleanedPriority = append(cleanedPriority, trimmed)
+		}
+	}
+	r.Priority = cleanedPriority
+	if r.Rules == nil {
+		r.Rules = []RoutingRule{}
+	}
+	for i := range r.Rules {
+		r.Rules[i].Match = strings.TrimSpace(r.Rules[i].Match)
+		for j, id := range r.Rules[i].Providers {
+			trimmed := ProviderID(strings.TrimSpace(string(id)))
+			if _, ok := s.registry.Get(trimmed); !ok {
+				return errors.New("routing rule contains unknown provider: " + string(trimmed))
+			}
+			r.Rules[i].Providers[j] = trimmed
+		}
+	}
+	return nil
+}
+
+func cloneRouting(r RoutingConfig) RoutingConfig {
+	out := r
+	if out.Priority == nil {
+		out.Priority = []ProviderID{}
+	} else {
+		out.Priority = slices.Clone(out.Priority)
+	}
+	if out.Rules == nil {
+		out.Rules = []RoutingRule{}
+	} else {
+		out.Rules = slices.Clone(out.Rules)
+		for i := range out.Rules {
+			out.Rules[i].Providers = slices.Clone(out.Rules[i].Providers)
+		}
+	}
+	return out
+}
+
+func (s *AdminServer) buildSettingsView() hubSettingsView {
+	snap := s.store.Snapshot()
+	routing := cloneRouting(snap.Hub.Routing)
+
+	var restartFields []string
+	if snap.Hub.GatewayListen != s.effective.GatewayListen {
+		restartFields = append(restartFields, "hub.gateway_listen")
+	}
+	if snap.Hub.WebUIListen != s.effective.WebUIListen {
+		restartFields = append(restartFields, "hub.webui_listen")
+	}
+	if snap.Hub.WebUIEnabled != s.effective.WebUIEnabled {
+		restartFields = append(restartFields, "hub.webui_enabled")
+	}
+
+	allProviders := s.registry.All()
+	provViews := make([]providerSettingsSummary, 0, len(allProviders))
+	for _, p := range allProviders {
+		_, hasMirror := p.(MirrorProvider)
+		summary := providerSettingsSummary{
+			ID:        string(p.ID()),
+			Name:      p.Name(),
+			Enabled:   p.Enabled(),
+			HasMirror: hasMirror,
+		}
+		if hasMirror {
+			cur := s.currentMirrorConfig(p.ID())
+			if len(s.providerMirrorRestartFields(p.ID())) > 0 {
+				restartFields = append(restartFields, "providers."+string(p.ID())+".mirror")
+			}
+			summary.Mirror = &cur
+		}
+		provViews = append(provViews, summary)
+	}
+	if restartFields == nil {
+		restartFields = []string{}
+	}
+
+	return hubSettingsView{
+		GatewayListen: snap.Hub.GatewayListen,
+		WebUIListen:   snap.Hub.WebUIListen,
+		WebUIEnabled:  snap.Hub.WebUIEnabled,
+		DataDir:       snap.Hub.DataDir,
+		Routing:       routing,
+		Effective: EffectiveListeners{
+			GatewayListen: s.effective.GatewayListen,
+			WebUIListen:   s.effective.WebUIListen,
+			WebUIEnabled:  s.effective.WebUIEnabled,
+			Mirrors:       maps.Clone(s.effective.Mirrors),
+		},
+		RestartRequired: len(restartFields) > 0,
+		RestartFields:   restartFields,
+		Providers:       provViews,
+	}
+}
+
+func (s *AdminServer) handleReloadConfig(w http.ResponseWriter, _ *http.Request) {
+	if _, err := s.store.Reload(); err != nil {
+		writeAuthError(w, http.StatusBadRequest, "reload_failed", err.Error())
+		return
+	}
+	s.store.RefreshRedactor(s.registry.AllSecrets()...)
+	writeAuthJSON(w, http.StatusOK, s.buildSettingsView())
+}

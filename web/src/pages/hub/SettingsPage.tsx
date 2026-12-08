@@ -1,0 +1,488 @@
+import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { FolderOpen, Plus, RefreshCw, Save, ShieldCheck, Trash2 } from "lucide-react";
+import { apiRequest } from "../../lib/api";
+import { formatDateTime } from "../../lib/format";
+import { useI18n } from "../../i18n";
+import { useToast } from "../../components/Toast";
+import { Badge } from "../../components/Badge";
+import type { HubSettingsView, RoutingRule, SessionInfo } from "../../types/hub";
+
+export function HubSettingsPage({
+  session,
+  onAccountUpdated,
+}: {
+  session: SessionInfo;
+  onAccountUpdated: () => void;
+}) {
+  const { t, locale } = useI18n();
+  const { pushToast } = useToast();
+  const [settings, setSettings] = useState<HubSettingsView | null>(null);
+  const [gatewayListen, setGatewayListen] = useState("");
+  const [webuiListen, setWebuiListen] = useState("");
+  const [webuiEnabled, setWebuiEnabled] = useState(true);
+  const [defaultProvider, setDefaultProvider] = useState("");
+  const [priorityText, setPriorityText] = useState("");
+  const [crossFailover, setCrossFailover] = useState(false);
+  const [exposePrefixed, setExposePrefixed] = useState(false);
+  const [rules, setRules] = useState<RoutingRule[]>([]);
+  const [saving, setSaving] = useState(false);
+
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newUsername, setNewUsername] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [updatingAccount, setUpdatingAccount] = useState(false);
+
+  const syncFromView = (res: HubSettingsView) => {
+    setSettings(res);
+    setGatewayListen(res.gateway_listen);
+    setWebuiListen(res.webui_listen);
+    setWebuiEnabled(res.webui_enabled);
+    setDefaultProvider(res.routing.default_provider);
+    setPriorityText((res.routing.priority ?? []).join(", "));
+    setCrossFailover(res.routing.cross_failover);
+    setExposePrefixed(res.routing.expose_prefixed_models);
+    setRules(res.routing.rules ?? []);
+  };
+
+  const load = useCallback(async () => {
+    try {
+      const res = await apiRequest<HubSettingsView>("/api/hub/settings");
+      syncFromView(res);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") return;
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    }
+  }, [pushToast, t]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleSave = async (e: FormEvent) => {
+    e.preventDefault();
+    setSaving(true);
+    try {
+      const priority = priorityText
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      const res = await apiRequest<HubSettingsView>("/api/hub/settings", {
+        method: "PUT",
+        body: JSON.stringify({
+          gateway_listen: gatewayListen.trim(),
+          webui_listen: webuiListen.trim(),
+          webui_enabled: webuiEnabled,
+          routing: {
+            default_provider: defaultProvider.trim(),
+            priority,
+            rules: rules.filter((r) => r.match.trim() !== "" && r.providers.length > 0),
+            cross_failover: crossFailover,
+            expose_prefixed_models: exposePrefixed,
+          },
+        }),
+      });
+      syncFromView(res);
+      pushToast(t("hub.settings.saved"), "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleToggleProvider = async (id: string, enabled: boolean) => {
+    try {
+      const res = await apiRequest<HubSettingsView>("/api/hub/settings", {
+        method: "PUT",
+        body: JSON.stringify({ provider_toggles: { [id]: enabled } }),
+      });
+      syncFromView(res);
+      pushToast(t("hub.settings.saved"), "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    }
+  };
+
+  const handleReload = async () => {
+    try {
+      await apiRequest("/api/hub/config/reload", { method: "POST" });
+      await load();
+      pushToast(t("hub.settings.reloaded"), "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    }
+  };
+
+  const handleUpdateAccount = async (e: FormEvent) => {
+    e.preventDefault();
+    setUpdatingAccount(true);
+    try {
+      await apiRequest("/api/hub/account", {
+        method: "PUT",
+        body: JSON.stringify({
+          current_password: currentPassword,
+          username: newUsername.trim() || undefined,
+          new_password: newPassword || undefined,
+        }),
+      });
+      pushToast(t("hub.settings.accountUpdated"), "ok");
+      onAccountUpdated();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setUpdatingAccount(false);
+    }
+  };
+
+  const mirrorEntries = Object.entries(settings?.effective?.mirrors ?? {}).filter(([, addr]) => Boolean(addr));
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col gap-2.5">
+      <form id="hub-settings-form" onSubmit={handleSave} className="hidden" />
+
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+          <h1 className="text-base font-semibold text-[var(--text-1)]">{t("hub.settings.title")}</h1>
+          <p className="text-xs text-[var(--text-2)]">{t("hub.settings.subtitle")}</p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => void handleReload()}
+            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium hover:bg-[var(--surface-2)]"
+          >
+            <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <span>{t("hub.settings.reloadConfig")}</span>
+          </button>
+          <button
+            type="submit"
+            form="hub-settings-form"
+            disabled={saving}
+            className="btn-primary inline-flex items-center gap-1.5 px-3 py-1 text-xs font-medium disabled:opacity-60"
+          >
+            <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <span>{saving ? t("common.saving") : t("common.save")}</span>
+          </button>
+        </div>
+      </div>
+
+      {settings?.restart_required && (
+        <div className="shrink-0 rounded-[var(--r-md)] border border-[var(--warn)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn)]">
+          {t("hub.settings.restartNotice", settings.restart_fields.join(", "))}
+        </div>
+      )}
+
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+        <div className="flex flex-col gap-2.5 min-h-0 lg:overflow-y-auto pr-0.5">
+          <section className="panel-surface p-3 space-y-2.5">
+            <h2 className="text-sm font-semibold text-[var(--text-1)]">{t("hub.settings.listeners")}</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="block text-xs text-[var(--text-2)]">{t("hub.settings.gatewayListen")}</span>
+                <input
+                  type="text"
+                  form="hub-settings-form"
+                  value={gatewayListen}
+                  onChange={(e) => setGatewayListen(e.target.value)}
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs tabular-nums"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="block text-xs text-[var(--text-2)]">{t("hub.settings.webuiListen")}</span>
+                <input
+                  type="text"
+                  form="hub-settings-form"
+                  value={webuiListen}
+                  onChange={(e) => setWebuiListen(e.target.value)}
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs tabular-nums"
+                />
+              </label>
+            </div>
+            <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                form="hub-settings-form"
+                className="u-checkbox"
+                checked={webuiEnabled}
+                onChange={(e) => setWebuiEnabled(e.target.checked)}
+              />
+              <span>{t("hub.settings.webuiEnabled")}</span>
+            </label>
+
+            <div className="space-y-1.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-2.5 text-xs">
+              {settings?.effective && (
+                <div className="font-mono text-[var(--text-2)] tabular-nums">
+                  {t(
+                    "hub.settings.effectiveRuntime",
+                    settings.effective.gateway_listen,
+                    settings.effective.webui_listen,
+                  )}
+                </div>
+              )}
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[var(--text-2)]">
+                <FolderOpen className="h-3.5 w-3.5 text-[var(--text-3)] shrink-0" strokeWidth={1.75} />
+                <span className="text-[11px] font-medium text-[var(--text-3)]">
+                  {t("hub.settings.dataDir")}:
+                </span>
+                <code className="font-mono text-[11px] text-[var(--text-1)] break-all">
+                  {settings?.data_dir || "—"}
+                </code>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5 text-[var(--text-2)]">
+                <span className="text-[11px] font-medium text-[var(--text-3)]">
+                  {t("hub.settings.mirrorsRuntime")}:
+                </span>
+                {mirrorEntries.length === 0 ? (
+                  <span className="text-[11px] text-[var(--text-3)]">{t("common.none")}</span>
+                ) : (
+                  mirrorEntries.map(([pid, addr]) => (
+                    <Badge key={pid} tone="neutral">
+                      <span className="font-mono tabular-nums">
+                        {pid}: {addr}
+                      </span>
+                    </Badge>
+                  ))
+                )}
+              </div>
+            </div>
+          </section>
+
+          <section className="panel-surface p-3 space-y-2.5">
+            <h2 className="text-sm font-semibold text-[var(--text-1)]">
+              {t("hub.settings.providersToggle")}
+            </h2>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              {(settings?.providers ?? []).map((p) => (
+                <div key={p.id} className="panel-subtle flex items-center justify-between px-3 py-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-medium text-[var(--text-1)] truncate">{p.name}</div>
+                    <div className="font-mono text-[11px] text-[var(--text-3)]">{p.id}</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleToggleProvider(p.id, !p.enabled)}
+                    className={`rounded-[var(--r-md)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                      p.enabled
+                        ? "bg-[var(--ok-bg)] text-[var(--ok)]"
+                        : "bg-[var(--bg-subtle)] text-[var(--text-2)]"
+                    }`}
+                  >
+                    {p.enabled ? t("common.enabled") : t("common.disabled")}
+                  </button>
+                </div>
+              ))}
+            </div>
+          </section>
+
+          <section className="panel-surface p-3 space-y-2 flex-1">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <ShieldCheck className="h-4 w-4 text-[var(--ok)]" strokeWidth={1.75} />
+                <h2 className="text-sm font-semibold text-[var(--text-1)]">
+                  {t("hub.settings.sessionPolicy")}
+                </h2>
+              </div>
+              <Badge tone="ok">{session.username}</Badge>
+            </div>
+
+            <div className="panel-subtle p-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <span className="text-[var(--text-2)]">{t("hub.settings.sessionExpiresAt")}</span>
+              <span className="font-mono font-medium text-[var(--text-1)] tabular-nums">
+                {formatDateTime(session.expires_at, locale)}
+              </span>
+            </div>
+
+            <ul className="space-y-1.5 text-xs text-[var(--text-2)] list-disc pl-4">
+              <li>{t("hub.settings.sessionSecurityNote")}</li>
+              <li>{t("hub.settings.sessionTtlInfo")}</li>
+              <li>{t("hub.settings.passwordRevokeNote")}</li>
+            </ul>
+          </section>
+        </div>
+
+        <div className="flex flex-col gap-2.5 min-h-0">
+          <section className="panel-surface p-3 flex-1 min-h-0 flex flex-col gap-2.5 overflow-hidden">
+            <h2 className="shrink-0 text-sm font-semibold text-[var(--text-1)]">
+              {t("hub.settings.routing")}
+            </h2>
+            <div className="shrink-0 grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="block text-xs text-[var(--text-2)]">
+                  {t("hub.settings.defaultProvider")}
+                </span>
+                <select
+                  form="hub-settings-form"
+                  value={defaultProvider}
+                  onChange={(e) => setDefaultProvider(e.target.value)}
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+                >
+                  {(settings?.providers ?? []).map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.name} ({p.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="space-y-1">
+                <span className="block text-xs text-[var(--text-2)]">{t("hub.settings.priority")}</span>
+                <input
+                  type="text"
+                  form="hub-settings-form"
+                  value={priorityText}
+                  onChange={(e) => setPriorityText(e.target.value)}
+                  placeholder="claude, opencode"
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs"
+                />
+              </label>
+            </div>
+
+            <div className="shrink-0 flex flex-wrap gap-x-4 gap-y-1.5">
+              <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  form="hub-settings-form"
+                  className="u-checkbox"
+                  checked={crossFailover}
+                  onChange={(e) => setCrossFailover(e.target.checked)}
+                />
+                <span>{t("hub.settings.crossFailover")}</span>
+              </label>
+              <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+                <input
+                  type="checkbox"
+                  form="hub-settings-form"
+                  className="u-checkbox"
+                  checked={exposePrefixed}
+                  onChange={(e) => setExposePrefixed(e.target.checked)}
+                />
+                <span>{t("hub.settings.exposePrefixed")}</span>
+              </label>
+            </div>
+
+            <div className="flex-1 min-h-0 flex flex-col gap-1.5 pt-2 border-t border-[var(--border-1)]">
+              <div className="shrink-0 flex items-center justify-between">
+                <span className="text-xs font-medium text-[var(--text-1)]">{t("hub.settings.rules")}</span>
+                <button
+                  type="button"
+                  onClick={() => setRules((prev) => [...prev, { match: "", providers: [] }])}
+                  className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] px-2 py-0.5 text-xs font-medium hover:bg-[var(--surface-2)]"
+                >
+                  <Plus className="h-3 w-3" strokeWidth={1.75} />
+                  <span>{t("hub.settings.addRule")}</span>
+                </button>
+              </div>
+              {rules.length === 0 ? (
+                <div className="flex-1 flex items-center justify-center rounded-[var(--r-md)] border border-dashed border-[var(--border-2)] p-4 text-xs text-[var(--text-3)]">
+                  {t("hub.settings.noRules")}
+                </div>
+              ) : (
+                <div className="flex-1 min-h-0 overflow-y-auto space-y-1.5 pr-1">
+                  {rules.map((rule, idx) => (
+                    <div key={idx} className="grid grid-cols-[1fr_1.4fr_auto] gap-1.5 items-center">
+                      <input
+                        type="text"
+                        form="hub-settings-form"
+                        value={rule.match}
+                        placeholder={t("hub.settings.ruleMatch")}
+                        onChange={(e) =>
+                          setRules((prev) =>
+                            prev.map((r, i) => (i === idx ? { ...r, match: e.target.value } : r)),
+                          )
+                        }
+                        className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 font-mono text-xs"
+                      />
+                      <input
+                        type="text"
+                        form="hub-settings-form"
+                        value={rule.providers.join(", ")}
+                        placeholder={t("hub.settings.ruleProviders")}
+                        onChange={(e) =>
+                          setRules((prev) =>
+                            prev.map((r, i) =>
+                              i === idx
+                                ? {
+                                    ...r,
+                                    providers: e.target.value
+                                      .split(",")
+                                      .map((s) => s.trim())
+                                      .filter(Boolean),
+                                  }
+                                : r,
+                            ),
+                          )
+                        }
+                        className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 font-mono text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setRules((prev) => prev.filter((_, i) => i !== idx))}
+                        className="rounded-[var(--r-sm)] p-1 text-[var(--text-3)] hover:bg-[var(--bad-bg)] hover:text-[var(--bad)]"
+                        aria-label={t("common.delete")}
+                      >
+                        <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      </button>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </section>
+
+          <form onSubmit={handleUpdateAccount} className="shrink-0 panel-surface p-3 space-y-2.5">
+            <h2 className="text-sm font-semibold text-[var(--text-1)]">{t("hub.settings.accountTitle")}</h2>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+              <label className="space-y-1">
+                <span className="block text-xs text-[var(--text-2)]">
+                  {t("hub.settings.currentPassword")}
+                </span>
+                <input
+                  type="password"
+                  required
+                  value={currentPassword}
+                  onChange={(e) => setCurrentPassword(e.target.value)}
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="block text-xs text-[var(--text-2)]">
+                  {t("hub.settings.newUsername")}
+                </span>
+                <input
+                  type="text"
+                  value={newUsername}
+                  onChange={(e) => setNewUsername(e.target.value)}
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="block text-xs text-[var(--text-2)]">
+                  {t("hub.settings.newPassword")}
+                </span>
+                <input
+                  type="password"
+                  value={newPassword}
+                  onChange={(e) => setNewPassword(e.target.value)}
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+                />
+              </label>
+            </div>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-[11px] text-[var(--text-3)]">
+                {t("hub.settings.passwordRevokeNote")}
+              </span>
+              <button
+                type="submit"
+                disabled={updatingAccount}
+                className="btn-primary px-3 py-1.5 text-xs font-medium disabled:opacity-60"
+              >
+                {updatingAccount ? t("common.saving") : t("hub.settings.updateAccount")}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+}

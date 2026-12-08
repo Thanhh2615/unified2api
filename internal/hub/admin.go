@@ -1,0 +1,516 @@
+package hub
+
+import (
+	"encoding/json"
+	"errors"
+	"io"
+	"io/fs"
+	"log/slog"
+	"maps"
+	"mime"
+	"net"
+	"net/http"
+	"path"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"unified2api/internal/buildinfo"
+	"unified2api/web"
+)
+
+type EffectiveListeners struct {
+	GatewayListen string            `json:"gateway_listen"`
+	WebUIListen   string            `json:"webui_listen"`
+	WebUIEnabled  bool              `json:"webui_enabled"`
+	Mirrors       map[string]string `json:"mirrors"`
+}
+
+type AdminServerOptions struct {
+	Store     *ConfigStore
+	Registry  *Registry
+	Auth      *AuthManager
+	Keys      *KeyStore
+	Updates   *UpdateChecker
+	Mirror    *MirrorBroker
+	Gateway   http.Handler
+	Logger    *slog.Logger
+	Effective EffectiveListeners
+	StartedAt time.Time
+}
+
+type AdminServer struct {
+	store          *ConfigStore
+	registry       *Registry
+	auth           *AuthManager
+	keys           *KeyStore
+	updates        *UpdateChecker
+	mirror         *MirrorBroker
+	playground     *PlaygroundHandler
+	logger         *slog.Logger
+	startedAt      time.Time
+	effective      EffectiveListeners
+	startupMirrors map[ProviderID]MirrorConfig
+	providerAdmins map[ProviderID]http.Handler
+	handler        http.Handler
+}
+
+type listenerSummary struct {
+	GatewayListen string `json:"gateway_listen"`
+	WebUIListen   string `json:"webui_listen"`
+	WebUIEnabled  bool   `json:"webui_enabled"`
+}
+
+type sessionResponse struct {
+	Authenticated bool            `json:"authenticated"`
+	Username      string          `json:"username"`
+	CSRFToken     string          `json:"csrf_token"`
+	ExpiresAt     time.Time       `json:"expires_at"`
+	Version       string          `json:"version"`
+	Listeners     listenerSummary `json:"listeners"`
+}
+
+type providerSummaryView struct {
+	ID           ProviderID     `json:"id"`
+	Name         string         `json:"name"`
+	Enabled      bool           `json:"enabled"`
+	Status       string         `json:"status"`
+	ModelsCount  int            `json:"models_count"`
+	MaxBodyBytes int64          `json:"max_body_bytes"`
+	HasMirror    bool           `json:"has_mirror"`
+	MirrorListen string         `json:"mirror_listen,omitempty"`
+	MirrorActive bool           `json:"mirror_enabled,omitempty"`
+	Capabilities []string       `json:"capabilities,omitempty"`
+	Summary      map[string]any `json:"summary,omitempty"`
+}
+
+type unifiedModelView struct {
+	ID        string   `json:"id"`
+	Name      string   `json:"name,omitempty"`
+	OwnedBy   string   `json:"owned_by,omitempty"`
+	Provider  string   `json:"provider"`
+	Providers []string `json:"providers"`
+}
+
+type providerSettingsSummary struct {
+	ID        string        `json:"id"`
+	Name      string        `json:"name"`
+	Enabled   bool          `json:"enabled"`
+	HasMirror bool          `json:"has_mirror"`
+	Mirror    *MirrorConfig `json:"mirror,omitempty"`
+}
+
+type hubSettingsView struct {
+	GatewayListen   string                    `json:"gateway_listen"`
+	WebUIListen     string                    `json:"webui_listen"`
+	WebUIEnabled    bool                      `json:"webui_enabled"`
+	DataDir         string                    `json:"data_dir"`
+	Routing         RoutingConfig             `json:"routing"`
+	Effective       EffectiveListeners        `json:"effective"`
+	RestartRequired bool                      `json:"restart_required"`
+	RestartFields   []string                  `json:"restart_fields"`
+	Providers       []providerSettingsSummary `json:"providers"`
+}
+
+type hubOverviewResponse struct {
+	Version       string                   `json:"version"`
+	Status        string                   `json:"status"`
+	UptimeSeconds int64                    `json:"uptime_seconds"`
+	Listeners     listenerSummary          `json:"listeners"`
+	APIKeys       apiKeysSummary           `json:"api_keys"`
+	ModelsTotal   int                      `json:"models_total"`
+	Providers     []providerSummaryView    `json:"providers"`
+	Updates       *UpstreamUpdatesSnapshot `json:"updates,omitempty"`
+}
+
+type apiKeysSummary struct {
+	Total         int   `json:"total"`
+	Enabled       int   `json:"enabled"`
+	TotalRequests int64 `json:"total_requests"`
+}
+
+func NewAdminServer(opts AdminServerOptions) (*AdminServer, error) {
+	if opts.Store == nil {
+		return nil, errors.New("config store is required")
+	}
+	if opts.Registry == nil {
+		return nil, errors.New("provider registry is required")
+	}
+	if opts.Auth == nil {
+		return nil, errors.New("auth manager is required")
+	}
+	if opts.Keys == nil {
+		return nil, errors.New("key store is required")
+	}
+	if opts.Logger == nil {
+		opts.Logger = slog.Default()
+	}
+	if opts.Updates == nil {
+		opts.Updates = NewUpdateChecker(opts.Registry, nil)
+	}
+	if opts.Mirror == nil {
+		opts.Mirror = NewMirrorBroker(opts.Auth.VerifyAdminPassword)
+	}
+	if opts.Gateway == nil {
+		opts.Gateway = NewGatewayRouter(opts.Store, opts.Registry, opts.Keys, opts.Logger)
+	}
+	if opts.StartedAt.IsZero() {
+		opts.StartedAt = time.Now()
+	}
+
+	snap := opts.Store.Snapshot()
+	effective := opts.Effective
+	if strings.TrimSpace(effective.GatewayListen) == "" {
+		effective.GatewayListen = snap.Hub.GatewayListen
+	}
+	if strings.TrimSpace(effective.WebUIListen) == "" {
+		effective.WebUIListen = snap.Hub.WebUIListen
+	}
+	if effective.Mirrors == nil {
+		effective.Mirrors = make(map[string]string)
+	} else {
+		effective.Mirrors = maps.Clone(effective.Mirrors)
+	}
+
+	startupMirrors := make(map[ProviderID]MirrorConfig)
+	for _, mp := range opts.Registry.Mirrors() {
+		var m MirrorConfig
+		if entry, ok := opts.Store.ProviderEntry(mp.ID()); ok && entry.Mirror != nil {
+			m = *entry.Mirror
+		} else {
+			m = MirrorConfig{Listen: mp.MirrorListenAddr()}
+		}
+		if strings.TrimSpace(m.Listen) == "" {
+			m.Listen = mp.MirrorListenAddr()
+		}
+		if listen, ok := effective.Mirrors[string(mp.ID())]; ok && listen != "" {
+			m.Listen = listen
+		}
+		m.Listen = strings.TrimSpace(m.Listen)
+		startupMirrors[mp.ID()] = m
+	}
+
+	s := &AdminServer{
+		store:          opts.Store,
+		registry:       opts.Registry,
+		auth:           opts.Auth,
+		keys:           opts.Keys,
+		updates:        opts.Updates,
+		mirror:         opts.Mirror,
+		playground:     NewPlaygroundHandler(opts.Registry, opts.Gateway),
+		logger:         opts.Logger,
+		startedAt:      opts.StartedAt,
+		effective:      effective,
+		startupMirrors: startupMirrors,
+		providerAdmins: make(map[ProviderID]http.Handler),
+	}
+
+	deps := AdminDeps{
+		VerifyPassword: s.auth.VerifyAdminPassword,
+		IssueMirrorTicket: func(email string) (string, error) {
+			return s.mirror.IssueTicket(email)
+		},
+		MirrorLaunchURLs: s.mirrorLaunchURLs,
+	}
+	for _, p := range opts.Registry.All() {
+		id := string(p.ID())
+		s.providerAdmins[p.ID()] = http.StripPrefix("/api/providers/"+id, p.AdminHandler(deps))
+	}
+
+	s.handler = s.buildHandler()
+	return s, nil
+}
+
+func (s *AdminServer) Handler() http.Handler { return s.handler }
+
+// WebUIAllowedOrigins expands a WebUI listen address into HTTP origin candidates
+// suitable for frame-ancestors CSP policies on embedded mirror listeners.
+func WebUIAllowedOrigins(listenAddr string) []string {
+	return expandLoopbackOrigins(listenAddr, false)
+}
+
+func (s *AdminServer) buildHandler() http.Handler {
+	mux := http.NewServeMux()
+	withCSRF := func(next http.HandlerFunc) http.Handler {
+		return s.auth.RequireAuth(s.auth.RequireCSRF(next))
+	}
+	withAuth := func(next http.HandlerFunc) http.Handler {
+		return s.auth.RequireAuth(next)
+	}
+
+	mux.HandleFunc("POST /api/hub/auth/login", s.handleLogin)
+	mux.Handle("GET /api/hub/auth/session", withAuth(s.handleSession))
+	mux.Handle("POST /api/hub/auth/logout", withCSRF(s.auth.HandleLogout))
+	mux.Handle("PUT /api/hub/account", withCSRF(s.handleAccount))
+	mux.Handle("GET /api/hub/overview", withAuth(s.handleOverview))
+	mux.Handle("GET /api/hub/providers", withAuth(s.handleProviders))
+	mux.Handle("GET /api/hub/models", withAuth(s.handleModels))
+	mux.Handle("GET /api/hub/settings", withAuth(s.handleGetSettings))
+	mux.Handle("PUT /api/hub/settings", withCSRF(s.handlePutSettings))
+	mux.Handle("POST /api/hub/config/reload", withCSRF(s.handleReloadConfig))
+	mux.Handle("GET /api/hub/api-keys", withAuth(s.handleListKeys))
+	mux.Handle("POST /api/hub/api-keys", withCSRF(s.handleCreateKey))
+	mux.Handle("PATCH /api/hub/api-keys/{id}", withCSRF(s.handlePatchKey))
+	mux.Handle("DELETE /api/hub/api-keys/{id}", withCSRF(s.handleDeleteKey))
+	mux.Handle("POST /api/hub/playground/inference", withCSRF(s.playground.HandleInference))
+	mux.Handle("GET /api/hub/updates", withAuth(s.handleGetUpdates))
+	mux.Handle("POST /api/hub/updates/check", withCSRF(s.handleCheckUpdates))
+
+	mux.Handle("/api/providers/", s.auth.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			s.auth.RequireCSRF(http.HandlerFunc(s.handleProviderAdmin)).ServeHTTP(w, r)
+			return
+		}
+		s.handleProviderAdmin(w, r)
+	})))
+
+	mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
+		writeAuthError(w, http.StatusNotFound, "not_found", "API endpoint not found.")
+	})
+	mux.HandleFunc("/", s.handleStaticSPA)
+
+	return s.securityHeadersMiddleware(mux)
+}
+
+func (s *AdminServer) securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", s.buildCSP(r))
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set("Cross-Origin-Opener-Policy", "same-origin")
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *AdminServer) buildCSP(r *http.Request) string {
+	frameSrc := s.buildFrameSrc(r)
+	return "default-src 'self'; " +
+		"style-src 'self'; " +
+		"script-src 'self'; " +
+		"font-src 'self' data:; " +
+		"img-src 'self' data:; " +
+		"connect-src 'self'; " +
+		"frame-src " + frameSrc + "; " +
+		"base-uri 'self'; " +
+		"form-action 'self'; " +
+		"frame-ancestors 'none'"
+}
+
+func (s *AdminServer) buildFrameSrc(r *http.Request) string {
+	parts := []string{"'self'"}
+	seen := map[string]struct{}{"'self'": {}}
+	https := r != nil && requestHTTPS(r)
+
+	addListen := func(listen string) {
+		for _, rawOrigin := range expandLoopbackOrigins(listen, https) {
+			normalized, ok := sanitizeOrigin(rawOrigin)
+			if !ok {
+				continue
+			}
+			if _, dup := seen[normalized]; dup {
+				continue
+			}
+			seen[normalized] = struct{}{}
+			parts = append(parts, normalized)
+		}
+	}
+
+	for _, addr := range s.effective.Mirrors {
+		addListen(addr)
+	}
+	for _, mp := range s.registry.Mirrors() {
+		addListen(mp.MirrorListenAddr())
+	}
+	return strings.Join(parts, " ")
+}
+
+func (s *AdminServer) handleLogin(w http.ResponseWriter, r *http.Request) {
+	cw := newMemoryWriter()
+	s.auth.HandleLogin(cw, r)
+
+	for k, vals := range cw.header {
+		dst := w.Header()
+		dst[k] = slices.Clone(vals)
+	}
+	if cw.status != http.StatusOK {
+		w.WriteHeader(cw.status)
+		_, _ = w.Write(cw.buf.Bytes())
+		return
+	}
+
+	var base SessionInfo
+	if err := json.Unmarshal(cw.buf.Bytes(), &base); err != nil {
+		w.WriteHeader(cw.status)
+		_, _ = w.Write(cw.buf.Bytes())
+		return
+	}
+	writeAuthJSON(w, http.StatusOK, s.enrichSession(base))
+}
+
+func (s *AdminServer) handleSession(w http.ResponseWriter, r *http.Request) {
+	session, ok := s.auth.SessionFromRequest(r)
+	if !ok {
+		writeAuthError(w, http.StatusUnauthorized, "authentication_required", "Admin authentication is required.")
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeAuthJSON(w, http.StatusOK, s.enrichSession(session))
+}
+
+func (s *AdminServer) enrichSession(info SessionInfo) sessionResponse {
+	return sessionResponse{
+		Authenticated: true,
+		Username:      info.Username,
+		CSRFToken:     info.CSRFToken,
+		ExpiresAt:     info.ExpiresAt,
+		Version:       buildinfo.Version,
+		Listeners: listenerSummary{
+			GatewayListen: s.effective.GatewayListen,
+			WebUIListen:   s.effective.WebUIListen,
+			WebUIEnabled:  s.effective.WebUIEnabled,
+		},
+	}
+}
+
+func (s *AdminServer) handleAccount(w http.ResponseWriter, r *http.Request) {
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Could not read account payload.")
+		return
+	}
+	var input struct {
+		CurrentPassword string `json:"current_password"`
+		Username        string `json:"username"`
+		NewPassword     string `json:"new_password"`
+	}
+	if err := decodeStrictObject(body, &input); err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if input.CurrentPassword == "" {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Current password is required.")
+		return
+	}
+	newUsername := strings.TrimSpace(input.Username)
+	if newUsername == "" && input.NewPassword == "" {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Provide a new username or password.")
+		return
+	}
+	if input.NewPassword != "" && len(input.NewPassword) < 10 {
+		writeAuthError(w, http.StatusBadRequest, "weak_password", "New password must contain at least 10 characters.")
+		return
+	}
+	if !s.auth.VerifyAdminPassword(input.CurrentPassword) {
+		writeAuthError(w, http.StatusUnauthorized, "invalid_credentials", "Current password is incorrect.")
+		return
+	}
+
+	var updatedUser string
+	_, err = s.store.UpdateHub(func(cfg *HubConfig) error {
+		if newUsername != "" {
+			cfg.Auth.Username = newUsername
+		}
+		if input.NewPassword != "" {
+			cfg.Auth.Password = input.NewPassword
+		}
+		updatedUser = cfg.Auth.Username
+		return nil
+	})
+	if err != nil {
+		writeAuthError(w, http.StatusBadRequest, "account_update_failed", err.Error())
+		return
+	}
+
+	s.auth.InvalidateAll()
+	cookie := adminCookie(r, "", time.Unix(1, 0).UTC())
+	cookie.MaxAge = -1
+	http.SetCookie(w, cookie)
+	writeAuthJSON(w, http.StatusOK, map[string]any{
+		"updated":  true,
+		"username": updatedUser,
+	})
+}
+
+func (s *AdminServer) handleStaticSPA(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	cleanPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	if cleanPath == "" || cleanPath == "." {
+		cleanPath = "index.html"
+	}
+	if cleanPath == ".gitkeep" || strings.HasPrefix(cleanPath, "api/") {
+		http.NotFound(w, r)
+		return
+	}
+
+	if data, err := fs.ReadFile(web.Assets, cleanPath); err == nil {
+		writeEmbeddedAsset(w, r, cleanPath, data)
+		return
+	}
+	if strings.HasPrefix(cleanPath, "assets/") || strings.HasPrefix(cleanPath, "fonts/") {
+		http.NotFound(w, r)
+		return
+	}
+
+	indexData, err := fs.ReadFile(web.Assets, "index.html")
+	if err != nil {
+		http.NotFound(w, r)
+		return
+	}
+	writeEmbeddedAsset(w, r, "index.html", indexData)
+}
+
+func writeEmbeddedAsset(w http.ResponseWriter, r *http.Request, assetPath string, data []byte) {
+	ext := strings.ToLower(filepath.Ext(assetPath))
+	ct := mime.TypeByExtension(ext)
+	switch ext {
+	case ".html":
+		ct = "text/html; charset=utf-8"
+	case ".js", ".mjs":
+		ct = "application/javascript; charset=utf-8"
+	case ".css":
+		ct = "text/css; charset=utf-8"
+	case ".svg":
+		ct = "image/svg+xml"
+	case ".woff2":
+		ct = "font/woff2"
+	case ".json":
+		ct = "application/json; charset=utf-8"
+	}
+	if ct != "" {
+		w.Header().Set("Content-Type", ct)
+	}
+	if strings.HasPrefix(assetPath, "assets/") || strings.HasPrefix(assetPath, "fonts/") {
+		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+	} else {
+		w.Header().Set("Cache-Control", "no-store")
+	}
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(data)
+	}
+}
+
+func expandLoopbackOrigins(listenAddr string, https bool) []string {
+	host, port, err := net.SplitHostPort(strings.TrimSpace(listenAddr))
+	if err != nil || port == "" {
+		return nil
+	}
+	scheme := "http"
+	if https {
+		scheme = "https"
+	}
+	if host == "" || host == "0.0.0.0" || host == "::" || host == "127.0.0.1" || strings.EqualFold(host, "localhost") {
+		return []string{
+			scheme + "://127.0.0.1:" + port,
+			scheme + "://localhost:" + port,
+		}
+	}
+	return []string{scheme + "://" + net.JoinHostPort(host, port)}
+}

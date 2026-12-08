@@ -1,0 +1,35 @@
+{
+  // Copy to config.json and replace the bootstrap password before first launch.
+  "version": 1,
+  "hub": {
+    "gateway_listen": "127.0.0.1:8080",
+    "webui_listen": "127.0.0.1:8081",
+    "webui_enabled": false,
+    "data_dir": ".",
+    "routing": {
+      "default_provider": "",
+      "priority": ["opencode", "claude"],
+      "rules": [],
+      "cross_failover": false,
+      "expose_prefixed_models": true
+    },
+    "auth": {
+      "username": "admin",
+      "password": "change-this-admin-password",
+      "session_ttl_minutes": 720
+    },
+    "api_keys": []
+  },
+  // Each provider owns the schema inside its config object.
+  "providers": {
+    "opencode": {
+      "enabled": false,
+      "config": {}
+    },
+    "claude": {
+      "enabled": false,
+      "mirror": {"enabled": false, "listen": "127.0.0.1:8789", "legacy_api_enabled": false},
+      "config": {}
+    }
+  }
+}

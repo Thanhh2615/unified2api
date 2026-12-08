@@ -1,0 +1,32 @@
+services:
+  unified2api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        VERSION: ${UNIFIED2API_VERSION:-dev}
+    image: unified2api:local
+    container_name: unified2api
+    restart: unless-stopped
+    # Host ports are bound strictly to 127.0.0.1. Inside the container, listeners
+    # bind to 0.0.0.0 so Docker port forwarding can reach the gateway, WebUI,
+    # and optional Claude mirror while keeping external host interfaces closed.
+    command:
+      - "-gateway-listen"
+      - "0.0.0.0:8080"
+      - "-web-listen"
+      - "0.0.0.0:8081"
+      - "-mirror-listen"
+      - "0.0.0.0:8789"
+    ports:
+      - "127.0.0.1:8080:8080"
+      - "127.0.0.1:8081:8081"
+      - "127.0.0.1:8789:8789"
+    volumes:
+      - "./data:/data"
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
