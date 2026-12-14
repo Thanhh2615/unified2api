@@ -171,3 +171,80 @@ func TestFrameAncestorsMiddleware(t *testing.T) {
 		})
 	}
 }
+
+func TestMirrorLaunchURLsMatchesLoopbackHost(t *testing.T) {
+	srv := &AdminServer{
+		effective: EffectiveListeners{
+			Mirrors: map[string]string{
+				"claude": "127.0.0.1:8789",
+			},
+		},
+	}
+
+	cases := []struct {
+		name     string
+		reqHost  string
+		origin   string
+		wantHost string
+	}{
+		{
+			name:     "localhost webui keeps iframe same-site on localhost",
+			reqHost:  "localhost:8081",
+			wantHost: "http://localhost:8789/__hub_launch?ticket=tok-1",
+		},
+		{
+			name:     "127.0.0.1 webui stays on 127.0.0.1",
+			reqHost:  "127.0.0.1:8081",
+			wantHost: "http://127.0.0.1:8789/__hub_launch?ticket=tok-1",
+		},
+		{
+			name:     "vite dev proxy on 127.0.0.1 with localhost Origin stays on localhost",
+			reqHost:  "127.0.0.1:8081",
+			origin:   "http://localhost:5173",
+			wantHost: "http://localhost:8789/__hub_launch?ticket=tok-1",
+		},
+		{
+			name:     "non-loopback LAN host does not rewrite loopback listener",
+			reqHost:  "192.168.1.50:8081",
+			wantHost: "http://127.0.0.1:8789/__hub_launch?ticket=tok-1",
+		},
+		{
+			name:     "ipv6 loopback does not rewrite ipv4-only 127.0.0.1 listener",
+			reqHost:  "[::1]:8081",
+			wantHost: "http://127.0.0.1:8789/__hub_launch?ticket=tok-1",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "http://"+tc.reqHost+"/api/providers/claude/pool/launch", nil)
+			req.Host = tc.reqHost
+			if tc.origin != "" {
+				req.Header.Set("Origin", tc.origin)
+			}
+			embedded, direct := srv.mirrorLaunchURLs(req, "tok-1")
+			if embedded != tc.wantHost || direct != tc.wantHost {
+				t.Fatalf("mirrorLaunchURLs = (%q, %q), want %q", embedded, direct, tc.wantHost)
+			}
+		})
+	}
+}
+
+func TestMirrorLaunchURLsForGeminiProvider(t *testing.T) {
+	srv := &AdminServer{
+		effective: EffectiveListeners{
+			Mirrors: map[string]string{
+				"claude": "127.0.0.1:8789",
+				"gemini": "127.0.0.1:8790",
+			},
+		},
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "http://localhost:8081/api/providers/gemini/mirror/launch", nil)
+	req.Host = "localhost:8081"
+	embedded, direct := srv.mirrorLaunchURLsFor("gemini", req, "gem-tok-1")
+	want := "http://localhost:8790/__hub_launch?ticket=gem-tok-1"
+	if embedded != want || direct != want {
+		t.Fatalf("mirrorLaunchURLsFor(gemini) = (%q, %q), want %q", embedded, direct, want)
+	}
+}

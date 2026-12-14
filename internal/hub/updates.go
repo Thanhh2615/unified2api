@@ -26,29 +26,50 @@ const (
 // ErrUpdateCheckRateLimited is returned when manual update checks exceed 1 req / 5s.
 var ErrUpdateCheckRateLimited = errors.New("upstream update check rate limit exceeded; retry after 5 seconds")
 
+// UpdateService provides cached and on-demand update snapshots for either
+// dev upstream repositories or production GitHub Releases.
+type UpdateService interface {
+	Snapshot(ctx context.Context) UpstreamUpdatesSnapshot
+	CheckNow(ctx context.Context) (UpstreamUpdatesSnapshot, error)
+	CachedSnapshot() (UpstreamUpdatesSnapshot, bool)
+}
+
+// ReleaseAsset describes a downloadable artifact attached to a GitHub Release.
+type ReleaseAsset struct {
+	Name   string `json:"name"`
+	URL    string `json:"url"`
+	Size   int64  `json:"size"`
+	Digest string `json:"digest,omitempty"`
+}
+
 // UpstreamRepoUpdateItem mirrors UpstreamRepoStatus in web/src/types/hub.ts.
 type UpstreamRepoUpdateItem struct {
-	ProviderID          ProviderID `json:"provider_id"`
-	ProviderName        string     `json:"provider_name"`
-	Repo                string     `json:"repo"`
-	RepoURL             string     `json:"repo_url"`
-	ForkRepo            string     `json:"fork_repo,omitempty"`
-	Branch              string     `json:"branch"`
-	EmbeddedVersion     string     `json:"embedded_version"`
-	EmbeddedCommit      string     `json:"embedded_commit"`
-	EmbeddedForkCommit  string     `json:"embedded_fork_commit,omitempty"`
-	LatestVersion       string     `json:"latest_version,omitempty"`
-	LatestCommit        string     `json:"latest_commit,omitempty"`
-	LatestCommitDate    string     `json:"latest_commit_date,omitempty"`
-	LatestCommitMessage string     `json:"latest_commit_message,omitempty"`
-	ForkLatestCommit    string     `json:"fork_latest_commit,omitempty"`
-	ForkCompareURL      string     `json:"fork_compare_url,omitempty"`
-	UpdateAvailable     bool       `json:"update_available"`
-	CheckFailed         bool       `json:"check_failed"`
-	Error               string     `json:"error,omitempty"`
-	ReleaseURL          string     `json:"release_url,omitempty"`
-	CompareURL          string     `json:"compare_url,omitempty"`
-	CheckedAt           string     `json:"checked_at"`
+	ProviderID          ProviderID     `json:"provider_id"`
+	ProviderName        string         `json:"provider_name"`
+	Repo                string         `json:"repo"`
+	RepoURL             string         `json:"repo_url"`
+	ForkRepo            string         `json:"fork_repo,omitempty"`
+	Branch              string         `json:"branch"`
+	EmbeddedVersion     string         `json:"embedded_version"`
+	EmbeddedCommit      string         `json:"embedded_commit"`
+	EmbeddedForkCommit  string         `json:"embedded_fork_commit,omitempty"`
+	LatestVersion       string         `json:"latest_version,omitempty"`
+	LatestCommit        string         `json:"latest_commit,omitempty"`
+	LatestCommitDate    string         `json:"latest_commit_date,omitempty"`
+	LatestCommitMessage string         `json:"latest_commit_message,omitempty"`
+	ForkLatestCommit    string         `json:"fork_latest_commit,omitempty"`
+	ForkCompareURL      string         `json:"fork_compare_url,omitempty"`
+	UpdateAvailable     bool           `json:"update_available"`
+	CheckFailed         bool           `json:"check_failed"`
+	Error               string         `json:"error,omitempty"`
+	ReleaseURL          string         `json:"release_url,omitempty"`
+	CompareURL          string         `json:"compare_url,omitempty"`
+	CheckedAt           string         `json:"checked_at"`
+	ReleaseName         string         `json:"release_name,omitempty"`
+	ReleaseNotes        string         `json:"release_notes,omitempty"`
+	PublishedAt         string         `json:"published_at,omitempty"`
+	Assets              []ReleaseAsset `json:"assets,omitempty"`
+	ApplySupported      bool           `json:"apply_supported,omitempty"`
 }
 
 // UpstreamRepoStatus is an alias matching the TypeScript interface name.
@@ -56,6 +77,7 @@ type UpstreamRepoStatus = UpstreamRepoUpdateItem
 
 // UpstreamUpdatesSnapshot mirrors UpstreamUpdatesSnapshot in web/src/types/hub.ts.
 type UpstreamUpdatesSnapshot struct {
+	Channel   string                   `json:"channel,omitempty"`
 	CheckedAt string                   `json:"checked_at"`
 	AnyUpdate bool                     `json:"any_update"`
 	Items     []UpstreamRepoUpdateItem `json:"items"`
@@ -187,16 +209,21 @@ func (u *UpdateChecker) refresh(ctx context.Context) UpstreamUpdatesSnapshot {
 	now := u.now().UTC()
 	checkedAt := now.Format(time.RFC3339)
 	if u.registry == nil {
-		return UpstreamUpdatesSnapshot{CheckedAt: checkedAt, Items: []UpstreamRepoUpdateItem{}}
+		return UpstreamUpdatesSnapshot{
+			Channel:   string(ChannelDev),
+			CheckedAt: checkedAt,
+			Items:     []UpstreamRepoUpdateItem{},
+		}
 	}
 	repos := u.registry.UpstreamRepos()
+	dedup := newUpdateFetchCache()
 	items := make([]UpstreamRepoUpdateItem, len(repos))
 	var wg sync.WaitGroup
 	for i, meta := range repos {
 		wg.Add(1)
 		go func(idx int, m UpstreamRepoMeta) {
 			defer wg.Done()
-			items[idx] = u.checkOne(ctx, m, checkedAt)
+			items[idx] = u.checkOne(ctx, m, checkedAt, dedup)
 		}(i, meta)
 	}
 	wg.Wait()
@@ -209,13 +236,66 @@ func (u *UpdateChecker) refresh(ctx context.Context) UpstreamUpdatesSnapshot {
 		}
 	}
 	return UpstreamUpdatesSnapshot{
+		Channel:   string(ChannelDev),
 		CheckedAt: checkedAt,
 		AnyUpdate: anyUpdate,
 		Items:     items,
 	}
 }
 
-func (u *UpdateChecker) checkOne(ctx context.Context, meta UpstreamRepoMeta, checkedAt string) UpstreamRepoUpdateItem {
+type releaseFetchResult struct {
+	tag    string
+	relURL string
+	err    error
+}
+
+type rawVersionFetchResult struct {
+	ver string
+	err error
+}
+
+type commitFetchResult struct {
+	info commitHeadInfo
+	err  error
+}
+
+type flightEntry[T any] struct {
+	done chan struct{}
+	val  T
+}
+
+type updateFetchCache struct {
+	mu       sync.Mutex
+	releases map[string]*flightEntry[releaseFetchResult]
+	commits  map[string]*flightEntry[commitFetchResult]
+	rawVers  map[string]*flightEntry[rawVersionFetchResult]
+}
+
+func newUpdateFetchCache() *updateFetchCache {
+	return &updateFetchCache{
+		releases: make(map[string]*flightEntry[releaseFetchResult]),
+		commits:  make(map[string]*flightEntry[commitFetchResult]),
+		rawVers:  make(map[string]*flightEntry[rawVersionFetchResult]),
+	}
+}
+
+func doCachedFetch[T any](mu *sync.Mutex, m map[string]*flightEntry[T], key string, fn func() T) T {
+	mu.Lock()
+	if entry, ok := m[key]; ok {
+		mu.Unlock()
+		<-entry.done
+		return entry.val
+	}
+	entry := &flightEntry[T]{done: make(chan struct{})}
+	m[key] = entry
+	mu.Unlock()
+
+	defer close(entry.done)
+	entry.val = fn()
+	return entry.val
+}
+
+func (u *UpdateChecker) checkOne(ctx context.Context, meta UpstreamRepoMeta, checkedAt string, cache *updateFetchCache) UpstreamRepoUpdateItem {
 	branch := strings.TrimSpace(meta.Branch)
 	if branch == "" {
 		branch = "main"
@@ -236,7 +316,12 @@ func (u *UpdateChecker) checkOne(ctx context.Context, meta UpstreamRepoMeta, che
 	apiBase := u.resolveAPIBase(meta.RepoURL)
 	var errs []string
 
-	tag, relURL, relErr := u.fetchLatestRelease(ctx, meta.RepoURL, apiBase, meta.Repo)
+	relKey := strings.ToLower(strings.TrimSpace(meta.RepoURL)) + "\x00" + strings.ToLower(strings.Trim(meta.Repo, "/")) + "\x00" + apiBase
+	relRes := doCachedFetch(&cache.mu, cache.releases, relKey, func() releaseFetchResult {
+		t, uRL, err := u.fetchLatestRelease(ctx, meta.RepoURL, apiBase, meta.Repo)
+		return releaseFetchResult{tag: t, relURL: uRL, err: err}
+	})
+	tag, relURL, relErr := relRes.tag, relRes.relURL, relRes.err
 	if relErr != nil {
 		errs = append(errs, relErr.Error())
 	} else {
@@ -245,7 +330,11 @@ func (u *UpdateChecker) checkOne(ctx context.Context, meta UpstreamRepoMeta, che
 	}
 
 	if strings.TrimSpace(meta.RawVersionURL) != "" {
-		rawVer, rawErr := u.fetchRawVersion(ctx, meta.RawVersionURL)
+		rawRes := doCachedFetch(&cache.mu, cache.rawVers, strings.TrimSpace(meta.RawVersionURL), func() rawVersionFetchResult {
+			v, err := u.fetchRawVersion(ctx, meta.RawVersionURL)
+			return rawVersionFetchResult{ver: v, err: err}
+		})
+		rawVer, rawErr := rawRes.ver, rawRes.err
 		if rawErr != nil {
 			errs = append(errs, rawErr.Error())
 		} else if rawVer != "" {
@@ -259,7 +348,12 @@ func (u *UpdateChecker) checkOne(ctx context.Context, meta UpstreamRepoMeta, che
 	}
 
 	if strings.TrimSpace(meta.Repo) != "" && apiBase != "" {
-		commit, commitErr := u.fetchBranchHead(ctx, apiBase, meta.Repo, branch)
+		commitKey := strings.ToLower(apiBase) + "\x00" + strings.ToLower(strings.Trim(meta.Repo, "/")) + "\x00" + branch
+		commitRes := doCachedFetch(&cache.mu, cache.commits, commitKey, func() commitFetchResult {
+			c, err := u.fetchBranchHead(ctx, apiBase, meta.Repo, branch)
+			return commitFetchResult{info: c, err: err}
+		})
+		commit, commitErr := commitRes.info, commitRes.err
 		if commitErr != nil {
 			errs = append(errs, commitErr.Error())
 		} else {
@@ -273,7 +367,12 @@ func (u *UpdateChecker) checkOne(ctx context.Context, meta UpstreamRepoMeta, che
 	}
 
 	if strings.TrimSpace(meta.ForkRepo) != "" && apiBase != "" {
-		forkCommit, forkErr := u.fetchBranchHead(ctx, apiBase, meta.ForkRepo, branch)
+		forkKey := strings.ToLower(apiBase) + "\x00" + strings.ToLower(strings.Trim(meta.ForkRepo, "/")) + "\x00" + branch
+		forkRes := doCachedFetch(&cache.mu, cache.commits, forkKey, func() commitFetchResult {
+			c, err := u.fetchBranchHead(ctx, apiBase, meta.ForkRepo, branch)
+			return commitFetchResult{info: c, err: err}
+		})
+		forkCommit, forkErr := forkRes.info, forkRes.err
 		if forkErr != nil {
 			errs = append(errs, "fork: "+forkErr.Error())
 		} else {
@@ -600,5 +699,10 @@ func parseSemverTuple(v string) ([3]int, bool) {
 
 func cloneUpdatesSnapshot(s UpstreamUpdatesSnapshot) UpstreamUpdatesSnapshot {
 	s.Items = slices.Clone(s.Items)
+	for i := range s.Items {
+		if len(s.Items[i].Assets) > 0 {
+			s.Items[i].Assets = slices.Clone(s.Items[i].Assets)
+		}
+	}
 	return s
 }

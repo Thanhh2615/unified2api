@@ -48,14 +48,12 @@ func (s *AdminServer) handleOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := hubOverviewResponse{
-		Version:       buildinfo.Version,
-		Status:        overall,
-		UptimeSeconds: max(int64(0), int64(time.Since(s.startedAt).Seconds())),
-		Listeners: listenerSummary{
-			GatewayListen: s.effective.GatewayListen,
-			WebUIListen:   s.effective.WebUIListen,
-			WebUIEnabled:  s.effective.WebUIEnabled,
-		},
+		Version:          buildinfo.Version,
+		Channel:          string(s.channel),
+		Status:           overall,
+		UptimeSeconds:    max(int64(0), int64(time.Since(s.startedAt).Seconds())),
+		RestartSupported: s.onRestart != nil,
+		Listeners:        s.buildListenerSummary(),
 		APIKeys: apiKeysSummary{
 			Total:         len(maskedKeys),
 			Enabled:       enabledKeys,
@@ -186,11 +184,13 @@ func (s *AdminServer) handlePutSettings(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var input struct {
-		GatewayListen   *string         `json:"gateway_listen"`
-		WebUIListen     *string         `json:"webui_listen"`
-		WebUIEnabled    *bool           `json:"webui_enabled"`
-		Routing         *RoutingConfig  `json:"routing"`
-		ProviderToggles map[string]bool `json:"provider_toggles"`
+		GatewayListen    *string              `json:"gateway_listen"`
+		WebUIListen      *string              `json:"webui_listen"`
+		WebUIEnabled     *bool                `json:"webui_enabled"`
+		PublicGatewayURL *string              `json:"public_gateway_url"`
+		Routing          *RoutingConfig       `json:"routing"`
+		Search           *searchSettingsInput `json:"search"`
+		ProviderToggles  map[string]bool      `json:"provider_toggles"`
 	}
 	if err := decodeStrictObject(body, &input); err != nil {
 		writeAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -221,14 +221,36 @@ func (s *AdminServer) handlePutSettings(w http.ResponseWriter, r *http.Request) 
 		}
 		*input.WebUIListen = addr
 	}
+	if input.PublicGatewayURL != nil {
+		trimmed := strings.TrimSpace(*input.PublicGatewayURL)
+		if trimmed == "" {
+			*input.PublicGatewayURL = ""
+		} else {
+			normalized, ok := sanitizeOrigin(trimmed)
+			if !ok {
+				writeAuthError(w, http.StatusBadRequest, "invalid_public_gateway_url", "public_gateway_url must be an http(s) origin such as https://api.example.com.")
+				return
+			}
+			*input.PublicGatewayURL = normalized
+		}
+	}
 	if input.Routing != nil {
 		if err := s.validateRoutingUpdate(input.Routing); err != nil {
 			writeAuthError(w, http.StatusBadRequest, "invalid_routing", err.Error())
 			return
 		}
 	}
+	if input.Search != nil && input.Search.Order != nil {
+		order, err := normalizeSearchOrder(*input.Search.Order)
+		if err != nil {
+			writeAuthError(w, http.StatusBadRequest, "invalid_search", err.Error())
+			return
+		}
+		*input.Search.Order = order
+	}
 
-	if input.GatewayListen != nil || input.WebUIListen != nil || input.WebUIEnabled != nil || input.Routing != nil {
+	if input.GatewayListen != nil || input.WebUIListen != nil || input.WebUIEnabled != nil ||
+		input.PublicGatewayURL != nil || input.Routing != nil || input.Search != nil {
 		_, err = s.store.UpdateHub(func(cfg *HubConfig) error {
 			if input.GatewayListen != nil {
 				cfg.GatewayListen = *input.GatewayListen
@@ -239,8 +261,14 @@ func (s *AdminServer) handlePutSettings(w http.ResponseWriter, r *http.Request) 
 			if input.WebUIEnabled != nil {
 				cfg.WebUIEnabled = *input.WebUIEnabled
 			}
+			if input.PublicGatewayURL != nil {
+				cfg.PublicGatewayURL = *input.PublicGatewayURL
+			}
 			if input.Routing != nil {
 				cfg.Routing = cloneRouting(*input.Routing)
+			}
+			if input.Search != nil {
+				applySearchSettingsInput(&cfg.Search, input.Search)
 			}
 			return nil
 		})
@@ -257,8 +285,43 @@ func (s *AdminServer) handlePutSettings(w http.ResponseWriter, r *http.Request) 
 		}
 	}
 
-	s.store.RefreshRedactor(s.registry.AllSecrets()...)
+	s.refreshAllSecrets()
 	writeAuthJSON(w, http.StatusOK, s.buildSettingsView())
+}
+
+// searchSettingsInput is the writable half of the search settings contract;
+// absent fields stay untouched, and an empty key clears the stored credential.
+type searchSettingsInput struct {
+	Enabled    *bool     `json:"enabled"`
+	Order      *[]string `json:"order"`
+	TimeoutSec *int      `json:"timeout_sec"`
+	BraveKey   *string   `json:"brave_key"`
+	ExaKey     *string   `json:"exa_key"`
+	TavilyKey  *string   `json:"tavily_key"`
+}
+
+func applySearchSettingsInput(cfg *SearchConfig, input *searchSettingsInput) {
+	if input == nil || cfg == nil {
+		return
+	}
+	if input.Enabled != nil {
+		cfg.Enabled = *input.Enabled
+	}
+	if input.Order != nil {
+		cfg.Order = slices.Clone(*input.Order)
+	}
+	if input.TimeoutSec != nil {
+		cfg.TimeoutSec = *input.TimeoutSec
+	}
+	if input.BraveKey != nil {
+		cfg.BraveKey = strings.TrimSpace(*input.BraveKey)
+	}
+	if input.ExaKey != nil {
+		cfg.ExaKey = strings.TrimSpace(*input.ExaKey)
+	}
+	if input.TavilyKey != nil {
+		cfg.TavilyKey = strings.TrimSpace(*input.TavilyKey)
+	}
 }
 
 func (s *AdminServer) validateRoutingUpdate(r *RoutingConfig) error {
@@ -355,11 +418,20 @@ func (s *AdminServer) buildSettingsView() hubSettingsView {
 	}
 
 	return hubSettingsView{
-		GatewayListen: snap.Hub.GatewayListen,
-		WebUIListen:   snap.Hub.WebUIListen,
-		WebUIEnabled:  snap.Hub.WebUIEnabled,
-		DataDir:       snap.Hub.DataDir,
-		Routing:       routing,
+		GatewayListen:    snap.Hub.GatewayListen,
+		WebUIListen:      snap.Hub.WebUIListen,
+		WebUIEnabled:     snap.Hub.WebUIEnabled,
+		PublicGatewayURL: snap.Hub.PublicGatewayURL,
+		DataDir:          snap.Hub.DataDir,
+		Routing:          routing,
+		Search: searchSettingsView{
+			Enabled:      snap.Hub.Search.Enabled,
+			Order:        slices.Clone(snap.Hub.Search.Order),
+			TimeoutSec:   snap.Hub.Search.TimeoutSec,
+			HasBraveKey:  snap.Hub.Search.BraveKey != "",
+			HasExaKey:    snap.Hub.Search.ExaKey != "",
+			HasTavilyKey: snap.Hub.Search.TavilyKey != "",
+		},
 		Effective: EffectiveListeners{
 			GatewayListen: s.effective.GatewayListen,
 			WebUIListen:   s.effective.WebUIListen,
@@ -377,6 +449,6 @@ func (s *AdminServer) handleReloadConfig(w http.ResponseWriter, _ *http.Request)
 		writeAuthError(w, http.StatusBadRequest, "reload_failed", err.Error())
 		return
 	}
-	s.store.RefreshRedactor(s.registry.AllSecrets()...)
+	s.refreshAllSecrets()
 	writeAuthJSON(w, http.StatusOK, s.buildSettingsView())
 }

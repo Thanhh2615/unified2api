@@ -1,8 +1,11 @@
 package hub
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
@@ -14,6 +17,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"unified2api/internal/buildinfo"
@@ -28,16 +32,21 @@ type EffectiveListeners struct {
 }
 
 type AdminServerOptions struct {
-	Store     *ConfigStore
-	Registry  *Registry
-	Auth      *AuthManager
-	Keys      *KeyStore
-	Updates   *UpdateChecker
-	Mirror    *MirrorBroker
-	Gateway   http.Handler
-	Logger    *slog.Logger
-	Effective EffectiveListeners
-	StartedAt time.Time
+	Store          *ConfigStore
+	Registry       *Registry
+	Auth           *AuthManager
+	Keys           *KeyStore
+	Channel        ReleaseChannel
+	Updates        UpdateService
+	ReleaseApplier *ReleaseApplier
+	Mirror         *MirrorBroker
+	Tunnel         *TunnelService
+	Pool           PoolAdminBackend
+	Gateway        http.Handler
+	Logger         *slog.Logger
+	Effective      EffectiveListeners
+	StartedAt      time.Time
+	OnRestart      func()
 }
 
 type AdminServer struct {
@@ -45,11 +54,20 @@ type AdminServer struct {
 	registry       *Registry
 	auth           *AuthManager
 	keys           *KeyStore
-	updates        *UpdateChecker
+	channel        ReleaseChannel
+	updates        UpdateService
+	releaseApplier *ReleaseApplier
 	mirror         *MirrorBroker
+	tunnel         *TunnelService
+	pool           PoolAdminBackend
+	bridge         *BridgeBroker
+	localScanner   *LocalKeyScanner
 	playground     *PlaygroundHandler
 	logger         *slog.Logger
 	startedAt      time.Time
+	bootID         string
+	onRestart      func()
+	restarting     atomic.Bool
 	effective      EffectiveListeners
 	startupMirrors map[ProviderID]MirrorConfig
 	providerAdmins map[ProviderID]http.Handler
@@ -57,18 +75,22 @@ type AdminServer struct {
 }
 
 type listenerSummary struct {
-	GatewayListen string `json:"gateway_listen"`
-	WebUIListen   string `json:"webui_listen"`
-	WebUIEnabled  bool   `json:"webui_enabled"`
+	GatewayListen    string `json:"gateway_listen"`
+	WebUIListen      string `json:"webui_listen"`
+	WebUIEnabled     bool   `json:"webui_enabled"`
+	PublicGatewayURL string `json:"public_gateway_url,omitempty"`
+	ActiveTunnelURL  string `json:"active_tunnel_url,omitempty"`
 }
 
 type sessionResponse struct {
-	Authenticated bool            `json:"authenticated"`
-	Username      string          `json:"username"`
-	CSRFToken     string          `json:"csrf_token"`
-	ExpiresAt     time.Time       `json:"expires_at"`
-	Version       string          `json:"version"`
-	Listeners     listenerSummary `json:"listeners"`
+	Authenticated    bool            `json:"authenticated"`
+	Username         string          `json:"username"`
+	CSRFToken        string          `json:"csrf_token"`
+	ExpiresAt        time.Time       `json:"expires_at"`
+	Version          string          `json:"version"`
+	Channel          string          `json:"channel"`
+	RestartSupported bool            `json:"restart_supported"`
+	Listeners        listenerSummary `json:"listeners"`
 }
 
 type providerSummaryView struct {
@@ -102,26 +124,41 @@ type providerSettingsSummary struct {
 }
 
 type hubSettingsView struct {
-	GatewayListen   string                    `json:"gateway_listen"`
-	WebUIListen     string                    `json:"webui_listen"`
-	WebUIEnabled    bool                      `json:"webui_enabled"`
-	DataDir         string                    `json:"data_dir"`
-	Routing         RoutingConfig             `json:"routing"`
-	Effective       EffectiveListeners        `json:"effective"`
-	RestartRequired bool                      `json:"restart_required"`
-	RestartFields   []string                  `json:"restart_fields"`
-	Providers       []providerSettingsSummary `json:"providers"`
+	GatewayListen    string                    `json:"gateway_listen"`
+	WebUIListen      string                    `json:"webui_listen"`
+	WebUIEnabled     bool                      `json:"webui_enabled"`
+	PublicGatewayURL string                    `json:"public_gateway_url"`
+	DataDir          string                    `json:"data_dir"`
+	Routing          RoutingConfig             `json:"routing"`
+	Search           searchSettingsView        `json:"search"`
+	Effective        EffectiveListeners        `json:"effective"`
+	RestartRequired  bool                      `json:"restart_required"`
+	RestartFields    []string                  `json:"restart_fields"`
+	Providers        []providerSettingsSummary `json:"providers"`
+}
+
+// searchSettingsView exposes search configuration without echoing stored keys.
+// The UI only learns whether a vendor key is present and replaces it on demand.
+type searchSettingsView struct {
+	Enabled      bool     `json:"enabled"`
+	Order        []string `json:"order"`
+	TimeoutSec   int      `json:"timeout_sec"`
+	HasBraveKey  bool     `json:"has_brave_key"`
+	HasExaKey    bool     `json:"has_exa_key"`
+	HasTavilyKey bool     `json:"has_tavily_key"`
 }
 
 type hubOverviewResponse struct {
-	Version       string                   `json:"version"`
-	Status        string                   `json:"status"`
-	UptimeSeconds int64                    `json:"uptime_seconds"`
-	Listeners     listenerSummary          `json:"listeners"`
-	APIKeys       apiKeysSummary           `json:"api_keys"`
-	ModelsTotal   int                      `json:"models_total"`
-	Providers     []providerSummaryView    `json:"providers"`
-	Updates       *UpstreamUpdatesSnapshot `json:"updates,omitempty"`
+	Version          string                   `json:"version"`
+	Channel          string                   `json:"channel"`
+	Status           string                   `json:"status"`
+	UptimeSeconds    int64                    `json:"uptime_seconds"`
+	RestartSupported bool                     `json:"restart_supported"`
+	Listeners        listenerSummary          `json:"listeners"`
+	APIKeys          apiKeysSummary           `json:"api_keys"`
+	ModelsTotal      int                      `json:"models_total"`
+	Providers        []providerSummaryView    `json:"providers"`
+	Updates          *UpstreamUpdatesSnapshot `json:"updates,omitempty"`
 }
 
 type apiKeysSummary struct {
@@ -146,8 +183,28 @@ func NewAdminServer(opts AdminServerOptions) (*AdminServer, error) {
 	if opts.Logger == nil {
 		opts.Logger = slog.Default()
 	}
+	channel := opts.Channel
+	if channel == "" {
+		if _, isRelease := opts.Updates.(*ReleaseUpdateChecker); isRelease {
+			channel = ChannelProduction
+		} else {
+			channel = ChannelDev
+		}
+	}
 	if opts.Updates == nil {
-		opts.Updates = NewUpdateChecker(opts.Registry, nil)
+		opts.Updates = NewUpdateService(opts.Registry, channel, ReleaseUpdateOptions{
+			Repo:           DefaultReleaseRepo,
+			CurrentVersion: buildinfo.Version,
+		})
+	}
+	applier := opts.ReleaseApplier
+	if applier == nil && channel == ChannelProduction {
+		if rc, ok := opts.Updates.(*ReleaseUpdateChecker); ok {
+			applier = NewReleaseApplier(ReleaseApplierOptions{
+				Checker: rc,
+				DataDir: opts.Store.DataDir(),
+			})
+		}
 	}
 	if opts.Mirror == nil {
 		opts.Mirror = NewMirrorBroker(opts.Auth.VerifyAdminPassword)
@@ -196,26 +253,49 @@ func NewAdminServer(opts AdminServerOptions) (*AdminServer, error) {
 		registry:       opts.Registry,
 		auth:           opts.Auth,
 		keys:           opts.Keys,
+		channel:        channel,
 		updates:        opts.Updates,
+		releaseApplier: applier,
 		mirror:         opts.Mirror,
+		pool:           opts.Pool,
+		bridge:         NewBridgeBroker(opts.Store.DataDir(), nil),
+		localScanner:   NewLocalKeyScanner(),
 		playground:     NewPlaygroundHandler(opts.Registry, opts.Gateway),
 		logger:         opts.Logger,
 		startedAt:      opts.StartedAt,
+		bootID:         newAdminBootID(),
+		onRestart:      opts.OnRestart,
 		effective:      effective,
 		startupMirrors: startupMirrors,
 		providerAdmins: make(map[ProviderID]http.Handler),
 	}
 
-	deps := AdminDeps{
-		VerifyPassword: s.auth.VerifyAdminPassword,
-		IssueMirrorTicket: func(email string) (string, error) {
-			return s.mirror.IssueTicket(email)
-		},
-		MirrorLaunchURLs: s.mirrorLaunchURLs,
+	if opts.Tunnel != nil {
+		s.tunnel = opts.Tunnel
+	} else {
+		s.tunnel = NewTunnelService(opts.Store, opts.Keys, effective.GatewayListen, nil, opts.Logger)
 	}
+
 	for _, p := range opts.Registry.All() {
-		id := string(p.ID())
-		s.providerAdmins[p.ID()] = http.StripPrefix("/api/providers/"+id, p.AdminHandler(deps))
+		providerID := p.ID()
+		id := string(providerID)
+		deps := AdminDeps{
+			VerifyPassword: s.auth.VerifyAdminPassword,
+			IssueMirrorTicket: func(target string) (string, error) {
+				return s.mirror.IssueTicket(target)
+			},
+			MirrorLaunchURLs: func(r *http.Request, ticket string) (string, string) {
+				return s.mirrorLaunchURLsFor(providerID, r, ticket)
+			},
+			MirrorListening: func() bool {
+				_, active := s.effective.Mirrors[id]
+				return active
+			},
+			RefreshSecrets: func() {
+				s.refreshAllSecrets()
+			},
+		}
+		s.providerAdmins[providerID] = http.StripPrefix("/api/providers/"+id, p.AdminHandler(deps))
 	}
 
 	s.handler = s.buildHandler()
@@ -248,14 +328,45 @@ func (s *AdminServer) buildHandler() http.Handler {
 	mux.Handle("GET /api/hub/models", withAuth(s.handleModels))
 	mux.Handle("GET /api/hub/settings", withAuth(s.handleGetSettings))
 	mux.Handle("PUT /api/hub/settings", withCSRF(s.handlePutSettings))
-	mux.Handle("POST /api/hub/config/reload", withCSRF(s.handleReloadConfig))
+	mux.Handle("POST /api/hub/config/reload", withCSRF(s.handleReloadConfigWithPool))
+	mux.Handle("POST /api/hub/restart", withCSRF(s.handleRestart))
+	mux.Handle("GET /api/hub/pool/proxies", withAuth(s.handleGetPoolProxies))
+	mux.Handle("PUT /api/hub/pool/proxies", withCSRF(s.handlePutPoolProxies))
+	mux.Handle("POST /api/hub/pool/proxies/probe", withCSRF(s.handleProbePoolProxies))
+	mux.Handle("POST /api/hub/pool/proxies/assign", withCSRF(s.handleAssignPoolProxies))
+	mux.Handle("GET /api/hub/pool/cooldowns", withAuth(s.handleGetPoolCooldowns))
+	mux.Handle("POST /api/hub/pool/cooldowns/clear", withCSRF(s.handleClearPoolCooldowns))
+	mux.Handle("GET /api/hub/pool/resilience", withAuth(s.handleGetPoolResilience))
+	mux.Handle("PUT /api/hub/pool/resilience", withCSRF(s.handlePutPoolResilience))
 	mux.Handle("GET /api/hub/api-keys", withAuth(s.handleListKeys))
 	mux.Handle("POST /api/hub/api-keys", withCSRF(s.handleCreateKey))
 	mux.Handle("PATCH /api/hub/api-keys/{id}", withCSRF(s.handlePatchKey))
 	mux.Handle("DELETE /api/hub/api-keys/{id}", withCSRF(s.handleDeleteKey))
 	mux.Handle("POST /api/hub/playground/inference", withCSRF(s.playground.HandleInference))
+	mux.HandleFunc("GET /api/hub/healthz", s.handleAdminHealthz)
 	mux.Handle("GET /api/hub/updates", withAuth(s.handleGetUpdates))
 	mux.Handle("POST /api/hub/updates/check", withCSRF(s.handleCheckUpdates))
+	mux.Handle("POST /api/hub/updates/apply", withCSRF(s.handleApplyUpdate))
+
+	// Gateway publishing: the tunnel controls exist on the WebUI listener only.
+	mux.Handle("GET /api/hub/tunnel", withAuth(s.handleGetTunnel))
+	mux.Handle("PUT /api/hub/tunnel/config", withCSRF(s.handlePutTunnelConfig))
+	mux.Handle("POST /api/hub/tunnel/start", withCSRF(s.handleStartTunnel))
+	mux.Handle("POST /api/hub/tunnel/stop", withCSRF(s.handleStopTunnel))
+
+	// Local browser extension bridge & safe local key auto-scan.
+	mux.Handle("GET /api/hub/bridge/status", withAuth(s.handleBridgeStatus))
+	mux.Handle("POST /api/hub/bridge/pair-code", withCSRF(s.handleBridgeCreatePairCode))
+	mux.Handle("POST /api/hub/bridge/disconnect", withCSRF(s.handleBridgeDisconnect))
+	mux.Handle("POST /api/hub/bridge/scan-local", withCSRF(s.handleBridgeScanLocal))
+	mux.HandleFunc("OPTIONS /api/hub/bridge/health", s.handleBridgePreflight)
+	mux.HandleFunc("GET /api/hub/bridge/health", s.handleBridgeHealth)
+	mux.HandleFunc("OPTIONS /api/hub/bridge/pair", s.handleBridgePreflight)
+	mux.HandleFunc("POST /api/hub/bridge/pair", s.handleBridgePair)
+	mux.HandleFunc("OPTIONS /api/hub/bridge/revoke", s.handleBridgePreflight)
+	mux.HandleFunc("POST /api/hub/bridge/revoke", s.handleBridgeRevoke)
+	mux.HandleFunc("OPTIONS /api/hub/bridge/sync", s.handleBridgePreflight)
+	mux.HandleFunc("POST /api/hub/bridge/sync", s.handleBridgeSync)
 
 	mux.Handle("/api/providers/", s.auth.RequireAuth(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -362,16 +473,34 @@ func (s *AdminServer) handleSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *AdminServer) enrichSession(info SessionInfo) sessionResponse {
 	return sessionResponse{
-		Authenticated: true,
-		Username:      info.Username,
-		CSRFToken:     info.CSRFToken,
-		ExpiresAt:     info.ExpiresAt,
-		Version:       buildinfo.Version,
-		Listeners: listenerSummary{
-			GatewayListen: s.effective.GatewayListen,
-			WebUIListen:   s.effective.WebUIListen,
-			WebUIEnabled:  s.effective.WebUIEnabled,
-		},
+		Authenticated:    true,
+		Username:         info.Username,
+		CSRFToken:        info.CSRFToken,
+		ExpiresAt:        info.ExpiresAt,
+		Version:          buildinfo.Version,
+		Channel:          string(s.channel),
+		RestartSupported: s.onRestart != nil,
+		Listeners:        s.buildListenerSummary(),
+	}
+}
+
+func newAdminBootID() string {
+	var raw [16]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		return fmt.Sprintf("boot-%d", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(raw[:])
+}
+
+// buildListenerSummary renders the single listener view shared by login, session
+// and overview so the WebUI always sees one consistent gateway origin.
+func (s *AdminServer) buildListenerSummary() listenerSummary {
+	return listenerSummary{
+		GatewayListen:    s.effective.GatewayListen,
+		WebUIListen:      s.effective.WebUIListen,
+		WebUIEnabled:     s.effective.WebUIEnabled,
+		PublicGatewayURL: strings.TrimSpace(s.store.Snapshot().Hub.PublicGatewayURL),
+		ActiveTunnelURL:  s.tunnel.ActivePublicURL(),
 	}
 }
 

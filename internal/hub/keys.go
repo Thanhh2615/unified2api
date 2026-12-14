@@ -24,21 +24,21 @@ type APIKeyUsage struct {
 }
 
 type APIKeyView struct {
-	ID             string                        `json:"id"`
-	Name           string                        `json:"name"`
-	MaskedKey      string                        `json:"masked_key"`
-	Scopes         []string                      `json:"scopes"`
+	ID             string                          `json:"id"`
+	Name           string                          `json:"name"`
+	MaskedKey      string                          `json:"masked_key"`
+	Scopes         []string                        `json:"scopes"`
 	ProviderScopes map[ProviderID]ProviderKeyScope `json:"provider_scopes,omitempty"`
-	Enabled        bool                          `json:"enabled"`
-	CreatedAt      string                        `json:"created_at"`
-	Usage          APIKeyUsage                   `json:"usage"`
+	Enabled        bool                            `json:"enabled"`
+	CreatedAt      string                          `json:"created_at"`
+	Usage          APIKeyUsage                     `json:"usage"`
 }
 
 type APIKeyPatch struct {
-	Name           *string                        `json:"name"`
-	Scopes         *[]string                      `json:"scopes"`
+	Name           *string                          `json:"name"`
+	Scopes         *[]string                        `json:"scopes"`
 	ProviderScopes *map[ProviderID]ProviderKeyScope `json:"provider_scopes"`
-	Enabled        *bool                          `json:"enabled"`
+	Enabled        *bool                            `json:"enabled"`
 }
 
 type KeyStore struct {
@@ -76,18 +76,20 @@ func (s *KeyStore) AuthenticateToken(token string) (APIKeyRecord, bool) {
 	if strings.TrimSpace(token) == "" {
 		return APIKeyRecord{}, false
 	}
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
+	snap := s.store.readOnlySnapshot()
 	var found APIKeyRecord
 	var matched bool
-	for _, rec := range s.store.current.Hub.APIKeys {
+	for _, rec := range snap.Hub.APIKeys {
 		if rec.Enabled && subtle.ConstantTimeCompare([]byte(token), []byte(rec.Key)) == 1 {
 			found, matched = rec, true
 		}
 	}
+	if !matched {
+		return APIKeyRecord{}, false
+	}
 	found.Scopes = slices.Clone(found.Scopes)
 	found.ProviderScopes = cloneProviderKeyScopes(found.ProviderScopes)
-	return found, matched
+	return found, true
 }
 
 func (s *KeyStore) HasScope(rec APIKeyRecord, id ProviderID) bool {
@@ -95,14 +97,12 @@ func (s *KeyStore) HasScope(rec APIKeyRecord, id ProviderID) bool {
 }
 
 func (s *KeyStore) RecordUsage(keyID string, provider ProviderID) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.store.mu.Lock()
-	exists := slices.ContainsFunc(s.store.current.Hub.APIKeys, func(key APIKeyRecord) bool { return key.ID == keyID })
-	s.store.mu.Unlock()
-	if !exists {
+	snap := s.store.readOnlySnapshot()
+	if !slices.ContainsFunc(snap.Hub.APIKeys, func(key APIKeyRecord) bool { return key.ID == keyID }) {
 		return
 	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	usage := s.usage[keyID]
 	if usage.ByProvider == nil {
 		usage.ByProvider = make(map[ProviderID]int64)
@@ -114,11 +114,9 @@ func (s *KeyStore) RecordUsage(keyID string, provider ProviderID) {
 }
 
 func (s *KeyStore) ListMasked() []APIKeyView {
+	records := s.store.readOnlySnapshot().Hub.APIKeys
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.store.mu.Lock()
-	defer s.store.mu.Unlock()
-	records := s.store.current.Hub.APIKeys
 	out := make([]APIKeyView, 0, len(records))
 	for _, rec := range records {
 		out = append(out, maskedKey(rec, s.usage[rec.ID]))

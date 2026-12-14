@@ -6,6 +6,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -403,5 +404,150 @@ func TestUpdateCheckerForkCommitMatchingAndDelta(t *testing.T) {
 	wantForkCompare := srv.URL + "/myfork/opencode/compare/389637e2ab2551cb1ce4ace28e44b7dff425a298...deadbee"
 	if !item2.UpdateAvailable || item2.CompareURL != "" || item2.ForkCompareURL != wantForkCompare {
 		t.Fatalf("unexpected fork delta item: %+v (wantForkCompare=%q)", item2, wantForkCompare)
+	}
+}
+
+func TestUpdateCheckerDeduplicatesByRepoAndBranch(t *testing.T) {
+	var releaseHits, mainCommitHits, devCommitHits atomic.Int32
+	var mux http.ServeMux
+	srv := httptest.NewServer(&mux)
+	defer srv.Close()
+
+	mux.HandleFunc("GET /acme/shared/releases/latest", func(w http.ResponseWriter, r *http.Request) {
+		releaseHits.Add(1)
+		http.Redirect(w, r, srv.URL+"/acme/shared/releases/tag/v3.0.0", http.StatusFound)
+	})
+	mux.HandleFunc("GET /repos/acme/shared/commits/main", func(w http.ResponseWriter, r *http.Request) {
+		mainCommitHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sha": "aaaaaaa111111111111111111111111111111111",
+			"commit": map[string]any{
+				"message": "main head",
+			},
+		})
+	})
+	mux.HandleFunc("GET /repos/acme/shared/commits/dev", func(w http.ResponseWriter, r *http.Request) {
+		devCommitHits.Add(1)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"sha": "bbbbbbb222222222222222222222222222222222",
+			"commit": map[string]any{
+				"message": "dev head",
+			},
+		})
+	})
+
+	reg := NewRegistry()
+	_ = reg.Register(&stubRepoProvider{
+		id: "p1",
+		meta: UpstreamRepoMeta{
+			ProviderID:      "p1",
+			ProviderName:    "Provider 1",
+			Repo:            "acme/shared",
+			RepoURL:         srv.URL + "/acme/shared",
+			Branch:          "main",
+			EmbeddedVersion: "v3.0.0",
+			EmbeddedCommit:  "aaaaaaa",
+		},
+	})
+	_ = reg.Register(&stubRepoProvider{
+		id: "p2",
+		meta: UpstreamRepoMeta{
+			ProviderID:      "p2",
+			ProviderName:    "Provider 2",
+			Repo:            "acme/shared",
+			RepoURL:         srv.URL + "/acme/shared",
+			Branch:          "main",
+			EmbeddedVersion: "v2.9.0",
+			EmbeddedCommit:  "1234567",
+		},
+	})
+	_ = reg.Register(&stubRepoProvider{
+		id: "p3",
+		meta: UpstreamRepoMeta{
+			ProviderID:      "p3",
+			ProviderName:    "Provider 3",
+			Repo:            "acme/shared",
+			RepoURL:         srv.URL + "/acme/shared",
+			Branch:          "dev",
+			EmbeddedVersion: "v3.0.0",
+			EmbeddedCommit:  "bbbbbbb",
+		},
+	})
+
+	checker := NewUpdateCheckerWithOptions(reg, UpdateCheckerOptions{
+		HTTPClient: srv.Client(),
+		APIBaseURL: srv.URL,
+	})
+	snap := checker.Snapshot(context.Background())
+	if len(snap.Items) != 3 {
+		t.Fatalf("expected 3 items, got %d", len(snap.Items))
+	}
+	if releaseHits.Load() != 1 {
+		t.Fatalf("expected release fetch deduplicated to 1 call across same Repo, got %d", releaseHits.Load())
+	}
+	if mainCommitHits.Load() != 1 {
+		t.Fatalf("expected main commit fetch deduplicated to 1 call across same (Repo, Branch), got %d", mainCommitHits.Load())
+	}
+	if devCommitHits.Load() != 1 {
+		t.Fatalf("expected dev commit fetch called 1 time, got %d", devCommitHits.Load())
+	}
+	if snap.Items[0].UpdateAvailable {
+		t.Fatalf("p1 should be up-to-date, got %+v", snap.Items[0])
+	}
+	if !snap.Items[1].UpdateAvailable {
+		t.Fatalf("p2 should show update available, got %+v", snap.Items[1])
+	}
+}
+
+func TestUpdatesSnapshotMarksDevChannel(t *testing.T) {
+	reg := NewRegistry()
+	checker := NewUpdateCheckerWithOptions(reg, UpdateCheckerOptions{})
+	var svc UpdateService = checker
+	snap := svc.Snapshot(context.Background())
+	if snap.Channel != string(ChannelDev) {
+		t.Fatalf("snap.Channel = %q, want %q", snap.Channel, ChannelDev)
+	}
+	if len(snap.Items) != 0 {
+		t.Fatalf("expected 0 items on empty registry, got %d", len(snap.Items))
+	}
+}
+
+func TestDoCachedFetchClosesDoneChannelOnPanic(t *testing.T) {
+	var mu sync.Mutex
+	cache := make(map[string]*flightEntry[string])
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	panicked := make(chan any, 1)
+
+	go func() {
+		defer func() {
+			panicked <- recover()
+		}()
+		_ = doCachedFetch(&mu, cache, "same-key", func() string {
+			close(started)
+			<-release
+			panic("boom")
+		})
+	}()
+
+	<-started
+	waiterDone := make(chan string, 1)
+	go func() {
+		waiterDone <- doCachedFetch(&mu, cache, "same-key", func() string {
+			return "should-not-run"
+		})
+	}()
+	// Give the waiter a moment to park on <-entry.done, then trigger the panic.
+	time.Sleep(15 * time.Millisecond)
+	close(release)
+
+	if r := <-panicked; r == nil {
+		t.Fatal("expected leader to panic")
+	}
+	select {
+	case <-waiterDone:
+	case <-time.After(time.Second):
+		t.Fatal("waiter deadlocked after leader panicked in doCachedFetch")
 	}
 }

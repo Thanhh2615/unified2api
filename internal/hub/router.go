@@ -9,8 +9,12 @@ import (
 	"log/slog"
 	"net/http"
 	"path"
+	"regexp"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"unified2api/internal/webtools"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -25,6 +29,7 @@ const (
 
 type playgroundBypassKey struct{}
 type gatewayAPIKeyCtxKey struct{}
+type playgroundAccountPinKey struct{}
 
 // withInternalPlaygroundBypass authorizes in-process Playground calls originating from Hub Admin.
 func withInternalPlaygroundBypass(ctx context.Context) context.Context {
@@ -34,6 +39,15 @@ func withInternalPlaygroundBypass(ctx context.Context) context.Context {
 func isInternalPlaygroundBypass(ctx context.Context) bool {
 	v, _ := ctx.Value(playgroundBypassKey{}).(bool)
 	return v
+}
+
+// GatewayAccountPinFromContext returns a pin supplied by the authenticated admin playground.
+func GatewayAccountPinFromContext(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	pin, _ := ctx.Value(playgroundAccountPinKey{}).(string)
+	return pin
 }
 
 // WithGatewayAPIKey attaches the Hub-authenticated APIKeyRecord to ctx.
@@ -77,20 +91,34 @@ type gatewayRouter struct {
 	keys        *KeyStore
 	logger      *slog.Logger
 	extraRoutes []extraRouteProvider
+	extras      GatewayExtras
+}
+
+// GatewayExtras carries optional Hub-owned services into the gateway router.
+// Zero values keep every hosted route disabled, so existing callers keep their
+// exact previous behaviour.
+type GatewayExtras struct {
+	Search *SearchService
+	Fetch  *webtools.Fetcher
 }
 
 // NewGatewayRouter creates a provider-agnostic N-provider HTTP gateway router.
 func NewGatewayRouter(store *ConfigStore, registry *Registry, keys *KeyStore, logger *slog.Logger) http.Handler {
+	return NewGatewayRouterWithExtras(store, registry, keys, logger, GatewayExtras{})
+}
+
+// NewGatewayRouterWithExtras is NewGatewayRouter plus hosted web tools wiring.
+func NewGatewayRouterWithExtras(store *ConfigStore, registry *Registry, keys *KeyStore, logger *slog.Logger, extras GatewayExtras) http.Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	var extras []extraRouteProvider
+	var routes []extraRouteProvider
 	if registry != nil {
 		for _, p := range registry.All() {
 			if ep, ok := p.(ExtraGatewayRoutes); ok {
 				pmux := http.NewServeMux()
 				ep.RegisterGatewayRoutes(pmux)
-				extras = append(extras, extraRouteProvider{provider: p, mux: pmux})
+				routes = append(routes, extraRouteProvider{provider: p, mux: pmux})
 			}
 		}
 	}
@@ -99,7 +127,8 @@ func NewGatewayRouter(store *ConfigStore, registry *Registry, keys *KeyStore, lo
 		registry:    registry,
 		keys:        keys,
 		logger:      logger,
-		extraRoutes: extras,
+		extraRoutes: routes,
+		extras:      extras,
 	}
 }
 
@@ -115,15 +144,47 @@ func (g *gatewayRouter) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		g.handleModels(w, r)
 		return
 	}
+	if r.URL.Path == "/v1/messages/count_tokens" && r.Method == http.MethodPost {
+		g.handleCountTokens(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/dashboard/billing/subscription" {
+		g.handleBillingSubscription(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/dashboard/billing/usage" {
+		g.handleBillingUsage(w, r)
+		return
+	}
+	if r.Method == http.MethodGet && r.URL.Path == "/v1/search" {
+		g.handleWebSearch(w, r)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/fetch" {
+		g.handleWebFetch(w, r)
+		return
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/v1/mcp" {
+		g.handleMCP(w, r)
+		return
+	}
+
+	w = newSSENoBufferWriter(w)
 
 	if explicitID, subPath, ok := splitExplicitProviderPath(r.URL.Path); ok {
 		g.handleExplicitProvider(w, r, explicitID, subPath)
 		return
 	}
 
-	if r.Method == http.MethodPost && isStandardGatewayPath(r.URL.Path) {
-		g.handleStandardInference(w, r)
-		return
+	if r.Method == http.MethodPost {
+		if task, ok := standardTaskPath(r.URL.Path); ok {
+			g.handleStandardTask(w, r, task)
+			return
+		}
+		if isStandardGatewayPath(r.URL.Path) {
+			g.handleStandardInference(w, r)
+			return
+		}
 	}
 
 	for _, extra := range g.extraRoutes {
@@ -167,25 +228,24 @@ func (g *gatewayRouter) recordUsage(rec APIKeyRecord, bypass bool, id ProviderID
 }
 
 func (g *gatewayRouter) handleHealthz(w http.ResponseWriter, r *http.Request) {
-	var statuses []ProviderStatus
+	// Public endpoint: reachable from any tunnel or reverse proxy, so it reports
+	// liveness only. Internal listener and provider detail stays in the
+	// authenticated Admin WebUI (/api/hub/overview).
 	overall := "ok"
 	if g.registry != nil {
-		all := g.registry.All()
-		statuses = make([]ProviderStatus, 0, len(all))
-		for _, p := range all {
+		for _, p := range g.registry.All() {
 			st := p.Status(r.Context())
 			if st.Enabled && st.Status != "ok" {
 				overall = "degraded"
 			}
-			statuses = append(statuses, st)
 		}
 	}
 	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_ = json.NewEncoder(w).Encode(map[string]any{
-		"status":    overall,
-		"version":   buildinfo.Version,
-		"providers": statuses,
+		"status":  overall,
+		"version": buildinfo.Version,
 	})
 }
 
@@ -258,6 +318,10 @@ func (g *gatewayRouter) handleExplicitProvider(w http.ResponseWriter, r *http.Re
 		return
 	}
 	isAnth := isAnthropicPath(subPath)
+	if g.registry == nil {
+		writeGatewayError(w, isAnth, http.StatusNotFound, "provider not found", "not_found_error", "provider_not_found")
+		return
+	}
 	p, exists := g.registry.Get(id)
 	if !exists {
 		writeGatewayError(w, isAnth, http.StatusNotFound, "provider not found", "not_found_error", "provider_not_found")
@@ -340,13 +404,13 @@ func (g *gatewayRouter) handleStandardInference(w http.ResponseWriter, r *http.R
 	}
 
 	model := strings.TrimSpace(gjson.GetBytes(body, "model").String())
-	if prefixID, strippedModel, hasPrefix := g.matchInlineProviderPrefix(model); hasPrefix {
+	ctx := WithGatewayAPIKey(r.Context(), rec)
+	if prefixID, strippedModel, hasPrefix := g.matchInlineProviderPrefix(model); hasPrefix && !g.shouldSkipInlinePrefixStrip(ctx, rec, bypass, enabledScoped, prefixID, model, strippedModel) {
 		g.handleInlinePrefixedProvider(w, r, rec, bypass, prefixID, strippedModel, body, isAnth)
 		return
 	}
 
 	routing := g.routingConfig()
-	ctx := WithGatewayAPIKey(r.Context(), rec)
 	candidates := g.selectAutoCandidates(ctx, rec, bypass, routing, model, enabledScoped)
 	if len(candidates) == 0 {
 		writeGatewayError(w, isAnth, http.StatusServiceUnavailable, "no eligible provider for request", "service_unavailable_error", "no_provider")
@@ -369,7 +433,100 @@ func (g *gatewayRouter) handleStandardInference(w http.ResponseWriter, r *http.R
 	g.forwardWithCrossFailover(w, r, rec, bypass, candidates, body, isAnth)
 }
 
+// handleStandardTask routes non-chat inference paths (embeddings, rerank) to the
+// first provider that claims the requested task for the model.
+func (g *gatewayRouter) handleStandardTask(w http.ResponseWriter, r *http.Request, task string) {
+	rec, bypass, ok := g.authenticate(w, r)
+	if !ok {
+		return
+	}
+
+	enabledScoped := g.enabledScopedProviders(rec, bypass)
+	if len(enabledScoped) == 0 {
+		if g.hasAnyEnabledProvider() {
+			writeGatewayError(w, false, http.StatusForbidden, "API key scope excludes all enabled providers", "permission_error", "insufficient_scope")
+			return
+		}
+		writeGatewayError(w, false, http.StatusServiceUnavailable, "no enabled providers available", "service_unavailable_error", "no_enabled_providers")
+		return
+	}
+
+	readCap := int64(0)
+	hasUnlimited := false
+	for _, p := range enabledScoped {
+		limit := p.MaxBodyBytes()
+		if limit <= 0 {
+			hasUnlimited = true
+		} else if limit > readCap {
+			readCap = limit
+		}
+	}
+	if hasUnlimited && defaultGatewayMaxBodyBytes > readCap {
+		readCap = defaultGatewayMaxBodyBytes
+	}
+	body, ok := g.readLimitedBody(w, r, readCap, false)
+	if !ok {
+		return
+	}
+
+	model := strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	ctx := WithGatewayAPIKey(r.Context(), rec)
+	if prefixID, strippedModel, hasPrefix := g.matchInlineProviderPrefix(model); hasPrefix && !g.shouldSkipInlinePrefixStrip(ctx, rec, bypass, enabledScoped, prefixID, model, strippedModel) {
+		g.handleInlinePrefixedProvider(w, r, rec, bypass, prefixID, strippedModel, body, false)
+		return
+	}
+
+	routing := g.routingConfig()
+	ordered := g.orderedEnabledProviders(rec, bypass, routing, model)
+	targets := selectTaskCandidates(ctx, ordered, model, task)
+	if len(targets) == 0 {
+		writeGatewayError(w, false, http.StatusServiceUnavailable, "no eligible provider for request", "service_unavailable_error", "no_provider")
+		return
+	}
+
+	if !routing.CrossFailover || len(targets) == 1 {
+		target := targets[0]
+		if target.MaxBodyBytes() > 0 && int64(len(body)) > target.MaxBodyBytes() {
+			writeGatewayError(w, false, http.StatusRequestEntityTooLarge, "request body exceeds provider limit", "invalid_request_error", "request_too_large")
+			return
+		}
+		forwarded := cloneGatewayRequest(r, r.URL.Path, body, rec)
+		g.recordUsage(rec, bypass, target.ID())
+		w.Header().Set("X-Unified2API-Provider", string(target.ID()))
+		target.GatewayHandler().ServeHTTP(w, forwarded)
+		return
+	}
+
+	g.forwardWithCrossFailover(w, r, rec, bypass, targets, body, false)
+}
+
+// selectTaskCandidates keeps providers that can serve task for model. Unlike
+// chat routing it never falls back to the whole list: an unclaimed task/model
+// pair must surface as no_provider instead of hitting an arbitrary upstream.
+func selectTaskCandidates(ctx context.Context, providers []Provider, model, task string) []Provider {
+	if model == "" {
+		return nil
+	}
+	out := make([]Provider, 0, len(providers))
+	for _, p := range providers {
+		if tp, ok := p.(TaskAwareProvider); ok {
+			if tp.HandlesTask(ctx, model, task) {
+				out = append(out, p)
+			}
+			continue
+		}
+		if p.HandlesModel(ctx, model) {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 func (g *gatewayRouter) handleInlinePrefixedProvider(w http.ResponseWriter, r *http.Request, rec APIKeyRecord, bypass bool, id ProviderID, strippedModel string, body []byte, isAnth bool) {
+	if g.registry == nil {
+		writeGatewayError(w, isAnth, http.StatusNotFound, "provider not found", "not_found_error", "provider_not_found")
+		return
+	}
 	p, exists := g.registry.Get(id)
 	if !exists {
 		writeGatewayError(w, isAnth, http.StatusNotFound, "provider not found", "not_found_error", "provider_not_found")
@@ -437,7 +594,7 @@ func (g *gatewayRouter) routingConfig() RoutingConfig {
 	if g.store == nil {
 		return RoutingConfig{}
 	}
-	return g.store.Snapshot().Hub.Routing
+	return g.store.readOnlySnapshot().Hub.Routing
 }
 
 func (g *gatewayRouter) hasAnyEnabledProvider() bool {
@@ -488,7 +645,7 @@ func (g *gatewayRouter) orderedEnabledProviders(rec APIKeyRecord, bypass bool, r
 
 	if model != "" {
 		for _, rule := range routing.Rules {
-			if matched, err := path.Match(rule.Match, model); err == nil && matched {
+			if matchRoutingRule(rule.Match, model) {
 				for _, id := range rule.Providers {
 					addID(id)
 				}
@@ -535,6 +692,145 @@ func (g *gatewayRouter) selectAutoCandidates(ctx context.Context, rec APIKeyReco
 		}
 	}
 	return ordered
+}
+
+func (g *gatewayRouter) shouldSkipInlinePrefixStrip(ctx context.Context, rec APIKeyRecord, bypass bool, enabledScoped []Provider, prefixID ProviderID, fullModel, strippedModel string) bool {
+	// 1. If another enabled scoped provider handles the full unstripped model ID, never hijack it.
+	for _, p := range enabledScoped {
+		if p.ID() != prefixID && p.HandlesModel(ctx, fullModel) {
+			return true
+		}
+	}
+	// 2. If the prefix provider itself is enabled & scoped and handles the full model ID
+	// (e.g. openrouter/free) while NOT handling the stripped suffix ("free"), skip stripping.
+	if g.registry != nil {
+		if prefixProv, ok := g.registry.Get(prefixID); ok && prefixProv.Enabled() && g.keyHasScope(rec, bypass, prefixID) {
+			if prefixProv.HandlesModel(ctx, fullModel) && !prefixProv.HandlesModel(ctx, strippedModel) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+const maxCompiledRoutingRuleCacheEntries = 4096
+
+type compiledRoutingPattern struct {
+	badPattern    bool
+	hasDoubleStar bool
+	hasSlash      bool
+	re            *regexp.Regexp
+}
+
+var (
+	routingRulePatternCache sync.Map
+	routingRuleCacheCount   atomic.Int64
+)
+
+func getCompiledRoutingPattern(pattern string) *compiledRoutingPattern {
+	if cached, ok := routingRulePatternCache.Load(pattern); ok {
+		return cached.(*compiledRoutingPattern)
+	}
+	entry := &compiledRoutingPattern{
+		hasDoubleStar: strings.Contains(pattern, "**"),
+		hasSlash:      strings.Contains(pattern, "/"),
+	}
+	if _, err := path.Match(pattern, "probe"); err != nil {
+		entry.badPattern = true
+	} else if entry.hasDoubleStar || !entry.hasSlash {
+		if re, err := regexp.Compile(globToRegex(pattern, !entry.hasSlash)); err == nil {
+			entry.re = re
+		}
+	}
+	if routingRuleCacheCount.Load() < maxCompiledRoutingRuleCacheEntries {
+		if actual, loaded := routingRulePatternCache.LoadOrStore(pattern, entry); loaded {
+			return actual.(*compiledRoutingPattern)
+		}
+		routingRuleCacheCount.Add(1)
+	}
+	return entry
+}
+
+func matchRoutingRule(pattern, model string) bool {
+	entry := getCompiledRoutingPattern(pattern)
+	if entry.badPattern {
+		return false
+	}
+	if matched, err := path.Match(pattern, model); err == nil && matched {
+		return true
+	}
+	if !entry.hasDoubleStar && entry.hasSlash {
+		return false
+	}
+	if entry.re == nil {
+		return false
+	}
+	return entry.re.MatchString(model)
+}
+
+func globToRegex(pattern string, starMatchesSlash bool) string {
+	var b strings.Builder
+	b.WriteString("^(?s:")
+	for i := 0; i < len(pattern); i++ {
+		ch := pattern[i]
+		switch ch {
+		case '\\':
+			if i+1 < len(pattern) {
+				i++
+				b.WriteString(regexp.QuoteMeta(string(pattern[i])))
+			} else {
+				b.WriteString(`\\`)
+			}
+		case '*':
+			if i+1 < len(pattern) && pattern[i+1] == '*' {
+				for i+1 < len(pattern) && pattern[i+1] == '*' {
+					i++
+				}
+				b.WriteString(".*")
+			} else if starMatchesSlash {
+				b.WriteString(".*")
+			} else {
+				b.WriteString("[^/]*")
+			}
+		case '?':
+			if starMatchesSlash {
+				b.WriteByte('.')
+			} else {
+				b.WriteString("[^/]")
+			}
+		case '[':
+			end := i + 1
+			if end < len(pattern) && (pattern[end] == '^' || pattern[end] == '!') {
+				end++
+			}
+			if end < len(pattern) && pattern[end] == ']' {
+				end++
+			}
+			for end < len(pattern) && pattern[end] != ']' {
+				if pattern[end] == '\\' && end+1 < len(pattern) {
+					end += 2
+					continue
+				}
+				end++
+			}
+			if end < len(pattern) && pattern[end] == ']' {
+				classBody := pattern[i+1 : end]
+				if strings.HasPrefix(classBody, "!") {
+					classBody = "^" + classBody[1:]
+				}
+				b.WriteByte('[')
+				b.WriteString(classBody)
+				b.WriteByte(']')
+				i = end
+			} else {
+				b.WriteString(`\[`)
+			}
+		default:
+			b.WriteString(regexp.QuoteMeta(string(ch)))
+		}
+	}
+	b.WriteString(")$")
+	return b.String()
 }
 
 func (g *gatewayRouter) matchInlineProviderPrefix(model string) (ProviderID, string, bool) {
@@ -613,6 +909,18 @@ func isStandardGatewayPath(p string) bool {
 	}
 }
 
+// standardTaskPath maps the non-chat inference paths to their gateway task.
+func standardTaskPath(p string) (string, bool) {
+	switch p {
+	case "/v1/embeddings":
+		return GatewayTaskEmbedding, true
+	case "/v1/rerank":
+		return GatewayTaskRerank, true
+	default:
+		return "", false
+	}
+}
+
 func isAnthropicPath(p string) bool {
 	return p == "/v1/messages" || strings.HasSuffix(p, "/v1/messages")
 }
@@ -637,6 +945,57 @@ func writeGatewayError(w http.ResponseWriter, anthropic bool, status int, messag
 			"code":    code,
 		},
 	})
+}
+
+// sseNoBufferWriter marks every text/event-stream response as unbuffered so a
+// public tunnel or reverse proxy forwards streamed tokens immediately instead of
+// holding them until the stream closes.
+type sseNoBufferWriter struct {
+	http.ResponseWriter
+	wroteHeader bool
+}
+
+func newSSENoBufferWriter(w http.ResponseWriter) http.ResponseWriter {
+	if w == nil {
+		return nil
+	}
+	return &sseNoBufferWriter{ResponseWriter: w}
+}
+
+func (w *sseNoBufferWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *sseNoBufferWriter) applyHeaders() {
+	if w.wroteHeader {
+		return
+	}
+	w.wroteHeader = true
+	header := w.Header()
+	if !strings.HasPrefix(strings.ToLower(header.Get("Content-Type")), "text/event-stream") {
+		return
+	}
+	if header.Get("X-Accel-Buffering") == "" {
+		header.Set("X-Accel-Buffering", "no")
+	}
+	if header.Get("Cache-Control") == "" {
+		header.Set("Cache-Control", "no-cache")
+	}
+}
+
+func (w *sseNoBufferWriter) WriteHeader(code int) {
+	w.applyHeaders()
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *sseNoBufferWriter) Write(p []byte) (int, error) {
+	w.applyHeaders()
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *sseNoBufferWriter) Flush() {
+	w.applyHeaders()
+	if flusher, ok := w.ResponseWriter.(http.Flusher); ok {
+		flusher.Flush()
+	}
 }
 
 // failoverResponseWriter buffers 5xx headers/body before any non-error bytes commit so

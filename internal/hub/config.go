@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -52,13 +53,13 @@ type ProviderKeyScope struct {
 }
 
 type APIKeyRecord struct {
-	ID             string                        `json:"id"`
-	Name           string                        `json:"name"`
-	Key            string                        `json:"key"`
-	Scopes         []string                      `json:"scopes"`
+	ID             string                          `json:"id"`
+	Name           string                          `json:"name"`
+	Key            string                          `json:"key"`
+	Scopes         []string                        `json:"scopes"`
 	ProviderScopes map[ProviderID]ProviderKeyScope `json:"provider_scopes,omitempty"`
-	Enabled        bool                          `json:"enabled"`
-	CreatedAt      string                        `json:"created_at"`
+	Enabled        bool                            `json:"enabled"`
+	CreatedAt      string                          `json:"created_at"`
 }
 
 type AuthConfig struct {
@@ -68,15 +69,104 @@ type AuthConfig struct {
 	SessionTTLMinutes int    `json:"session_ttl_minutes"`
 }
 
-type HubConfig struct {
-	GatewayListen string         `json:"gateway_listen"`
-	WebUIListen   string         `json:"webui_listen"`
-	WebUIEnabled  bool           `json:"webui_enabled"`
-	DataDir       string         `json:"data_dir"`
-	Routing       RoutingConfig  `json:"routing"`
-	Auth          AuthConfig     `json:"auth"`
-	APIKeys       []APIKeyRecord `json:"api_keys"`
+type SharedProxyConfig struct {
+	ID      string `json:"id"`
+	Name    string `json:"name,omitempty"`
+	URL     string `json:"url"`
+	Enabled bool   `json:"enabled"`
+	Paused  bool   `json:"paused,omitempty"`
 }
+
+// Upper bounds for resilience knobs shared between config load and admin API validation.
+const (
+	maxBackoffStepsLimit     = 30
+	maxCooldownSecondsLimit  = 86400
+	maxRecoveryProbeSecLimit = 3600
+	maxFailureThresholdLimit = 100
+)
+
+type SharedResilienceConfig struct {
+	BaseCooldownSec      int   `json:"base_cooldown_sec"`
+	MaxBackoffSteps      int   `json:"max_backoff_steps"`
+	RetryAfterMaxSec     int   `json:"retry_after_max_sec"`
+	AuthFailureThreshold int   `json:"auth_failure_threshold"`
+	CBFailureThreshold   int   `json:"cb_failure_threshold"`
+	CBResetSec           int   `json:"cb_reset_sec"`
+	RecoveryProbeSec     int   `json:"recovery_probe_sec"`
+	AutoPauseProxy       *bool `json:"auto_pause_proxy,omitempty"`
+	SingleFlightRecovery *bool `json:"single_flight_recovery,omitempty"`
+}
+
+func boolPtr(v bool) *bool { return &v }
+
+func cloneBoolPtr(p *bool) *bool {
+	if p == nil {
+		return nil
+	}
+	v := *p
+	return &v
+}
+
+func cloneResilienceConfig(r SharedResilienceConfig) SharedResilienceConfig {
+	r.AutoPauseProxy = cloneBoolPtr(r.AutoPauseProxy)
+	r.SingleFlightRecovery = cloneBoolPtr(r.SingleFlightRecovery)
+	return r
+}
+
+// AutoPauseEnabled reports whether automatic proxy pausing is enabled (default true when nil).
+func (r SharedResilienceConfig) AutoPauseEnabled() bool {
+	if r.AutoPauseProxy == nil {
+		return true
+	}
+	return *r.AutoPauseProxy
+}
+
+// SingleFlightEnabled reports whether single-flight recovery probing is enabled (default true when nil).
+func (r SharedResilienceConfig) SingleFlightEnabled() bool {
+	if r.SingleFlightRecovery == nil {
+		return true
+	}
+	return *r.SingleFlightRecovery
+}
+
+type SharedPoolConfig struct {
+	Proxies    []SharedProxyConfig     `json:"proxies"`
+	Resilience *SharedResilienceConfig `json:"resilience,omitempty"`
+}
+
+type UpdatesConfig struct {
+	Channel     string `json:"channel,omitempty"`      // auto | dev | production
+	ReleaseRepo string `json:"release_repo,omitempty"` // owner/repo; defaults to Thanhh2615/unified2api
+}
+
+type HubConfig struct {
+	GatewayListen    string            `json:"gateway_listen"`
+	WebUIListen      string            `json:"webui_listen"`
+	WebUIEnabled     bool              `json:"webui_enabled"`
+	PublicGatewayURL string            `json:"public_gateway_url,omitempty"`
+	Tunnel           *TunnelConfig     `json:"tunnel,omitempty"`
+	SharedPool       *SharedPoolConfig `json:"shared_pool,omitempty"`
+	Updates          *UpdatesConfig    `json:"updates,omitempty"`
+	DataDir          string            `json:"data_dir"`
+	Routing          RoutingConfig     `json:"routing"`
+	Auth             AuthConfig        `json:"auth"`
+	Search           SearchConfig      `json:"search"`
+	APIKeys          []APIKeyRecord    `json:"api_keys"`
+}
+
+// SearchConfig configures hosted web search: which backends to try, in what
+// order, and the credential for each vendor.
+type SearchConfig struct {
+	Enabled    bool     `json:"enabled"`
+	Order      []string `json:"order,omitempty"`
+	BraveKey   string   `json:"brave_key,omitempty"`
+	ExaKey     string   `json:"exa_key,omitempty"`
+	TavilyKey  string   `json:"tavily_key,omitempty"`
+	TimeoutSec int      `json:"timeout_sec,omitempty"`
+}
+
+// SearchBackendNames lists the backend identifiers accepted in search.order.
+var SearchBackendNames = []string{"gemini", "brave", "exa", "tavily"}
 
 type RootConfig struct {
 	Version   int                          `json:"version"`
@@ -85,11 +175,12 @@ type RootConfig struct {
 }
 
 type ConfigStore struct {
-	mu       sync.Mutex
-	path     string
-	current  RootConfig
-	redactor *security.Redactor
-	extra    []string
+	mu        sync.Mutex
+	path      string
+	current   RootConfig
+	published atomic.Pointer[RootConfig]
+	redactor  *security.Redactor
+	extra     []string
 }
 
 func NewConfigStore(path string, redactor *security.Redactor) (*ConfigStore, error) {
@@ -117,10 +208,21 @@ func SaveInitialConfig(path string, cfg RootConfig, redactor *security.Redactor)
 
 func (s *ConfigStore) Path() string { return s.path }
 
-func (s *ConfigStore) DataDir() string {
+func (s *ConfigStore) readOnlySnapshot() *RootConfig {
+	if snap := s.published.Load(); snap != nil {
+		return snap
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	dir := s.current.Hub.DataDir
+	if snap := s.published.Load(); snap != nil {
+		return snap
+	}
+	snap := s.current
+	return &snap
+}
+
+func (s *ConfigStore) DataDir() string {
+	dir := s.readOnlySnapshot().Hub.DataDir
 	if filepath.IsAbs(dir) {
 		return filepath.Clean(dir)
 	}
@@ -128,9 +230,7 @@ func (s *ConfigStore) DataDir() string {
 }
 
 func (s *ConfigStore) Snapshot() RootConfig {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return cloneRoot(s.current)
+	return cloneRoot(*s.readOnlySnapshot())
 }
 
 func (s *ConfigStore) UpdateHub(fn func(*HubConfig) error) (RootConfig, error) {
@@ -151,9 +251,7 @@ func (s *ConfigStore) SetProviderEnabled(id ProviderID, enabled bool) error {
 }
 
 func (s *ConfigStore) ProviderEntry(id ProviderID) (ProviderEntry, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	entry, ok := s.current.Providers[id]
+	entry, ok := s.readOnlySnapshot().Providers[id]
 	return cloneProviderEntry(entry), ok
 }
 
@@ -227,7 +325,9 @@ func (s *ConfigStore) publish(next RootConfig, save bool) error {
 			return err
 		}
 	}
-	s.current = next
+	snap := next
+	s.current = snap
+	s.published.Store(&snap)
 	s.refreshRedactor(plaintext)
 	return nil
 }
@@ -254,6 +354,52 @@ func normalizeRoot(cfg *RootConfig) error {
 	}
 	if hub.Auth.SessionTTLMinutes < 5 || hub.Auth.SessionTTLMinutes > 10080 {
 		return errors.New("auth session TTL must be between 5 and 10080 minutes")
+	}
+	if rawPublicURL := strings.TrimSpace(hub.PublicGatewayURL); rawPublicURL == "" {
+		hub.PublicGatewayURL = ""
+	} else {
+		normalized, ok := sanitizeOrigin(rawPublicURL)
+		if !ok {
+			return errors.New("hub.public_gateway_url must be an http(s) origin such as https://api.example.com")
+		}
+		hub.PublicGatewayURL = normalized
+	}
+	order, err := normalizeSearchOrder(hub.Search.Order)
+	if err != nil {
+		return err
+	}
+	hub.Search.Order = order
+	switch {
+	case hub.Search.TimeoutSec <= 0:
+		hub.Search.TimeoutSec = 20
+	case hub.Search.TimeoutSec < 3:
+		hub.Search.TimeoutSec = 3
+	case hub.Search.TimeoutSec > 120:
+		hub.Search.TimeoutSec = 120
+	}
+	hub.Search.BraveKey = strings.TrimSpace(hub.Search.BraveKey)
+	hub.Search.ExaKey = strings.TrimSpace(hub.Search.ExaKey)
+	hub.Search.TavilyKey = strings.TrimSpace(hub.Search.TavilyKey)
+	if hub.Tunnel != nil {
+		normalizedTunnel, err := normalizeTunnelConfig(*hub.Tunnel)
+		if err != nil {
+			return fmt.Errorf("hub.tunnel: %w", err)
+		}
+		hub.Tunnel = &normalizedTunnel
+	}
+	if hub.SharedPool != nil {
+		normalizedPool, err := normalizeSharedPoolConfig(*hub.SharedPool)
+		if err != nil {
+			return fmt.Errorf("hub.shared_pool: %w", err)
+		}
+		hub.SharedPool = &normalizedPool
+	}
+	if hub.Updates != nil {
+		normalizedUpdates, err := normalizeUpdatesConfig(*hub.Updates)
+		if err != nil {
+			return fmt.Errorf("hub.updates: %w", err)
+		}
+		hub.Updates = &normalizedUpdates
 	}
 	for i := range hub.Routing.Rules {
 		rule := &hub.Routing.Rules[i]
@@ -301,6 +447,7 @@ func validProviderID(id ProviderID) bool {
 
 func cloneRoot(cfg RootConfig) RootConfig {
 	cfg.Hub.Routing.Priority = slices.Clone(cfg.Hub.Routing.Priority)
+	cfg.Hub.Search.Order = slices.Clone(cfg.Hub.Search.Order)
 	cfg.Hub.Routing.Rules = slices.Clone(cfg.Hub.Routing.Rules)
 	for i := range cfg.Hub.Routing.Rules {
 		rule := &cfg.Hub.Routing.Rules[i]
@@ -311,6 +458,24 @@ func cloneRoot(cfg RootConfig) RootConfig {
 		key := &cfg.Hub.APIKeys[i]
 		key.Scopes = slices.Clone(key.Scopes)
 		key.ProviderScopes = cloneProviderKeyScopes(key.ProviderScopes)
+	}
+	if cfg.Hub.Tunnel != nil {
+		tunnel := *cfg.Hub.Tunnel
+		cfg.Hub.Tunnel = &tunnel
+	}
+	if cfg.Hub.SharedPool != nil {
+		pool := SharedPoolConfig{
+			Proxies: slices.Clone(cfg.Hub.SharedPool.Proxies),
+		}
+		if cfg.Hub.SharedPool.Resilience != nil {
+			res := cloneResilienceConfig(*cfg.Hub.SharedPool.Resilience)
+			pool.Resilience = &res
+		}
+		cfg.Hub.SharedPool = &pool
+	}
+	if cfg.Hub.Updates != nil {
+		upd := *cfg.Hub.Updates
+		cfg.Hub.Updates = &upd
 	}
 	providers := make(map[ProviderID]ProviderEntry, len(cfg.Providers))
 	for id, entry := range cfg.Providers {
@@ -333,6 +498,25 @@ func cloneProviderKeyScopes(in map[ProviderID]ProviderKeyScope) map[ProviderID]P
 		}
 	}
 	return out
+}
+
+// normalizeSearchOrder lowercases, dedupes, and validates backend identifiers
+// so a typo surfaces at config load instead of silently disabling search.
+func normalizeSearchOrder(order []string) ([]string, error) {
+	cleaned := make([]string, 0, len(order))
+	for _, name := range order {
+		key := strings.ToLower(strings.TrimSpace(name))
+		if key == "" {
+			continue
+		}
+		if !slices.Contains(SearchBackendNames, key) {
+			return nil, errors.New("search.order contains unknown backend: " + key)
+		}
+		if !slices.Contains(cleaned, key) {
+			cleaned = append(cleaned, key)
+		}
+	}
+	return cleaned, nil
 }
 
 func cloneProviderEntry(entry ProviderEntry) ProviderEntry {
@@ -359,6 +543,18 @@ func (s *ConfigStore) refreshRedactor(plaintext string) {
 	secrets = append(secrets, plaintext, s.current.Hub.Auth.Password)
 	for _, key := range s.current.Hub.APIKeys {
 		secrets = append(secrets, key.Key)
+	}
+	if s.current.Hub.Tunnel != nil {
+		secrets = append(secrets, s.current.Hub.Tunnel.CloudflareToken, s.current.Hub.Tunnel.NgrokAuthToken)
+	}
+	secrets = append(secrets, s.current.Hub.Search.BraveKey, s.current.Hub.Search.ExaKey, s.current.Hub.Search.TavilyKey)
+	if s.current.Hub.SharedPool != nil {
+		for _, proxy := range s.current.Hub.SharedPool.Proxies {
+			secrets = appendProxySecrets(secrets, proxy.URL, true)
+			if clean := stripPoolMarkers(proxy.URL); clean != "" && clean != strings.TrimSpace(proxy.URL) {
+				secrets = appendProxySecrets(secrets, clean, true)
+			}
+		}
 	}
 	for _, entry := range s.current.Providers {
 		decoder := json.NewDecoder(bytes.NewReader(entry.Config))
@@ -403,6 +599,103 @@ func appendProxySecrets(secrets []string, value any, proxyField bool) []string {
 		}
 	}
 	return secrets
+}
+
+func normalizeUpdatesConfig(cfg UpdatesConfig) (UpdatesConfig, error) {
+	rawCh := strings.ToLower(strings.TrimSpace(cfg.Channel))
+	if rawCh == "auto" {
+		cfg.Channel = "auto"
+	} else if rawCh != "" {
+		ch, _, err := ParseReleaseChannel(rawCh)
+		if err != nil {
+			return UpdatesConfig{}, err
+		}
+		cfg.Channel = string(ch)
+	} else {
+		cfg.Channel = ""
+	}
+	if strings.TrimSpace(cfg.ReleaseRepo) != "" {
+		repo, err := NormalizeReleaseRepo(cfg.ReleaseRepo)
+		if err != nil {
+			return UpdatesConfig{}, err
+		}
+		cfg.ReleaseRepo = repo
+	} else {
+		cfg.ReleaseRepo = ""
+	}
+	return cfg, nil
+}
+
+func normalizeSharedPoolConfig(cfg SharedPoolConfig) (SharedPoolConfig, error) {
+	seenIDs := make(map[string]struct{}, len(cfg.Proxies))
+	outProxies := make([]SharedProxyConfig, 0, len(cfg.Proxies))
+	for i, p := range cfg.Proxies {
+		p.ID = strings.TrimSpace(p.ID)
+		p.Name = strings.TrimSpace(p.Name)
+		p.URL = strings.TrimSpace(p.URL)
+		if p.ID == "" {
+			return SharedPoolConfig{}, fmt.Errorf("proxy %d requires an id", i+1)
+		}
+		if _, dup := seenIDs[p.ID]; dup {
+			return SharedPoolConfig{}, fmt.Errorf("duplicate proxy id %q", p.ID)
+		}
+		seenIDs[p.ID] = struct{}{}
+		clean := stripPoolMarkers(p.URL)
+		u, err := url.Parse(clean)
+		if err != nil || u.Host == "" || u.Hostname() == "" {
+			return SharedPoolConfig{}, fmt.Errorf("proxy %q has an invalid URL", p.ID)
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return SharedPoolConfig{}, fmt.Errorf("proxy %q has unsupported scheme %q", p.ID, u.Scheme)
+		}
+		outProxies = append(outProxies, p)
+	}
+	cfg.Proxies = outProxies
+	if cfg.Resilience != nil {
+		r := cloneResilienceConfig(*cfg.Resilience)
+		if r.BaseCooldownSec < 0 || r.MaxBackoffSteps < 0 || r.RetryAfterMaxSec < 0 ||
+			r.AuthFailureThreshold < 0 || r.CBFailureThreshold < 0 || r.CBResetSec < 0 || r.RecoveryProbeSec < 0 {
+			return SharedPoolConfig{}, errors.New("resilience thresholds cannot be negative")
+		}
+		if r.MaxBackoffSteps > maxBackoffStepsLimit ||
+			r.BaseCooldownSec > maxCooldownSecondsLimit ||
+			r.RetryAfterMaxSec > maxCooldownSecondsLimit ||
+			r.CBResetSec > maxCooldownSecondsLimit ||
+			r.RecoveryProbeSec > maxRecoveryProbeSecLimit ||
+			r.AuthFailureThreshold > maxFailureThresholdLimit ||
+			r.CBFailureThreshold > maxFailureThresholdLimit {
+			return SharedPoolConfig{}, errors.New("resilience thresholds exceed the allowed maximum")
+		}
+		if r.AutoPauseProxy == nil {
+			r.AutoPauseProxy = boolPtr(true)
+		}
+		if r.SingleFlightRecovery == nil {
+			r.SingleFlightRecovery = boolPtr(true)
+		}
+		cfg.Resilience = &r
+	}
+	return cfg, nil
+}
+
+func stripPoolMarkers(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	if strings.HasPrefix(strings.ToLower(trimmed), "pool+") {
+		trimmed = strings.TrimSpace(trimmed[len("pool+"):])
+	}
+	if u, err := url.Parse(trimmed); err == nil && u.Host != "" {
+		if strings.EqualFold(strings.TrimSpace(u.Fragment), "pool") {
+			u.Fragment = ""
+			trimmed = u.String()
+		}
+	} else if idx := strings.LastIndex(trimmed, "#"); idx >= 0 && strings.EqualFold(strings.TrimSpace(trimmed[idx+1:]), "pool") {
+		trimmed = strings.TrimSpace(trimmed[:idx])
+	}
+	return trimmed
 }
 
 func decodeStrictObject(data []byte, target any) error {

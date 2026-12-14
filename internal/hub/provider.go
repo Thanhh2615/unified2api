@@ -37,6 +37,8 @@ type AdminDeps struct {
 	VerifyPassword    func(string) bool
 	IssueMirrorTicket func(email string) (string, error)
 	MirrorLaunchURLs  func(r *http.Request, ticket string) (embeddedURL string, directURL string)
+	MirrorListening   func() bool
+	RefreshSecrets    func()
 }
 
 // MirrorOptions configures a provider's embedded/direct mirror HTTP handler.
@@ -78,6 +80,21 @@ type SecretContributor interface {
 // ExtraGatewayRoutes is implemented by providers that mount non-standard gateway endpoints.
 type ExtraGatewayRoutes interface {
 	RegisterGatewayRoutes(mux *http.ServeMux)
+}
+
+// Gateway tasks identify the non-chat inference surfaces a provider may serve.
+// They are the single source of truth shared with provider executors.
+const (
+	GatewayTaskChat      = "chat"
+	GatewayTaskEmbedding = "embedding"
+	GatewayTaskRerank    = "rerank"
+)
+
+// TaskAwareProvider is optionally implemented by providers that route non-chat
+// tasks (embeddings, rerank) separately from chat completions.
+type TaskAwareProvider interface {
+	Provider
+	HandlesTask(ctx context.Context, modelID, task string) bool
 }
 
 // UpstreamInfo describes one logical upstream source owned by a provider.

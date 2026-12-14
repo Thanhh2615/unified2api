@@ -18,16 +18,20 @@ import (
 )
 
 const (
-	playgroundRateWindow     = 1 * time.Minute
-	playgroundMaxRequests    = 12
-	maxPlaygroundPeers       = 4096
-	maxPlaygroundBodyBytes   = 12 << 20
-	maxStreamErrorBytes      = 1 << 20
-	playgroundExecuteTimeout = 120 * time.Second
+	playgroundRateWindow         = 1 * time.Minute
+	playgroundMaxRequests        = 12
+	maxPlaygroundPeers           = 4096
+	maxPlaygroundBodyBytes       = 12 << 20
+	maxPlaygroundMemoryBodyBytes = 12 << 20
+	maxStreamErrorBytes          = 1 << 20
+	playgroundExecuteTimeout     = 120 * time.Second
 )
+
+var errPlaygroundResponseTooLarge = errors.New("playground response exceeded maximum buffer size")
 
 type PlaygroundRequest struct {
 	Provider    string   `json:"provider"`
+	AccountID   string   `json:"account_id,omitempty"`
 	Endpoint    string   `json:"endpoint"`
 	Model       string   `json:"model"`
 	System      string   `json:"system"`
@@ -39,17 +43,19 @@ type PlaygroundRequest struct {
 }
 
 type PlaygroundResponse struct {
-	OK             bool   `json:"ok"`
-	HTTPStatus     int    `json:"http_status"`
-	DurationMS     int64  `json:"duration_ms"`
-	RoutedProvider string `json:"routed_provider"`
-	RequestID      string `json:"request_id,omitempty"`
-	Response       any    `json:"response"`
+	OK             bool                  `json:"ok"`
+	HTTPStatus     int                   `json:"http_status"`
+	DurationMS     int64                 `json:"duration_ms"`
+	RoutedProvider string                `json:"routed_provider"`
+	RequestID      string                `json:"request_id,omitempty"`
+	ToolCalls      []PlaygroundToolTrace `json:"tool_calls,omitempty"`
+	Response       any                   `json:"response"`
 }
 
 type PlaygroundHandler struct {
 	registry  *Registry
 	gateway   http.Handler
+	extras    GatewayExtras
 	mu        sync.Mutex
 	attempts  map[string][]time.Time
 	nextPrune time.Time
@@ -57,9 +63,19 @@ type PlaygroundHandler struct {
 }
 
 func NewPlaygroundHandler(registry *Registry, gateway http.Handler) *PlaygroundHandler {
+	var extras GatewayExtras
+	if gr, ok := gateway.(*gatewayRouter); ok && gr != nil {
+		extras = gr.extras
+	}
+	return NewPlaygroundHandlerWithExtras(registry, gateway, extras)
+}
+
+// NewPlaygroundHandlerWithExtras constructs a PlaygroundHandler with explicit hosted web tools wiring.
+func NewPlaygroundHandlerWithExtras(registry *Registry, gateway http.Handler, extras GatewayExtras) *PlaygroundHandler {
 	return &PlaygroundHandler{
 		registry: registry,
 		gateway:  gateway,
+		extras:   extras,
 		attempts: make(map[string][]time.Time),
 		now:      time.Now,
 	}
@@ -104,7 +120,7 @@ func (p *PlaygroundHandler) HandleInference(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	subPath, upstreamBody, err := buildPlaygroundUpstreamPayload(input, model, prompt)
+	subPath, payloadMap, upstreamBody, err := buildPlaygroundUpstreamPayloadMap(input, model, prompt)
 	if err != nil {
 		writeAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
@@ -112,6 +128,11 @@ func (p *PlaygroundHandler) HandleInference(w http.ResponseWriter, r *http.Reque
 
 	targetPath := subPath
 	provider := strings.TrimSpace(input.Provider)
+	pin := strings.TrimSpace(input.AccountID)
+	if pin != "" && provider != "chatgpt" && provider != "codebuddy" {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Account selection is not supported for this provider.")
+		return
+	}
 	if provider != "" && provider != "auto" {
 		if !validProviderID(ProviderID(provider)) {
 			writeAuthError(w, http.StatusBadRequest, "invalid_provider", "Invalid provider identifier.")
@@ -127,49 +148,158 @@ func (p *PlaygroundHandler) HandleInference(w http.ResponseWriter, r *http.Reque
 	}
 
 	ctx := withInternalPlaygroundBypass(r.Context())
+	if pin != "" {
+		ctx = context.WithValue(ctx, playgroundAccountPinKey{}, pin)
+	}
 	var cancel context.CancelFunc
 	if _, hasDeadline := ctx.Deadline(); !hasDeadline {
 		ctx, cancel = context.WithTimeout(ctx, playgroundExecuteTimeout)
 		defer cancel()
 	}
 
-	outReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetPath, bytes.NewReader(upstreamBody))
-	if err != nil {
-		writeAuthError(w, http.StatusInternalServerError, "request_build_failed", "Failed to build internal inference request.")
-		return
-	}
-	outReq.Header.Set("Content-Type", "application/json")
+	endpoint := normalizePlaygroundEndpoint(input.Endpoint)
 	if input.Stream {
-		outReq.Header.Set("Accept", "text/event-stream")
-		sw := newPlaygroundStreamWriter(w, provider)
-		p.gateway.ServeHTTP(sw, outReq)
-		if sw.streaming {
-			return
-		}
-		if !sw.wroteHeader {
-			writeAuthError(w, http.StatusBadGateway, "upstream_error", "Empty response from gateway.")
-			return
-		}
-		if routed := strings.TrimSpace(sw.header.Get("X-Unified2API-Provider")); routed != "" {
-			w.Header().Set("X-Unified2API-Provider", routed)
-		} else if provider != "" && provider != "auto" {
-			w.Header().Set("X-Unified2API-Provider", provider)
-		}
-		if reqID := strings.TrimSpace(sw.header.Get("X-Request-Id")); reqID != "" {
-			w.Header().Set("X-Request-Id", reqID)
-		}
-		code, message := extractPlaygroundStreamError(sw.status, sw.buf.Bytes())
-		writeAuthError(w, sw.status, code, message)
+		p.serveStreamingPlayground(ctx, w, provider, endpoint, targetPath, payloadMap, upstreamBody)
 		return
 	}
-	outReq.Header.Set("Accept", "application/json")
+	p.serveNonStreamPlayground(ctx, w, provider, endpoint, targetPath, payloadMap, upstreamBody)
+}
 
-	capture := newMemoryWriter()
+func (p *PlaygroundHandler) serveStreamingPlayground(
+	ctx context.Context,
+	w http.ResponseWriter,
+	provider, endpoint, targetPath string,
+	payloadMap map[string]any,
+	upstreamBody []byte,
+) {
+	bodyBytes := upstreamBody
+	for round := 0; round <= maxPlaygroundToolRounds; round++ {
+		outReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetPath, bytes.NewReader(bodyBytes))
+		if err != nil {
+			if round == 0 {
+				writeAuthError(w, http.StatusInternalServerError, "request_build_failed", "Failed to build internal inference request.")
+			} else {
+				emitPlaygroundStreamErrorEvent(w, http.StatusInternalServerError, []byte("Failed to build continuation request."))
+			}
+			return
+		}
+		outReq.Header.Set("Content-Type", "application/json")
+		outReq.Header.Set("Accept", "text/event-stream")
+
+		relay := newPlaygroundSSERelay(w, endpoint, provider, round > 0)
+		p.gateway.ServeHTTP(relay, outReq)
+		if !relay.streaming {
+			if !relay.wroteHeader {
+				writeAuthError(w, http.StatusBadGateway, "upstream_error", "Empty response from gateway.")
+				return
+			}
+			if routed := strings.TrimSpace(relay.header.Get("X-Unified2API-Provider")); routed != "" {
+				w.Header().Set("X-Unified2API-Provider", routed)
+			} else if provider != "" && provider != "auto" {
+				w.Header().Set("X-Unified2API-Provider", provider)
+			}
+			if reqID := strings.TrimSpace(relay.header.Get("X-Request-Id")); reqID != "" {
+				w.Header().Set("X-Request-Id", reqID)
+			}
+			code, message := extractPlaygroundStreamError(relay.status, relay.errBuf.Bytes())
+			writeAuthError(w, relay.status, code, message)
+			return
+		}
+		if relay.committedError {
+			emitPlaygroundStreamErrorEvent(w, relay.status, relay.errBuf.Bytes())
+			return
+		}
+		if relay.bufferOverflow {
+			emitPlaygroundStreamErrorEvent(w, http.StatusBadGateway, []byte("Upstream stream frame exceeded maximum buffer size."))
+			return
+		}
+		if round > 0 && !relay.wroteHeader {
+			emitPlaygroundStreamErrorEvent(w, http.StatusBadGateway, []byte("Empty response from gateway."))
+			return
+		}
+		if err := relay.FinalizeInput(); err != nil {
+			emitPlaygroundStreamErrorEvent(w, http.StatusBadGateway, []byte(err.Error()))
+			return
+		}
+
+		calls := relay.PendingToolCalls()
+		if len(calls) == 0 || round == maxPlaygroundToolRounds {
+			_ = relay.FlushTerminal()
+			return
+		}
+
+		results := make([]playgroundToolExecResult, len(calls))
+		for i, tc := range calls {
+			res := p.executePlaygroundTool(ctx, tc)
+			results[i] = res
+			emitPlaygroundToolEvent(w, res.Trace)
+		}
+		if txt := relay.assistantText.String(); txt != "" && !strings.HasSuffix(txt, "\n") {
+			emitPlaygroundSeparatorDelta(w, endpoint)
+		}
+		appendToolTurn(endpoint, payloadMap, relay.assistantText.String(), calls, results)
+		encoded, err := json.Marshal(payloadMap)
+		if err != nil {
+			emitPlaygroundStreamErrorEvent(w, http.StatusInternalServerError, []byte(err.Error()))
+			return
+		}
+		bodyBytes = encoded
+	}
+}
+
+func (p *PlaygroundHandler) serveNonStreamPlayground(
+	ctx context.Context,
+	w http.ResponseWriter,
+	provider, endpoint, targetPath string,
+	payloadMap map[string]any,
+	upstreamBody []byte,
+) {
 	started := time.Now()
-	p.gateway.ServeHTTP(capture, outReq)
-	elapsedMS := max(int64(0), time.Since(started).Milliseconds())
+	bodyBytes := upstreamBody
+	var capture *memoryWriter
+	var rawResp []byte
+	var toolTrace []PlaygroundToolTrace
 
-	rawResp := bytes.TrimSpace(capture.buf.Bytes())
+	for round := 0; round <= maxPlaygroundToolRounds; round++ {
+		outReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetPath, bytes.NewReader(bodyBytes))
+		if err != nil {
+			writeAuthError(w, http.StatusInternalServerError, "request_build_failed", "Failed to build internal inference request.")
+			return
+		}
+		outReq.Header.Set("Content-Type", "application/json")
+		outReq.Header.Set("Accept", "application/json")
+
+		capture = newMemoryWriter()
+		p.gateway.ServeHTTP(capture, outReq)
+		if capture.overflowed {
+			capture.status = http.StatusBadGateway
+			rawResp = []byte(`{"error":{"code":"response_too_large","message":"Upstream response exceeded maximum buffer size."}}`)
+			break
+		}
+		rawResp = bytes.TrimSpace(capture.buf.Bytes())
+
+		if capture.status < 200 || capture.status >= 300 || round == maxPlaygroundToolRounds {
+			break
+		}
+		assistantText, calls := extractNonStreamToolCalls(endpoint, rawResp)
+		if len(calls) == 0 {
+			break
+		}
+		results := make([]playgroundToolExecResult, len(calls))
+		for i, tc := range calls {
+			res := p.executePlaygroundTool(ctx, tc)
+			results[i] = res
+			toolTrace = append(toolTrace, res.Trace)
+		}
+		appendToolTurn(endpoint, payloadMap, assistantText, calls, results)
+		encoded, err := json.Marshal(payloadMap)
+		if err != nil {
+			break
+		}
+		bodyBytes = encoded
+	}
+
+	elapsedMS := max(int64(0), time.Since(started).Milliseconds())
 	var responsePayload any = map[string]any{}
 	if len(rawResp) > 0 {
 		if json.Valid(rawResp) {
@@ -195,6 +325,7 @@ func (p *PlaygroundHandler) HandleInference(w http.ResponseWriter, r *http.Reque
 		DurationMS:     elapsedMS,
 		RoutedProvider: routed,
 		RequestID:      requestID,
+		ToolCalls:      toolTrace,
 		Response:       responsePayload,
 	})
 }
@@ -224,6 +355,11 @@ func (p *PlaygroundHandler) allowRequest(peer string) bool {
 }
 
 func buildPlaygroundUpstreamPayload(in PlaygroundRequest, model, prompt string) (string, []byte, error) {
+	subPath, _, encoded, err := buildPlaygroundUpstreamPayloadMap(in, model, prompt)
+	return subPath, encoded, err
+}
+
+func buildPlaygroundUpstreamPayloadMap(in PlaygroundRequest, model, prompt string) (string, map[string]any, []byte, error) {
 	endpoint := strings.TrimSpace(in.Endpoint)
 	if endpoint == "" {
 		endpoint = "chat"
@@ -291,7 +427,7 @@ func buildPlaygroundUpstreamPayload(in PlaygroundRequest, model, prompt string) 
 			}
 			payload["messages"] = msgs
 		} else {
-			payload["messages"] = []map[string]any{{"role": "user", "content": prompt}}
+			payload["messages"] = []any{map[string]any{"role": "user", "content": prompt}}
 		}
 		if len(sysParts) > 0 {
 			payload["system"] = strings.Join(sysParts, "\n\n")
@@ -302,14 +438,14 @@ func buildPlaygroundUpstreamPayload(in PlaygroundRequest, model, prompt string) 
 		}
 		payload["max_tokens"] = maxTokens
 	default:
-		return "", nil, errors.New("endpoint must be chat, responses, or messages")
+		return "", nil, nil, errors.New("endpoint must be chat, responses, or messages")
 	}
 
 	encoded, err := json.Marshal(payload)
 	if err != nil {
-		return "", nil, err
+		return "", nil, nil, err
 	}
-	return subPath, encoded, nil
+	return subPath, payload, encoded, nil
 }
 
 func convertMessagesForAnthropic(messages []any) ([]any, []string) {
@@ -604,12 +740,22 @@ type memoryWriter struct {
 	status      int
 	wroteHeader bool
 	buf         bytes.Buffer
+	maxBytes    int
+	overflowed  bool
 }
 
 func newMemoryWriter() *memoryWriter {
+	return newMemoryWriterWithLimit(maxPlaygroundMemoryBodyBytes)
+}
+
+func newMemoryWriterWithLimit(limit int) *memoryWriter {
+	if limit <= 0 {
+		limit = maxPlaygroundMemoryBodyBytes
+	}
 	return &memoryWriter{
-		header: make(http.Header),
-		status: http.StatusOK,
+		header:   make(http.Header),
+		status:   http.StatusOK,
+		maxBytes: limit,
 	}
 }
 
@@ -626,6 +772,18 @@ func (m *memoryWriter) WriteHeader(code int) {
 func (m *memoryWriter) Write(p []byte) (int, error) {
 	if !m.wroteHeader {
 		m.WriteHeader(http.StatusOK)
+	}
+	if m.maxBytes > 0 {
+		rem := m.maxBytes - m.buf.Len()
+		if rem <= 0 {
+			m.overflowed = true
+			return 0, errPlaygroundResponseTooLarge
+		}
+		if len(p) > rem {
+			_, _ = m.buf.Write(p[:rem])
+			m.overflowed = true
+			return rem, errPlaygroundResponseTooLarge
+		}
 	}
 	return m.buf.Write(p)
 }

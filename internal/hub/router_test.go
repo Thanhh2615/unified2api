@@ -319,6 +319,67 @@ func TestGatewayRouterHealthModelsAndRouting(t *testing.T) {
 	}
 }
 
+func TestGatewayHealthzIsMinimalAndNoStore(t *testing.T) {
+	router, _, _, ocKey, _, _, _ := newThreeProviderTestRouter(t, false, false)
+
+	rec := doJSONReq(t, router, http.MethodGet, "/healthz", "", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /healthz = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", got)
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode /healthz: %v (%s)", err, rec.Body.String())
+	}
+	if body["status"] != "ok" {
+		t.Fatalf("status = %v, want ok", body["status"])
+	}
+	if version, _ := body["version"].(string); version == "" {
+		t.Fatalf("version must be reported, got %v", body["version"])
+	}
+	if _, hasProviders := body["providers"]; hasProviders {
+		t.Fatalf("public /healthz must not disclose providers: %s", rec.Body.String())
+	}
+
+	rec = doJSONReq(t, router, http.MethodGet, "/v1/models", "", nil)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("unauthenticated GET /v1/models = %d, want 401", rec.Code)
+	}
+
+	rec = doJSONReq(t, router, http.MethodPost, "/claude/v1/chat/completions", ocKey, []byte(`{"model":"claude-sonnet-4-5"}`))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("scoped key on /claude route = %d, want 403", rec.Code)
+	}
+}
+
+func TestGatewayRouterSetsSSENoBufferingHeader(t *testing.T) {
+	router, _, allKey, _, oc, _, _ := newThreeProviderTestRouter(t, false, false)
+	oc.handlerFn = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("data: chunk1\n\n"))
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+	}
+
+	rec := doJSONReq(t, router, http.MethodPost, "/v1/chat/completions", allKey, []byte(`{"model":"gpt-5","stream":true}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("streaming request = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	if got := rec.Header().Get("X-Accel-Buffering"); got != "no" {
+		t.Fatalf("X-Accel-Buffering = %q, want no", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("Cache-Control = %q, want no-cache", got)
+	}
+	if !rec.Flushed {
+		t.Fatal("expected the response to be flushed through the gateway router")
+	}
+}
+
 func TestGatewayRouterCrossFailover(t *testing.T) {
 	router, _, allKey, _, _, cl, m3 := newThreeProviderTestRouter(t, true, false)
 
@@ -385,5 +446,344 @@ func TestGatewayRouterPropagatesGatewayAPIKeyContext(t *testing.T) {
 	rec = doJSONReq(t, router, http.MethodPost, "/v1/chat/completions", scopedKey.Key, []byte(`{"model":"claude-sonnet-4-5"}`))
 	if rec.Code != http.StatusOK || sawHandlesScope != "plans" || sawHandlerScope != "plans" {
 		t.Fatalf("/v1/chat/completions failed to propagate GatewayAPIKey: code=%d handles=%q handler=%q", rec.Code, sawHandlesScope, sawHandlerScope)
+	}
+}
+
+func TestRouterExactMatchFirstPreventsVendorHijack(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := RootConfig{
+		Version: 1,
+		Hub: HubConfig{
+			DataDir: dir,
+			Auth:    AuthConfig{Username: "admin", Password: "secret-password-123", SessionTTLMinutes: 60},
+			Routing: RoutingConfig{
+				Priority: []ProviderID{"vendor", "cmdcode", "opencode", "openrouter", "nvidia-nim"},
+			},
+			APIKeys: []APIKeyRecord{
+				{ID: "k-all", Name: "all", Key: "sk-u2a-exact-01", Scopes: []string{"*"}, Enabled: true},
+			},
+		},
+		Providers: map[ProviderID]ProviderEntry{
+			"vendor":     {Enabled: true, Config: json.RawMessage(`{}`)},
+			"cmdcode":    {Enabled: true, Config: json.RawMessage(`{}`)},
+			"opencode":   {Enabled: true, Config: json.RawMessage(`{}`)},
+			"openrouter": {Enabled: true, Config: json.RawMessage(`{}`)},
+			"nvidia-nim": {Enabled: true, Config: json.RawMessage(`{}`)},
+		},
+	}
+	store, err := SaveInitialConfig(cfgPath, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	vendorProv := &mockGatewayProvider{id: "vendor", name: "Vendor", enabled: true, handles: map[string]bool{}}
+	cmdProv := &mockGatewayProvider{id: "cmdcode", name: "CmdCode", enabled: true, handles: map[string]bool{"claude-sonnet": true}}
+	ocProv := &mockGatewayProvider{id: "opencode", name: "OpenCode", enabled: true, handles: map[string]bool{"gpt-5": true}}
+	orProv := &mockGatewayProvider{
+		id:      "openrouter",
+		name:    "OpenRouter",
+		enabled: true,
+		handles: map[string]bool{"vendor/model:free": true, "openrouter/free": true},
+	}
+	nvProv := &mockGatewayProvider{
+		id:      "nvidia-nim",
+		name:    "NVIDIA NIM",
+		enabled: true,
+		handles: map[string]bool{"nvidia/nemotron-3-ultra-550b-a55b": true},
+	}
+
+	reg := NewRegistry()
+	for _, p := range []Provider{vendorProv, cmdProv, ocProv, orProv, nvProv} {
+		if err := reg.Register(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	router := NewGatewayRouter(store, reg, NewKeyStore(store), nil)
+	apiKey := "sk-u2a-exact-01"
+
+	// 1. vendor/model:free must route to openrouter intact, NOT stripped by vendor-named provider.
+	rec := doJSONReq(t, router, http.MethodPost, "/v1/chat/completions", apiKey, []byte(`{"model":"vendor/model:free"}`))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Unified2API-Provider") != "openrouter" || orProv.lastModel != "vendor/model:free" || vendorProv.calls != 0 {
+		t.Fatalf("vendor/model:free hijacked! status=%d provider=%q orModel=%q vendorCalls=%d", rec.Code, rec.Header().Get("X-Unified2API-Provider"), orProv.lastModel, vendorProv.calls)
+	}
+
+	// 2. openrouter/free must NOT strip openrouter/ into "free".
+	rec = doJSONReq(t, router, http.MethodPost, "/v1/chat/completions", apiKey, []byte(`{"model":"openrouter/free"}`))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Unified2API-Provider") != "openrouter" || orProv.lastModel != "openrouter/free" {
+		t.Fatalf("openrouter/free improperly stripped! status=%d provider=%q model=%q", rec.Code, rec.Header().Get("X-Unified2API-Provider"), orProv.lastModel)
+	}
+
+	// 3. nvidia-nim/nvidia/nemotron-3-ultra-550b-a55b strips only nvidia-nim/ prefix.
+	rec = doJSONReq(t, router, http.MethodPost, "/v1/chat/completions", apiKey, []byte(`{"model":"nvidia-nim/nvidia/nemotron-3-ultra-550b-a55b"}`))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Unified2API-Provider") != "nvidia-nim" || nvProv.lastModel != "nvidia/nemotron-3-ultra-550b-a55b" {
+		t.Fatalf("nvidia-nim prefix strip failed: status=%d provider=%q model=%q", rec.Code, rec.Header().Get("X-Unified2API-Provider"), nvProv.lastModel)
+	}
+
+	// 4. Preserve cmdcode/x and opencode/x inline prefix routing.
+	rec = doJSONReq(t, router, http.MethodPost, "/v1/chat/completions", apiKey, []byte(`{"model":"cmdcode/unlisted-x"}`))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Unified2API-Provider") != "cmdcode" || cmdProv.lastModel != "unlisted-x" {
+		t.Fatalf("cmdcode/x regression: status=%d provider=%q model=%q", rec.Code, rec.Header().Get("X-Unified2API-Provider"), cmdProv.lastModel)
+	}
+	rec = doJSONReq(t, router, http.MethodPost, "/v1/chat/completions", apiKey, []byte(`{"model":"opencode/gpt-5"}`))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Unified2API-Provider") != "opencode" || ocProv.lastModel != "gpt-5" {
+		t.Fatalf("opencode/x regression: status=%d provider=%q model=%q", rec.Code, rec.Header().Get("X-Unified2API-Provider"), ocProv.lastModel)
+	}
+}
+
+func TestRouterMultiSlashGlobRules(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := RootConfig{
+		Version: 1,
+		Hub: HubConfig{
+			DataDir: dir,
+			Auth:    AuthConfig{Username: "admin", Password: "secret-password-123", SessionTTLMinutes: 60},
+			Routing: RoutingConfig{
+				DefaultProvider: "nvidia-nim",
+				Priority:        []ProviderID{"nvidia-nim", "openrouter", "cloudflare"},
+				Rules: []RoutingRule{
+					{Match: "*:free", Providers: []ProviderID{"openrouter"}},
+					{Match: "@cf/**", Providers: []ProviderID{"cloudflare"}},
+					{Match: "@cf/*/*", Providers: []ProviderID{"cloudflare"}},
+				},
+			},
+			APIKeys: []APIKeyRecord{
+				{ID: "k-all", Name: "all", Key: "sk-u2a-glob-01", Scopes: []string{"*"}, Enabled: true},
+			},
+		},
+		Providers: map[ProviderID]ProviderEntry{
+			"nvidia-nim": {Enabled: true, Config: json.RawMessage(`{}`)},
+			"openrouter": {Enabled: true, Config: json.RawMessage(`{}`)},
+			"cloudflare": {Enabled: true, Config: json.RawMessage(`{}`)},
+		},
+	}
+	// Verify SaveInitialConfig passes config.go:309 path.Match(rule.Match, "probe").
+	store, err := SaveInitialConfig(cfgPath, cfg, nil)
+	if err != nil {
+		t.Fatalf("SaveInitialConfig rejected multi-segment glob rules: %v", err)
+	}
+
+	nvProv := &mockGatewayProvider{
+		id:      "nvidia-nim",
+		name:    "NVIDIA NIM",
+		enabled: true,
+		handles: map[string]bool{
+			"nvidia/nemotron-3-ultra-550b-a55b:free": true,
+			"@cf/zai-org/glm-4.7-flash":              true,
+		},
+	}
+	orProv := &mockGatewayProvider{
+		id:      "openrouter",
+		name:    "OpenRouter",
+		enabled: true,
+		handles: map[string]bool{
+			"nvidia/nemotron-3-ultra-550b-a55b:free": true,
+		},
+	}
+	cfProv := &mockGatewayProvider{
+		id:      "cloudflare",
+		name:    "Cloudflare",
+		enabled: true,
+		handles: map[string]bool{
+			"@cf/zai-org/glm-4.7-flash": true,
+		},
+	}
+
+	reg := NewRegistry()
+	for _, p := range []Provider{nvProv, orProv, cfProv} {
+		_ = reg.Register(p)
+	}
+	router := NewGatewayRouter(store, reg, NewKeyStore(store), nil)
+
+	// *:free matches multi-slash vendor/model:free -> routes to openrouter even when nvidia-nim is default/first priority!
+	rec := doJSONReq(t, router, http.MethodPost, "/v1/chat/completions", "sk-u2a-glob-01", []byte(`{"model":"nvidia/nemotron-3-ultra-550b-a55b:free"}`))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Unified2API-Provider") != "openrouter" {
+		t.Fatalf("*:free glob rule failed: status=%d provider=%q", rec.Code, rec.Header().Get("X-Unified2API-Provider"))
+	}
+
+	// @cf/** matches multi-slash @cf/zai-org/glm-4.7-flash -> routes to cloudflare!
+	rec = doJSONReq(t, router, http.MethodPost, "/v1/chat/completions", "sk-u2a-glob-01", []byte(`{"model":"@cf/zai-org/glm-4.7-flash"}`))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Unified2API-Provider") != "cloudflare" {
+		t.Fatalf("@cf/** glob rule failed: status=%d provider=%q", rec.Code, rec.Header().Get("X-Unified2API-Provider"))
+	}
+}
+
+// TestRouterMultiStarGlobRuleNotShadowed proves @cf/*/* carries its own weight:
+// with no @cf/** rule registered it still routes the 3-segment
+// @cf/zai-org/glm-4.7-flash to cloudflare, while a 4-segment model does not match.
+func TestRouterMultiStarGlobRuleNotShadowed(t *testing.T) {
+	if !matchRoutingRule("@cf/*/*", "@cf/zai-org/glm-4.7-flash") {
+		t.Fatal("@cf/*/* must match the 3-segment model @cf/zai-org/glm-4.7-flash")
+	}
+	if matchRoutingRule("@cf/*/*", "@cf/zai-org/sub/extra") {
+		t.Fatal("@cf/*/* must not match the 4-segment model @cf/zai-org/sub/extra")
+	}
+
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := RootConfig{
+		Version: 1,
+		Hub: HubConfig{
+			DataDir: dir,
+			Auth:    AuthConfig{Username: "admin", Password: "secret-password-123", SessionTTLMinutes: 60},
+			Routing: RoutingConfig{
+				DefaultProvider: "nvidia-nim",
+				Priority:        []ProviderID{"nvidia-nim", "cloudflare"},
+				Rules: []RoutingRule{
+					// Deliberately no "@cf/**" rule: @cf/*/* must not depend on it.
+					{Match: "@cf/*/*", Providers: []ProviderID{"cloudflare"}},
+				},
+			},
+			APIKeys: []APIKeyRecord{
+				{ID: "k-all", Name: "all", Key: "sk-u2a-glob-02", Scopes: []string{"*"}, Enabled: true},
+			},
+		},
+		Providers: map[ProviderID]ProviderEntry{
+			"nvidia-nim": {Enabled: true, Config: json.RawMessage(`{}`)},
+			"cloudflare": {Enabled: true, Config: json.RawMessage(`{}`)},
+		},
+	}
+	store, err := SaveInitialConfig(cfgPath, cfg, nil)
+	if err != nil {
+		t.Fatalf("SaveInitialConfig rejected @cf/*/* rule: %v", err)
+	}
+
+	// Both providers claim both models, so only the routing rule can pick cloudflare.
+	nvProv := &mockGatewayProvider{
+		id:      "nvidia-nim",
+		name:    "NVIDIA NIM",
+		enabled: true,
+		handles: map[string]bool{
+			"@cf/zai-org/glm-4.7-flash": true,
+			"@cf/zai-org/sub/extra":     true,
+		},
+	}
+	cfProv := &mockGatewayProvider{
+		id:      "cloudflare",
+		name:    "Cloudflare",
+		enabled: true,
+		handles: map[string]bool{
+			"@cf/zai-org/glm-4.7-flash": true,
+			"@cf/zai-org/sub/extra":     true,
+		},
+	}
+
+	reg := NewRegistry()
+	for _, p := range []Provider{nvProv, cfProv} {
+		_ = reg.Register(p)
+	}
+	router := NewGatewayRouter(store, reg, NewKeyStore(store), nil)
+
+	rec := doJSONReq(t, router, http.MethodPost, "/v1/chat/completions", "sk-u2a-glob-02", []byte(`{"model":"@cf/zai-org/glm-4.7-flash"}`))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Unified2API-Provider") != "cloudflare" {
+		t.Fatalf("@cf/*/* rule failed to route 3-segment model: status=%d provider=%q", rec.Code, rec.Header().Get("X-Unified2API-Provider"))
+	}
+
+	rec = doJSONReq(t, router, http.MethodPost, "/v1/chat/completions", "sk-u2a-glob-02", []byte(`{"model":"@cf/zai-org/sub/extra"}`))
+	if rec.Code != http.StatusOK || rec.Header().Get("X-Unified2API-Provider") != "nvidia-nim" {
+		t.Fatalf("@cf/*/* rule must not match 4-segment model, want nvidia-nim: status=%d provider=%q", rec.Code, rec.Header().Get("X-Unified2API-Provider"))
+	}
+}
+
+func TestModelsBareIDTieBreak(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	cfg := RootConfig{
+		Version: 1,
+		Hub: HubConfig{
+			DataDir: dir,
+			Auth:    AuthConfig{Username: "admin", Password: "secret-password-123", SessionTTLMinutes: 60},
+			Routing: RoutingConfig{
+				Priority:             []ProviderID{"opencode", "claude", "cmdcode", "gemini", "openrouter", "cloudflare", "nvidia-nim"},
+				ExposePrefixedModels: true,
+			},
+			APIKeys: []APIKeyRecord{
+				{ID: "k-all", Name: "all", Key: "sk-u2a-models-01", Scopes: []string{"*"}, Enabled: true},
+			},
+		},
+		Providers: map[ProviderID]ProviderEntry{
+			"opencode":   {Enabled: true, Config: json.RawMessage(`{}`)},
+			"claude":     {Enabled: true, Config: json.RawMessage(`{}`)},
+			"cmdcode":    {Enabled: true, Config: json.RawMessage(`{}`)},
+			"gemini":     {Enabled: true, Config: json.RawMessage(`{}`)},
+			"openrouter": {Enabled: true, Config: json.RawMessage(`{}`)},
+			"cloudflare": {Enabled: true, Config: json.RawMessage(`{}`)},
+			"nvidia-nim": {Enabled: true, Config: json.RawMessage(`{}`)},
+		},
+	}
+	store, err := SaveInitialConfig(cfgPath, cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	reg := NewRegistry()
+	providers := []*mockGatewayProvider{
+		{id: "opencode", name: "OpenCode", enabled: true, models: []ProviderModel{{ID: "glm-5", Provider: "opencode"}}},
+		{id: "claude", name: "Claude", enabled: true, models: []ProviderModel{{ID: "claude-sonnet-4-5", Provider: "claude"}}},
+		{id: "cmdcode", name: "CmdCode", enabled: true, models: []ProviderModel{{ID: "cc-model", Provider: "cmdcode"}}},
+		{id: "gemini", name: "Gemini", enabled: true, models: []ProviderModel{{ID: "gemini-3.5-flash-lite", Provider: "gemini"}, {ID: "shared-tie-model", Provider: "gemini"}}},
+		{id: "openrouter", name: "OpenRouter", enabled: true, models: []ProviderModel{{ID: "shared-tie-model", Provider: "openrouter"}, {ID: "nvidia/nemotron-3-ultra-550b-a55b:free", Provider: "openrouter"}}},
+		{id: "cloudflare", name: "Cloudflare", enabled: true, models: []ProviderModel{{ID: "@cf/zai-org/glm-4.7-flash", Provider: "cloudflare"}}},
+		{id: "nvidia-nim", name: "NVIDIA NIM", enabled: true, models: []ProviderModel{{ID: "nvidia/nemotron-3-ultra-550b-a55b", Provider: "nvidia-nim"}}},
+	}
+	for _, p := range providers {
+		if err := reg.Register(p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	router := NewGatewayRouter(store, reg, NewKeyStore(store), nil)
+
+	rec := doJSONReq(t, router, http.MethodGet, "/v1/models", "sk-u2a-models-01", nil)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /v1/models = %d", rec.Code)
+	}
+	var resp struct {
+		Data []struct {
+			ID       string `json:"id"`
+			Provider string `json:"provider"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	owners := make(map[string]string)
+	for _, item := range resp.Data {
+		owners[item.ID] = item.Provider
+	}
+	// First-provider-wins: gemini precedes openrouter in Priority.
+	if owners["shared-tie-model"] != "gemini" {
+		t.Fatalf("bare ID tie-break owner = %q, want gemini", owners["shared-tie-model"])
+	}
+	if owners["openrouter/shared-tie-model"] != "openrouter" {
+		t.Fatalf("expected prefixed openrouter/shared-tie-model, got %q", owners["openrouter/shared-tie-model"])
+	}
+	if owners["nvidia/nemotron-3-ultra-550b-a55b"] != "nvidia-nim" {
+		t.Fatalf("bare nvidia model owner = %q, want nvidia-nim", owners["nvidia/nemotron-3-ultra-550b-a55b"])
+	}
+	if owners["nvidia-nim/nvidia/nemotron-3-ultra-550b-a55b"] != "nvidia-nim" {
+		t.Fatalf("expected ExposePrefixedModels to emit nvidia-nim/nvidia/nemotron-3-ultra-550b-a55b, got %q", owners["nvidia-nim/nvidia/nemotron-3-ultra-550b-a55b"])
+	}
+}
+
+func TestGatewayRouterNilRegistryDoesNotPanic(t *testing.T) {
+	store := seedConfig(t, RootConfig{
+		Hub: HubConfig{
+			APIKeys: []APIKeyRecord{{ID: "k1", Name: "all", Key: "sk-u2a-nilreg", Scopes: []string{"*"}, Enabled: true}},
+		},
+	})
+	router := NewGatewayRouter(store, nil, NewKeyStore(store), nil)
+
+	rec := doJSONReq(t, router, http.MethodPost, "/claude/v1/messages", "sk-u2a-nilreg", []byte(`{"model":"claude-sonnet"}`))
+	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "provider not found") {
+		t.Fatalf("explicit provider with nil registry = %d: %s, want 404 provider not found", rec.Code, rec.Body.String())
+	}
+
+	g := router.(*gatewayRouter)
+	inlineRec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	g.handleInlinePrefixedProvider(inlineRec, req, APIKeyRecord{ID: "k1", Scopes: []string{"*"}}, false, "claude", "claude-sonnet", []byte(`{"model":"claude/claude-sonnet"}`), false)
+	if inlineRec.Code != http.StatusNotFound || !strings.Contains(inlineRec.Body.String(), "provider_not_found") {
+		t.Fatalf("inline prefixed provider with nil registry = %d: %s, want 404 provider_not_found", inlineRec.Code, inlineRec.Body.String())
 	}
 }

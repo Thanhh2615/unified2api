@@ -6,8 +6,12 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strings"
+	"time"
+
+	"unified2api/internal/buildinfo"
 )
 
 func (s *AdminServer) handleListKeys(w http.ResponseWriter, _ *http.Request) {
@@ -22,9 +26,9 @@ func (s *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var input struct {
-		Name           string                        `json:"name"`
-		Key            string                        `json:"key"`
-		Scopes         []string                      `json:"scopes"`
+		Name           string                          `json:"name"`
+		Key            string                          `json:"key"`
+		Scopes         []string                        `json:"scopes"`
 		ProviderScopes map[ProviderID]ProviderKeyScope `json:"provider_scopes"`
 	}
 	if err := decodeStrictObject(body, &input); err != nil {
@@ -53,7 +57,7 @@ func (s *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusBadRequest, "create_key_failed", err.Error())
 		return
 	}
-	s.store.RefreshRedactor(s.registry.AllSecrets()...)
+	s.refreshAllSecrets()
 
 	var view APIKeyView
 	for _, candidate := range s.keys.ListMasked() {
@@ -131,8 +135,50 @@ func (s *AdminServer) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, status, "delete_key_failed", err.Error())
 		return
 	}
-	s.store.RefreshRedactor(s.registry.AllSecrets()...)
+	s.refreshAllSecrets()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *AdminServer) handleAdminHealthz(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	writeAuthJSON(w, http.StatusOK, map[string]any{
+		"status":  "ok",
+		"version": buildinfo.Version,
+		"channel": string(s.channel),
+		"boot_id": s.bootID,
+	})
+}
+
+func (s *AdminServer) handleRestart(w http.ResponseWriter, _ *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.onRestart == nil {
+		writeAuthJSON(w, http.StatusOK, map[string]any{
+			"restarting": false,
+			"manual":     true,
+			"reason":     "manual_restart_required",
+			"boot_id":    s.bootID,
+		})
+		return
+	}
+	if !s.restarting.CompareAndSwap(false, true) {
+		writeAuthError(w, http.StatusConflict, "restart_in_progress", "A process restart is already in progress.")
+		return
+	}
+
+	writeAuthJSON(w, http.StatusOK, map[string]any{
+		"restarting": true,
+		"boot_id":    s.bootID,
+	})
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+
+	trigger := s.onRestart
+	go func() {
+		// Allow the HTTP response to flush cleanly before graceful shutdown begins.
+		time.Sleep(250 * time.Millisecond)
+		trigger()
+	}()
 }
 
 func (s *AdminServer) handleGetUpdates(w http.ResponseWriter, r *http.Request) {
@@ -154,6 +200,48 @@ func (s *AdminServer) handleCheckUpdates(w http.ResponseWriter, r *http.Request)
 	writeAuthJSON(w, http.StatusOK, snap)
 }
 
+func (s *AdminServer) handleApplyUpdate(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if s.channel != ChannelProduction {
+		writeAuthError(w, http.StatusForbidden, "update_apply_forbidden", "Self-update is only enabled on the production channel.")
+		return
+	}
+	if s.releaseApplier == nil {
+		writeAuthError(w, http.StatusServiceUnavailable, "update_applier_unavailable", "Release update applier is not configured.")
+		return
+	}
+
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
+	if err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Could not read update apply payload.")
+		return
+	}
+	var input struct {
+		Version string `json:"version"`
+	}
+	if len(strings.TrimSpace(string(body))) > 0 {
+		if err := decodeStrictObject(body, &input); err != nil {
+			writeAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
+			return
+		}
+	}
+
+	res, err := s.releaseApplier.Apply(r.Context(), input.Version)
+	if err != nil {
+		var applyErr *ReleaseApplyError
+		if errors.As(err, &applyErr) {
+			writeAuthError(w, applyErr.StatusCode, applyErr.Code, applyErr.Message)
+			return
+		}
+		writeAuthError(w, http.StatusBadGateway, "update_apply_failed", err.Error())
+		return
+	}
+	writeAuthJSON(w, http.StatusOK, res)
+	if f, ok := w.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
 func (s *AdminServer) handleProviderAdmin(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/providers/")
 	idStr, subPath, _ := strings.Cut(rest, "/")
@@ -171,7 +259,47 @@ func (s *AdminServer) handleProviderAdmin(w http.ResponseWriter, r *http.Request
 		s.serveMirrorProviderConfig(w, r, providerID, handler)
 		return
 	}
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		sw := &statusCaptureWriter{ResponseWriter: w, status: http.StatusOK}
+		handler.ServeHTTP(sw, r)
+		if sw.status >= http.StatusOK && sw.status < http.StatusMultipleChoices {
+			s.refreshAllSecrets()
+		}
+		return
+	}
 	handler.ServeHTTP(w, r)
+}
+
+type statusCaptureWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (w *statusCaptureWriter) WriteHeader(code int) {
+	if !w.wroteHeader && (code < 100 || code >= 200) {
+		w.status = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCaptureWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.status = http.StatusOK
+		w.wroteHeader = true
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *statusCaptureWriter) Flush() {
+	if f, ok := w.ResponseWriter.(http.Flusher); ok {
+		f.Flush()
+	}
+}
+
+func (w *statusCaptureWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
 }
 
 func (s *AdminServer) serveMirrorProviderConfig(w http.ResponseWriter, r *http.Request, id ProviderID, handler http.Handler) {
@@ -190,7 +318,7 @@ func (s *AdminServer) serveMirrorProviderConfig(w http.ResponseWriter, r *http.R
 		return
 	}
 	if r.Method == http.MethodPut {
-		s.store.RefreshRedactor(s.registry.AllSecrets()...)
+		s.refreshAllSecrets()
 	}
 
 	var payload map[string]json.RawMessage
@@ -253,34 +381,50 @@ func (s *AdminServer) providerMirrorRestartFields(id ProviderID) []string {
 }
 
 func (s *AdminServer) mirrorLaunchURLs(r *http.Request, ticket string) (string, string) {
-	listen := s.effective.Mirrors["claude"]
-	if listen == "" {
-		if mp, ok := s.registry.Get("claude"); ok {
+	return s.mirrorLaunchURLsFor("claude", r, ticket)
+}
+
+func (s *AdminServer) mirrorLaunchURLsFor(providerID ProviderID, r *http.Request, ticket string) (string, string) {
+	key := string(providerID)
+	listen := s.effective.Mirrors[key]
+	if listen == "" && s.registry != nil {
+		if mp, ok := s.registry.Get(providerID); ok {
 			if m, isMirror := mp.(MirrorProvider); isMirror {
 				listen = m.MirrorListenAddr()
 			}
 		}
 	}
 	if listen == "" {
-		listen = "127.0.0.1:8789"
+		if providerID == "gemini" {
+			listen = "127.0.0.1:8790"
+		} else {
+			listen = "127.0.0.1:8789"
+		}
 	}
 
 	mHost, mPort, err := net.SplitHostPort(listen)
 	if err != nil || mPort == "" {
 		mHost = "127.0.0.1"
-		mPort = "8789"
+		if providerID == "gemini" {
+			mPort = "8790"
+		} else {
+			mPort = "8789"
+		}
 	}
+	reqHost := mirrorRequestHost(r)
 	if mHost == "" || mHost == "0.0.0.0" || mHost == "::" {
-		if r != nil && r.Host != "" {
-			if reqHost, _, hErr := net.SplitHostPort(r.Host); hErr == nil && reqHost != "" {
-				mHost = reqHost
-			} else if !strings.Contains(r.Host, ":") {
-				mHost = r.Host
-			}
+		if reqHost != "" {
+			mHost = reqHost
 		}
 		if mHost == "" || mHost == "0.0.0.0" || mHost == "::" {
 			mHost = "127.0.0.1"
 		}
+	} else if mHost == "127.0.0.1" && strings.EqualFold(reqHost, "localhost") {
+		// Keep the mirror iframe same-site with a localhost WebUI so Chromium does not
+		// drop SameSite=Lax mirror session cookies across localhost vs 127.0.0.1.
+		mHost = "localhost"
+	} else if strings.EqualFold(mHost, "localhost") && reqHost == "127.0.0.1" {
+		mHost = "127.0.0.1"
 	}
 
 	scheme := "http"
@@ -290,4 +434,32 @@ func (s *AdminServer) mirrorLaunchURLs(r *http.Request, ticket string) (string, 
 	origin := scheme + "://" + net.JoinHostPort(mHost, mPort)
 	target := origin + "/__hub_launch?ticket=" + ticket
 	return target, target
+}
+
+func mirrorRequestHost(r *http.Request) string {
+	if r == nil {
+		return ""
+	}
+	host := extractHostOnly(r.Host)
+	if host == "127.0.0.1" {
+		if originRaw := strings.TrimSpace(r.Header.Get("Origin")); originRaw != "" {
+			if u, err := url.Parse(originRaw); err == nil {
+				if originHost := extractHostOnly(u.Host); strings.EqualFold(originHost, "localhost") {
+					return "localhost"
+				}
+			}
+		}
+	}
+	return host
+}
+
+func extractHostOnly(hostport string) string {
+	trimmed := strings.TrimSpace(hostport)
+	if trimmed == "" {
+		return ""
+	}
+	if h, _, err := net.SplitHostPort(trimmed); err == nil {
+		return strings.Trim(h, "[]")
+	}
+	return strings.Trim(trimmed, "[]")
 }
