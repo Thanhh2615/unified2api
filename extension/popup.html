@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <meta name="color-scheme" content="light dark" />
+  <title>Unified2API Bridge</title>
+  <link rel="stylesheet" href="popup.css" />
+</head>
+<body>
+  <main class="shell">
+    <header class="topbar">
+      <div class="brand">
+        <img src="icons/icon-32.png" alt="" width="24" height="24" class="brand-logo" />
+        <div class="brand-copy">
+          <h1>Unified2API</h1>
+          <span class="brand-tag">Bridge</span>
+        </div>
+      </div>
+
+      <div class="topbar-right">
+        <button id="theme-btn" type="button" class="icon-btn" title="Đổi giao diện sáng/tối" aria-label="Đổi giao diện sáng/tối">
+          <svg id="theme-icon-sun" class="hidden" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="4"/><path d="M12 2v2"/><path d="M12 20v2"/><path d="m4.93 4.93 1.41 1.41"/><path d="m17.66 17.66 1.41 1.41"/><path d="M2 12h2"/><path d="M20 12h2"/><path d="m6.34 17.66-1.41 1.41"/><path d="m19.07 4.93-1.41 1.41"/>
+          </svg>
+          <svg id="theme-icon-moon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>
+          </svg>
+        </button>
+
+        <span id="status-pill" class="status-pill" data-state="unpaired">
+          <span class="status-dot" aria-hidden="true"></span>
+          <span id="status-text">Chưa kết nối</span>
+        </span>
+      </div>
+    </header>
+
+    <div id="alert" class="alert hidden" role="status" aria-live="polite"></div>
+
+    <!-- Unpaired / Revoked View -->
+    <section id="pair-view" class="card">
+      <div class="card-head">
+        <div>
+          <h2>Ghép nối với Unified2API</h2>
+          <p class="sub">Mở WebUI → chọn <strong>Extension</strong> → <strong>Tạo mã ghép nối</strong> rồi dán vào đây.</p>
+        </div>
+      </div>
+
+      <form id="pair-form" class="stack-sm">
+        <label class="field">
+          <span>Địa chỉ máy chủ cục bộ</span>
+          <input id="bridge-url" type="url" value="http://127.0.0.1:8081" spellcheck="false" autocomplete="off" required />
+        </label>
+
+        <label class="field">
+          <span>Mã ghép nối 1 lần (64 ký tự)</span>
+          <input id="pair-code" type="password" placeholder="Dán mã 64 ký tự từ Unified2API" maxlength="64" spellcheck="false" autocomplete="off" required />
+        </label>
+
+        <div class="row-actions">
+          <button id="pair-btn" type="submit" class="btn btn-primary grow">Kết nối</button>
+          <button id="open-webui-btn" type="button" class="btn btn-secondary">Mở WebUI</button>
+        </div>
+      </form>
+    </section>
+
+    <!-- Connected / Offline View -->
+    <div id="connected-view" class="stack hidden">
+      <!-- Active Tab Smart Capture Card -->
+      <section class="card">
+        <div class="tab-context">
+          <div class="tab-context-left">
+            <span class="context-eyebrow" id="tab-eyebrow">Tab hiện tại</span>
+            <h2 id="tab-title">Sẵn sàng nhận key</h2>
+          </div>
+          <span id="tab-provider-badge" class="pill hidden"></span>
+        </div>
+
+        <p id="tab-hint" class="sub"></p>
+
+        <!-- Primary action buttons tailored to active tab -->
+        <div id="tab-primary-actions" class="row-actions">
+          <button id="scan-tab-btn" type="button" class="btn btn-primary grow hidden">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M3 7V5a2 2 0 0 1 2-2h2"/><path d="M17 3h2a2 2 0 0 1 2 2v2"/><path d="M21 17v2a2 2 0 0 1-2 2h-2"/><path d="M7 21H5a2 2 0 0 1-2-2v-2"/><circle cx="12" cy="12" r="3"/>
+            </svg>
+            <span>Quét key trên tab này</span>
+          </button>
+
+          <button id="clipboard-btn" type="button" class="btn btn-secondary grow">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect width="8" height="4" x="8" y="2" rx="1" ry="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
+            </svg>
+            <span>Dán từ Clipboard</span>
+          </button>
+
+          <button id="sync-claude-btn" type="button" class="btn btn-primary grow hidden">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>
+            </svg>
+            <span>Đồng bộ Claude ngay</span>
+          </button>
+
+          <button id="sync-gemini-btn" type="button" class="btn btn-primary grow hidden">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>
+            </svg>
+            <span>Đồng bộ Gemini ngay</span>
+          </button>
+        </div>
+
+        <button id="openrouter-oauth-btn" type="button" class="btn btn-accent-soft full hidden">
+          <span>Đăng nhập OpenRouter 1 chạm (OAuth PKCE)</span>
+        </button>
+
+        <!-- Candidate Picker (shown when Scan or Clipboard detects keys) -->
+        <div id="candidates-box" class="candidates hidden"></div>
+
+        <!-- Cloudflare Account Disambiguation Box -->
+        <div id="cf-account-box" class="cf-box hidden">
+          <div class="cf-head">
+            <span class="section-label">Chọn hoặc nhập Cloudflare Account ID</span>
+          </div>
+          <select id="cf-account-select" class="input hidden"></select>
+          <div class="row-actions">
+            <input id="cf-account-input" type="text" class="input mono grow" placeholder="Account ID (32 ký tự hex)" spellcheck="false" autocomplete="off" />
+            <button id="cf-account-confirm" type="button" class="btn btn-primary">Xác nhận</button>
+          </div>
+        </div>
+
+        <!-- Secure Quick-Paste Form (works for any portal / clipboard writeText fallback) -->
+        <form id="quick-send-form" class="quick-form">
+          <div class="quick-row">
+            <input id="quick-key-input" type="password" class="input mono grow" placeholder="Hoặc dán trực tiếp API key / sessionKey…" spellcheck="false" autocomplete="off" />
+            <button id="quick-send-btn" type="submit" class="btn btn-secondary">Gửi</button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Claude Auto-Sync Compact Status Row -->
+      <section class="card card-compact">
+        <div class="row-between">
+          <div class="stack-xs min-w-0">
+            <div class="row-inline">
+              <span class="label-strong">Claude.ai</span>
+              <span id="claude-status-badge" class="pill">Tự động</span>
+            </div>
+            <span id="claude-meta" class="meta-text truncate">Tự theo dõi cookie khi đăng nhập</span>
+          </div>
+          <button id="sync-claude-mini-btn" type="button" class="btn btn-ghost">Đồng bộ</button>
+        </div>
+      </section>
+
+      <!-- Gemini Auto-Sync Card -->
+      <section class="card card-compact stack-sm">
+        <div class="row-between">
+          <div class="stack-xs min-w-0">
+            <div class="row-inline">
+              <span class="label-strong">Gemini</span>
+              <span id="gemini-status-badge" class="pill">Tự động</span>
+              <span id="gemini-osid-badge" class="pill">OSID</span>
+              <span id="gemini-1psidts-badge" class="pill">1PSIDTS</span>
+            </div>
+            <span id="gemini-meta" class="meta-text truncate">Tự theo dõi cookie gemini.google.com</span>
+          </div>
+          <button id="sync-gemini-mini-btn" type="button" class="btn btn-ghost">Đồng bộ</button>
+        </div>
+        <div class="gemini-prefs-row">
+          <select id="gemini-authuser-select" class="input gemini-slot-select" aria-label="Tài khoản Google /u/N/">
+            <option value="0">/u/0/</option>
+            <option value="1">/u/1/</option>
+            <option value="2">/u/2/</option>
+            <option value="3">/u/3/</option>
+            <option value="4">/u/4/</option>
+            <option value="5">/u/5/</option>
+            <option value="6">/u/6/</option>
+            <option value="7">/u/7/</option>
+            <option value="8">/u/8/</option>
+            <option value="9">/u/9/</option>
+          </select>
+          <input id="gemini-label-input" type="text" class="input grow" placeholder="Tên gợi nhớ (vd: gmail-chinh)" spellcheck="false" autocomplete="off" />
+        </div>
+        <div id="gemini-osid-warning" class="meta-text warn-text hidden"></div>
+      </section>
+
+      <!-- Quick Portal Links -->
+      <section class="card card-compact stack-sm">
+        <div class="row-between">
+          <span class="section-label">Mở nhanh cổng hỗ trợ</span>
+          <button id="open-webui-connected-btn" type="button" class="link-btn">Mở WebUI ↗</button>
+        </div>
+        <div class="portal-grid">
+          <a class="portal-chip" href="https://gemini.google.com" target="_blank" rel="noreferrer">Gemini</a>
+          <a class="portal-chip" href="https://claude.ai" target="_blank" rel="noreferrer">Claude</a>
+          <a class="portal-chip" href="https://openrouter.ai/settings/keys" target="_blank" rel="noreferrer">OpenRouter</a>
+          <a class="portal-chip" href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noreferrer">Cloudflare</a>
+          <a class="portal-chip" href="https://build.nvidia.com/explore/discover" target="_blank" rel="noreferrer">NVIDIA</a>
+          <a class="portal-chip" href="https://commandcode.ai/studio" target="_blank" rel="noreferrer">CmdCode</a>
+        </div>
+      </section>
+
+      <!-- Recent Activity -->
+      <section class="card card-compact stack-sm">
+        <span class="section-label">Đồng bộ gần đây</span>
+        <ul id="recent-list" class="recent-list"></ul>
+      </section>
+
+      <!-- Connection Footer -->
+      <footer class="footer">
+        <span id="connected-url" class="mono meta-text truncate">http://127.0.0.1:8081</span>
+        <div class="row-inline">
+          <button id="check-health-btn" type="button" class="link-btn">Kiểm tra</button>
+          <span class="sep">·</span>
+          <button id="disconnect-btn" type="button" class="link-btn danger">Ngắt kết nối</button>
+        </div>
+      </footer>
+    </div>
+  </main>
+
+  <script src="key-patterns.js"></script>
+  <script src="popup.js"></script>
+</body>
+</html>
