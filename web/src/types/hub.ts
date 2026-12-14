@@ -293,3 +293,13 @@ export interface TunnelConfigUpdate {
   ngrok_binary?: string;
   tailscale_binary?: string;
 }
+
+export interface DataImportStageResult {
+  staged: boolean;
+  files_count: number;
+  included_paths: string[];
+  restarting?: boolean;
+  manual?: boolean;
+  boot_id?: string;
+  requires_relogin?: boolean;
+}

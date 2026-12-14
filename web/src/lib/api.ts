@@ -57,11 +57,12 @@ function extractError(payload: unknown, fallbackStatus: number): { code: string;
   return { code: `http_${fallbackStatus}`, message: `Request failed with HTTP ${fallbackStatus}` };
 }
 
-export async function apiRequest<T>(url: string, init: RequestInit = {}): Promise<T> {
+async function sendAuthenticatedRequest(url: string, init: RequestInit = {}): Promise<Response> {
   const capturedVersion = sessionVersion;
   const method = (init.method ?? "GET").toUpperCase();
   const headers = new Headers(init.headers);
-  if (init.body !== undefined && !headers.has("Content-Type")) {
+  const isFormData = typeof FormData !== "undefined" && init.body instanceof FormData;
+  if (init.body !== undefined && !isFormData && !headers.has("Content-Type")) {
     headers.set("Content-Type", "application/json");
   }
   if (method !== "GET" && method !== "HEAD" && csrfToken !== "") {
@@ -83,6 +84,26 @@ export async function apiRequest<T>(url: string, init: RequestInit = {}): Promis
     unauthorizedHandler?.();
   }
 
+  return response;
+}
+
+export function parseContentDispositionFilename(header: string | null, fallback: string): string {
+  if (!header) return fallback;
+  const match = /filename\*?=(?:UTF-8''|")?([^\r\n";]+)/i.exec(header);
+  if (!match?.[1]) return fallback;
+  let candidate = match[1].trim().replace(/^["']|["']$/g, "");
+  try {
+    candidate = decodeURIComponent(candidate);
+  } catch {
+    // keep raw segment when percent-encoding is malformed
+  }
+  const base = candidate.split(/[/\\]/).pop()?.trim() ?? "";
+  return base !== "" ? base : fallback;
+}
+
+export async function apiRequest<T>(url: string, init: RequestInit = {}): Promise<T> {
+  const response = await sendAuthenticatedRequest(url, init);
+
   if (response.status === 204) {
     return undefined as T;
   }
@@ -103,6 +124,38 @@ export async function apiRequest<T>(url: string, init: RequestInit = {}): Promis
   }
 
   return parsed as T;
+}
+
+export async function apiDownloadPost(
+  url: string,
+  body: unknown,
+  fallbackFilename: string,
+): Promise<{ blob: Blob; filename: string }> {
+  const response = await sendAuthenticatedRequest(url, {
+    method: "POST",
+    body: JSON.stringify(body),
+  });
+
+  if (!response.ok) {
+    const text = await response.text();
+    let parsed: unknown = text;
+    if (text.trim() !== "") {
+      try {
+        parsed = JSON.parse(text) as unknown;
+      } catch {
+        // keep raw response text
+      }
+    }
+    const err = extractError(parsed, response.status);
+    throw new ApiError(response.status, err.code, err.message);
+  }
+
+  const blob = await response.blob();
+  const filename = parseContentDispositionFilename(
+    response.headers.get("Content-Disposition"),
+    fallbackFilename,
+  );
+  return { blob, filename };
 }
 
 export async function streamSSEPost(

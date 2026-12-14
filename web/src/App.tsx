@@ -393,6 +393,7 @@ function DashboardApp() {
             <HubSettingsPage
               session={session}
               onRequestRestart={requestRestart}
+              onTransferBusyChange={handleRestartBusyChange}
               onAccountUpdated={() => {
                 bumpSessionVersion();
                 setCsrfToken("");

@@ -1,10 +1,11 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
-import { FolderOpen, Plus, RefreshCw, RotateCw, Save, ShieldCheck, Trash2 } from "lucide-react";
+import { Download, FolderOpen, Plus, RefreshCw, RotateCw, Save, ShieldCheck, Trash2, Upload } from "lucide-react";
 import { apiRequest } from "../../lib/api";
 import { formatDateTime } from "../../lib/format";
 import { useI18n } from "../../i18n";
 import { useToast } from "../../components/Toast";
 import { Badge } from "../../components/Badge";
+import { DataTransferModal, type DataTransferMode } from "../../components/DataTransferModal";
 import { TunnelPublishPanel } from "../../components/TunnelPublishPanel";
 import type { HubSettingsView, RoutingRule, SessionInfo } from "../../types/hub";
 
@@ -12,10 +13,12 @@ export function HubSettingsPage({
   session,
   onAccountUpdated,
   onRequestRestart,
+  onTransferBusyChange,
 }: {
   session: SessionInfo;
   onAccountUpdated: () => void;
   onRequestRestart?: (reason?: string) => void;
+  onTransferBusyChange?: (busy: boolean) => void;
 }) {
   const { t, locale } = useI18n();
   const tRef = useRef(t);
@@ -42,6 +45,10 @@ export function HubSettingsPage({
   const [newUsername, setNewUsername] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [updatingAccount, setUpdatingAccount] = useState(false);
+  const [transferModal, setTransferModal] = useState<{ open: boolean; mode: DataTransferMode }>({
+    open: false,
+    mode: "export",
+  });
 
   const syncFromView = (res: HubSettingsView) => {
     setSettings(res);
@@ -337,6 +344,37 @@ export function HubSettingsPage({
               setSettings((prev) => (prev ? { ...prev, public_gateway_url: next } : prev))
             }
           />
+
+          <section className="panel-surface p-3 space-y-2.5">
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="min-w-0 space-y-0.5">
+                <h2 className="text-sm font-semibold text-[var(--text-1)]">
+                  {t("hub.settings.dataTransfer.title")}
+                </h2>
+                <p className="text-xs leading-relaxed text-[var(--text-2)]">
+                  {t("hub.settings.dataTransfer.desc")}
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setTransferModal({ open: true, mode: "export" })}
+                className="btn-primary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
+              >
+                <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>{t("hub.settings.dataTransfer.exportBtn")}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTransferModal({ open: true, mode: "import" })}
+                className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              >
+                <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>{t("hub.settings.dataTransfer.importBtn")}</span>
+              </button>
+            </div>
+          </section>
 
           <section className="panel-surface p-3 space-y-2.5">
             <h2 className="text-sm font-semibold text-[var(--text-1)]">{t("hub.settings.search")}</h2>
@@ -636,6 +674,13 @@ export function HubSettingsPage({
           </form>
         </div>
       </div>
+
+      <DataTransferModal
+        open={transferModal.open}
+        mode={transferModal.mode}
+        onClose={() => setTransferModal((prev) => ({ ...prev, open: false }))}
+        onBusyChange={onTransferBusyChange}
+      />
     </div>
   );
 }
