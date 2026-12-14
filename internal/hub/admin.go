@@ -329,6 +329,8 @@ func (s *AdminServer) buildHandler() http.Handler {
 	mux.Handle("GET /api/hub/settings", withAuth(s.handleGetSettings))
 	mux.Handle("PUT /api/hub/settings", withCSRF(s.handlePutSettings))
 	mux.Handle("POST /api/hub/config/reload", withCSRF(s.handleReloadConfigWithPool))
+	mux.Handle("POST /api/hub/data/export", withCSRF(s.handleDataExport))
+	mux.Handle("POST /api/hub/data/import", withCSRF(s.handleDataImport))
 	mux.Handle("POST /api/hub/restart", withCSRF(s.handleRestart))
 	mux.Handle("GET /api/hub/pool/proxies", withAuth(s.handleGetPoolProxies))
 	mux.Handle("PUT /api/hub/pool/proxies", withCSRF(s.handlePutPoolProxies))

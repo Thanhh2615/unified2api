@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"net/http"
@@ -487,4 +488,52 @@ func TestConvertSharedResilienceAndPoolAdapterPreserveBoolFlags(t *testing.T) {
 	}
 
 	var _ freekit.ResilienceConfig = converted
+}
+
+func TestMainImportBackupFlagRestoresBeforeBoot(t *testing.T) {
+	srcDir := t.TempDir()
+	srcData := filepath.Join(srcDir, "data")
+	if err := os.MkdirAll(srcData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srcCfgPath := filepath.Join(srcData, "config.json")
+	srcStore, err := hub.SaveInitialConfig(srcCfgPath, hub.RootConfig{
+		Version: 1,
+		Hub: hub.HubConfig{
+			DataDir: ".",
+			Auth:    hub.AuthConfig{Username: "admin", Password: "secret-password-123", SessionTTLMinutes: 60},
+			APIKeys: []hub.APIKeyRecord{{ID: "k-cli", Name: "cli", Key: "sk-cli-restore", Scopes: []string{"*"}, Enabled: true}},
+		},
+	}, security.NewRedactor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(srcData, "bridge_tokens.json"), []byte(`{"version":1,"tokens":[]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var zipBuf bytes.Buffer
+	if _, err := hub.ExportDataBackupZip(context.Background(), srcStore, "v1.2.3", &zipBuf); err != nil {
+		t.Fatal(err)
+	}
+	zipPath := filepath.Join(t.TempDir(), "u2a-backup.zip")
+	if err := os.WriteFile(zipPath, zipBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	dstData := filepath.Join(t.TempDir(), "data")
+	dstCfg := filepath.Join(dstData, "config.json")
+	if err := run([]string{"-config", dstCfg, "-import-backup", zipPath, "-import-only"}); err != nil {
+		t.Fatalf("run -import-backup failed: %v", err)
+	}
+	loaded, err := hub.NewConfigStore(dstCfg, security.NewRedactor())
+	if err != nil {
+		t.Fatalf("load restored config: %v", err)
+	}
+	if len(loaded.Snapshot().Hub.APIKeys) != 1 || loaded.Snapshot().Hub.APIKeys[0].Key != "sk-cli-restore" {
+		t.Fatalf("unexpected restored api keys: %+v", loaded.Snapshot().Hub.APIKeys)
+	}
+	if _, err := os.Stat(filepath.Join(dstData, "bridge_tokens.json")); err != nil {
+		t.Fatalf("expected bridge_tokens.json restored: %v", err)
+	}
 }

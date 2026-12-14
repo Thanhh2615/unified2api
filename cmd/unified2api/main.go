@@ -86,6 +86,7 @@ func run(args []string) error {
 		importOpenCode string
 		importClaude   string
 		importCmdCode  string
+		importBackup   string
 		importPairs    importPairSlice
 		importForce    bool
 		importOnly     bool
@@ -101,6 +102,7 @@ func run(args []string) error {
 	fs.StringVar(&importOpenCode, "import-opencode", "", "Import opencode2api directory")
 	fs.StringVar(&importClaude, "import-claude", "", "Import claude2api directory")
 	fs.StringVar(&importCmdCode, "import-cmdcode", "", "Import cmdcode2api directory")
+	fs.StringVar(&importBackup, "import-backup", "", "Restore unified2api data backup archive (.zip)")
 	fs.Var(&importPairs, "import", "Repeatable provider=path import specification")
 	fs.BoolVar(&importForce, "import-force", false, "Overwrite existing config/database targets during import")
 	fs.BoolVar(&importOnly, "import-only", false, "Run import and exit without starting servers")
@@ -129,9 +131,21 @@ func run(args []string) error {
 	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(importBackup) != "" && len(sources) > 0 {
+		return errors.New("-import-backup cannot be combined with legacy provider -import flags")
+	}
 
 	var store *hub.ConfigStore
-	if len(sources) > 0 {
+	if strings.TrimSpace(importBackup) != "" {
+		res, err := hub.ApplyDataBackupZipNow(context.Background(), importBackup, absConfigPath, "", importForce, logger)
+		if err != nil {
+			return fmt.Errorf("backup import failed: %w", err)
+		}
+		fmt.Printf("[import-backup] Config=%s Files=%d\n", absConfigPath, res.FilesCount)
+		if importOnly {
+			return nil
+		}
+	} else if len(sources) > 0 {
 		importer := hub.NewImporter(map[hub.ProviderID]hub.ProviderImporterFunc{
 			"opencode": opencode.ImportOpenCode,
 			"claude":   claude.ImportClaude,
@@ -158,10 +172,13 @@ func run(args []string) error {
 			return nil
 		}
 	} else if importOnly {
-		return errors.New("-import-only requires at least one -import-opencode, -import-claude, -import-cmdcode, or -import source")
+		return errors.New("-import-only requires -import-backup or at least one -import-opencode, -import-claude, -import-cmdcode, or -import source")
 	}
 
 	if store == nil {
+		if _, err := hub.ApplyPendingDataImport(context.Background(), absConfigPath, logger); err != nil {
+			return fmt.Errorf("apply staged data import: %w", err)
+		}
 		if _, statErr := os.Stat(absConfigPath); statErr != nil {
 			return fmt.Errorf("load config %q: %w", absConfigPath, statErr)
 		}
