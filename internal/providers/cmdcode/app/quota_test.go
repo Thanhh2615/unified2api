@@ -1,0 +1,169 @@
+package app
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+func TestFetchQuotaSnapshotHappyPathAndAdminProjection(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/whoami":
+			_, _ = fmt.Fprint(w, `{"user":{"userName":"alice"},"org":{"id":"org_123","name":"Acme Org"}}`)
+		case "/v1/billing/credits":
+			_, _ = fmt.Fprint(w, `{"credits":{"monthlyCredits":12.5,"purchasedCredits":3.25,"freeCredits":1.5,"belowThreshold":true,"creditThreshold":5},"windowLimits":{"limited":true,"exceeded":"weekly","fiveHour":{"used":4,"cap":10,"resetAt":1800000000000},"weekly":{"used":25,"cap":20,"resetAt":1800000000}}}`)
+		case "/v1/billing/subscriptions":
+			_, _ = fmt.Fprint(w, `{"data":{"planId":"individual-pro-v1","status":"active","currentPeriodStart":1764547200000,"currentPeriodEnd":1767225600000,"cancelAtPeriodEnd":true}}`)
+		case "/v1/usage/summary":
+			_, _ = fmt.Fprint(w, `{"data":{"totalCount":42,"totalCost":9.5,"averageCost":0.22,"successRate":0.98,"completedCount":40,"failedCount":2,"totalTokensIn":1000,"totalTokensOut":2000,"totalCredits":8.5,"periodBasis":"billing_period"}}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	snap, err := fetchQuotaSnapshot(context.Background(), srv.Client(), srv.URL, "cc-key")
+	if err != nil {
+		t.Fatalf("fetchQuotaSnapshot: %v", err)
+	}
+	if snap.OrgID != "org_123" || snap.OrgName != "Acme Org" {
+		t.Fatalf("org = (%q, %q), want (org_123, Acme Org)", snap.OrgID, snap.OrgName)
+	}
+	if snap.Plan == nil || snap.Plan.MonthlyCredits == nil || *snap.Plan.MonthlyCredits != 21 {
+		t.Fatalf("derived allowance = %+v, want 21", snap.Plan)
+	}
+
+	view := snap.ToAdminView()
+	if view == nil || view.OrgID != "org_123" || view.OrgName != "Acme Org" || view.Plan != "individual-pro-v1" {
+		t.Fatalf("admin view = %+v", view)
+	}
+	if view.FiveHourPct == nil || *view.FiveHourPct != 40 {
+		t.Fatalf("five_hour_pct = %v, want 40", view.FiveHourPct)
+	}
+	if view.WeeklyPct == nil || *view.WeeklyPct != 125 {
+		t.Fatalf("weekly_pct = %v, want 125", view.WeeklyPct)
+	}
+	if view.TotalRemaining == nil || *view.TotalRemaining != 17.25 {
+		t.Fatalf("total_remaining = %v, want 17.25", view.TotalRemaining)
+	}
+	if !view.LowBalance || view.Exceeded != "weekly" {
+		t.Fatalf("flags = low_balance:%v exceeded:%q", view.LowBalance, view.Exceeded)
+	}
+}
+
+func TestQuotaServicePreservesPreviousSnapshotOnErrorAndRespectsContext(t *testing.T) {
+	var mu sync.Mutex
+	fail := false
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		down := fail
+		mu.Unlock()
+		if down {
+			http.Error(w, "down", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/whoami":
+			_, _ = fmt.Fprint(w, `{"org":{"id":"org_1"}}`)
+		case "/v1/billing/credits":
+			_, _ = fmt.Fprint(w, `{"credits":{"monthlyCredits":12.5}}`)
+		case "/v1/billing/subscriptions":
+			_, _ = fmt.Fprint(w, `{"data":{"planId":"individual-pro"}}`)
+		case "/v1/usage/summary":
+			_, _ = fmt.Fprint(w, `{"totalCredits":2.5}`)
+		}
+	}))
+	defer srv.Close()
+
+	rt, err := NewRuntime(RuntimeOptions{
+		DataDir: t.TempDir(),
+		InitialConfig: PersistedConfig{
+			BaseURL:  srv.URL,
+			Accounts: []AccountConfig{{Name: "main", APIKey: "cc-key", Enabled: boolPtr(true)}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer func() { _ = rt.Shutdown(context.Background()) }()
+
+	acct := rt.Pool().Get(accountID("cc-key"))
+	first := rt.Quotas().RefreshAccount(context.Background(), acct)
+	if first == nil || first.MonthlyCredits == nil || *first.MonthlyCredits != 12.5 {
+		t.Fatalf("first refresh = %+v", first)
+	}
+
+	mu.Lock()
+	fail = true
+	mu.Unlock()
+	second := rt.Quotas().RefreshAccount(context.Background(), acct)
+	if second == nil || second.LastError == "" || second.MonthlyCredits == nil || *second.MonthlyCredits != 12.5 {
+		t.Fatalf("expected preserved credits + error on failure: %+v", second)
+	}
+
+	// Rejected key fails immediately on whoami without calling downstream endpoints.
+	var paths []string
+	rejSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		paths = append(paths, r.URL.Path)
+		http.Error(w, "denied", http.StatusForbidden)
+	}))
+	defer rejSrv.Close()
+	_, err = fetchQuotaSnapshot(context.Background(), rejSrv.Client(), rejSrv.URL, "bad")
+	if err == nil || !strings.Contains(err.Error(), "rejected") || len(paths) != 1 {
+		t.Fatalf("rejected key behavior: err=%v paths=%v", err, paths)
+	}
+}
+
+func TestQuotaSnapshotBlockedAtRespectsResetAtAndLimited(t *testing.T) {
+	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
+	future5h := now.Add(20 * time.Minute)
+	futureWeekly := now.Add(2 * time.Hour)
+	past := now.Add(-1 * time.Minute)
+
+	// Active five-hour exceeded window returns true + ResetAt.
+	snapActive := &QuotaSnapshot{
+		FiveHour: &QuotaWindow{Exceeded: true, ResetAt: &future5h},
+	}
+	if blocked, resetAt := snapActive.BlockedAt(now); !blocked || !resetAt.Equal(future5h) {
+		t.Fatalf("active five_hour: got (%v, %v), want (true, %v)", blocked, resetAt, future5h)
+	}
+
+	// Expired five-hour window (even with stale Exceeded/Limited flags) auto-unblocks after ResetAt.
+	snapExpired := &QuotaSnapshot{
+		Limited:  true,
+		Exceeded: "five_hour",
+		FiveHour: &QuotaWindow{Exceeded: true, ResetAt: &past},
+	}
+	if blocked, resetAt := snapExpired.BlockedAt(now); blocked || !resetAt.IsZero() {
+		t.Fatalf("expired five_hour: got (%v, %v), want (false, zero)", blocked, resetAt)
+	}
+
+	// Standalone Limited=true without expired window blocks.
+	snapLimited := &QuotaSnapshot{Limited: true}
+	if blocked, resetAt := snapLimited.BlockedAt(now); !blocked || !resetAt.IsZero() {
+		t.Fatalf("standalone limited: got (%v, %v), want (true, zero)", blocked, resetAt)
+	}
+
+	// Advisory BelowThreshold alone does not block (handled separately via PauseBelowCredits).
+	snapLow := &QuotaSnapshot{BelowThreshold: true}
+	if blocked, _ := snapLow.BlockedAt(now); blocked {
+		t.Fatalf("advisory below_threshold alone should not hard-block")
+	}
+
+	// Multiple exceeded windows return latest ResetAt so account stays blocked until all clear.
+	snapBoth := &QuotaSnapshot{
+		FiveHour: &QuotaWindow{Exceeded: true, ResetAt: &future5h},
+		Weekly:   &QuotaWindow{Exceeded: true, ResetAt: &futureWeekly},
+	}
+	if blocked, resetAt := snapBoth.BlockedAt(now); !blocked || !resetAt.Equal(futureWeekly) {
+		t.Fatalf("multiple exceeded windows: got (%v, %v), want (true, %v)", blocked, resetAt, futureWeekly)
+	}
+}
