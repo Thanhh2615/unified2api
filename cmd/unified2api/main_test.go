@@ -1,0 +1,490 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	"unified2api/internal/freekit"
+	"unified2api/internal/hub"
+	"unified2api/internal/security"
+)
+
+func TestFreeProvidersSkipUpstreamRepo(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	redactor := security.NewRedactor()
+
+	store, err := hub.SaveInitialConfig(cfgPath, hub.RootConfig{
+		Version: 1,
+		Hub: hub.HubConfig{
+			DataDir: dir,
+			Auth:    hub.AuthConfig{Username: "admin", Password: "secret-password-123", SessionTTLMinutes: 60},
+		},
+		Providers: map[hub.ProviderID]hub.ProviderEntry{
+			"opencode":   {Enabled: false, Config: json.RawMessage(`{}`)},
+			"claude":     {Enabled: false, Config: json.RawMessage(`{}`)},
+			"cmdcode":    {Enabled: false, Config: json.RawMessage(`{}`)},
+			"gemini":     {Enabled: false, Config: json.RawMessage(`{}`)},
+			"codebuddy":  {Enabled: false, Config: json.RawMessage(`{}`)},
+			"chatgpt":    {Enabled: false, Config: json.RawMessage(`{}`)},
+			"openrouter": {Enabled: false, Config: json.RawMessage(`{}`)},
+			"cloudflare": {Enabled: false, Config: json.RawMessage(`{}`)},
+			"nvidia-nim": {Enabled: false, Config: json.RawMessage(`{}`)},
+		},
+	}, redactor)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedHub, err := buildSharedHubFromConfig(store.Snapshot().Hub.SharedPool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sharedHub.Close()
+
+	reg, _, err := registerAllProviders(store, sharedHub, nil)
+	if err != nil {
+		t.Fatalf("registerAllProviders: %v", err)
+	}
+	defer reg.ShutdownAll(context.Background())
+
+	all := reg.All()
+	if len(all) != 9 {
+		t.Fatalf("registered provider count = %d, want 9", len(all))
+	}
+	if _, removed := reg.Get("groq"); removed {
+		t.Fatal("removed provider \"groq\" must not be registered")
+	}
+
+	freeIDs := []hub.ProviderID{"openrouter", "cloudflare", "nvidia-nim"}
+	for _, id := range freeIDs {
+		p, ok := reg.Get(id)
+		if !ok {
+			t.Fatalf("missing registered provider %q", id)
+		}
+		if _, isSource := p.(hub.UpstreamSourceProvider); !isSource {
+			t.Fatalf("provider %q MUST implement hub.UpstreamSourceProvider", id)
+		}
+		if _, isRepo := p.(hub.UpstreamRepoProvider); isRepo {
+			t.Fatalf("provider %q MUST NOT implement hub.UpstreamRepoProvider", id)
+		}
+	}
+
+	repos := reg.UpstreamRepos()
+	if len(repos) != 6 {
+		t.Fatalf("UpstreamRepos len = %d, want 6 (opencode, claude, cmdcode, gemini, codebuddy, chatgpt): %+v", len(repos), repos)
+	}
+	gotIDs := make([]hub.ProviderID, 0, len(repos))
+	for _, r := range repos {
+		gotIDs = append(gotIDs, r.ProviderID)
+	}
+	for _, want := range []hub.ProviderID{"opencode", "claude", "cmdcode", "gemini", "codebuddy", "chatgpt"} {
+		if !slices.Contains(gotIDs, want) {
+			t.Fatalf("UpstreamRepos missing %q, got %v", want, gotIDs)
+		}
+	}
+}
+
+func TestMainCorruptFreeProviderConfigBootsDisabled(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	raw := `{
+		"version": 1,
+		"hub": {
+			"data_dir": ".",
+			"auth": {"username": "admin", "password": "secret-password-123", "session_ttl_minutes": 60}
+		},
+		"providers": {
+			"opencode": {"enabled": false, "config": {}},
+			"claude": {"enabled": false, "config": {}},
+			"cmdcode": {"enabled": false, "config": {}},
+			"gemini": {"enabled": false, "config": {}},
+			"codebuddy": {"enabled": false, "config": {}},
+			"chatgpt": {"enabled": false, "config": {}},
+			"openrouter": {"enabled": true, "config": {"bogus_unknown_field": 123}},
+			"cloudflare": {"enabled": false, "config": {}},
+			"nvidia-nim": {"enabled": false, "config": {}}
+		}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	redactor := security.NewRedactor()
+	store, err := hub.NewConfigStore(cfgPath, redactor)
+	if err != nil {
+		t.Fatalf("NewConfigStore failed: %v", err)
+	}
+	sharedHub, err := buildSharedHubFromConfig(store.Snapshot().Hub.SharedPool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sharedHub.Close()
+
+	reg, poolBackend, err := registerAllProviders(store, sharedHub, nil)
+	if err != nil {
+		t.Fatalf("corrupt free provider config must NOT abort registerAllProviders: %v", err)
+	}
+	defer reg.ShutdownAll(context.Background())
+
+	orProv, ok := reg.Get("openrouter")
+	if !ok || orProv.Enabled() {
+		t.Fatalf("expected openrouter to boot disabled on corrupt config (ok=%v enabled=%v)", ok, orProv.Enabled())
+	}
+
+	// Verify /healthz reports "ok" and AdminServer accepts Pool backend.
+	router := hub.NewGatewayRouter(store, reg, hub.NewKeyStore(store), nil)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if rec.Code != http.StatusOK || !containsStr(rec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("expected /healthz ok, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	if _, err := hub.NewAdminServer(hub.AdminServerOptions{
+		Store:    store,
+		Registry: reg,
+		Auth:     hub.NewAuthManager(store, nil),
+		Keys:     hub.NewKeyStore(store),
+		Pool:     poolBackend,
+	}); err != nil {
+		t.Fatalf("NewAdminServer with Pool backend failed: %v", err)
+	}
+}
+
+func TestResolveEffectiveUpdatesInputs(t *testing.T) {
+	t.Run("flag wins over env and config", func(t *testing.T) {
+		t.Setenv("UNIFIED2API_CHANNEL", "dev")
+		t.Setenv("UNIFIED2API_RELEASE_REPO", "env/repo")
+		ch, repo, err := resolveEffectiveUpdatesInputs("production", "flag/repo", &hub.UpdatesConfig{
+			Channel:     "auto",
+			ReleaseRepo: "cfg/repo",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ch != "production" || repo != "flag/repo" {
+			t.Fatalf("got (%q, %q), want (production, flag/repo)", ch, repo)
+		}
+	})
+
+	t.Run("env wins over config when flag empty", func(t *testing.T) {
+		t.Setenv("UNIFIED2API_CHANNEL", "production")
+		t.Setenv("UNIFIED2API_RELEASE_REPO", "Thanhh2615/unified2api")
+		ch, repo, err := resolveEffectiveUpdatesInputs("", "", &hub.UpdatesConfig{
+			Channel:     "dev",
+			ReleaseRepo: "cfg/repo",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ch != "production" || repo != hub.DefaultReleaseRepo {
+			t.Fatalf("got (%q, %q), want (production, %s)", ch, repo, hub.DefaultReleaseRepo)
+		}
+	})
+
+	t.Run("falls back to config repo and default repo", func(t *testing.T) {
+		t.Setenv("UNIFIED2API_CHANNEL", "")
+		t.Setenv("UNIFIED2API_RELEASE_REPO", "")
+		ch, repo, err := resolveEffectiveUpdatesInputs("", "", nil)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if ch != "" || repo != hub.DefaultReleaseRepo {
+			t.Fatalf("got (%q, %q), want ('', %s)", ch, repo, hub.DefaultReleaseRepo)
+		}
+	})
+}
+
+func TestIsSupervisedProcess(t *testing.T) {
+	makeEnv := func(pairs map[string]string) func(string) string {
+		return func(k string) string { return pairs[k] }
+	}
+
+	if isSupervisedProcess(makeEnv(map[string]string{})) {
+		t.Fatal("expected standalone process with empty env to be unsupervised")
+	}
+	for _, key := range []string{"pm_id", "PM2_HOME", "PM2_USAGE", "INVOCATION_ID"} {
+		if !isSupervisedProcess(makeEnv(map[string]string{key: "1"})) {
+			t.Fatalf("expected env %s to mark process as supervised", key)
+		}
+	}
+	if !isSupervisedProcess(makeEnv(map[string]string{"UNIFIED2API_SUPERVISED": "1"})) {
+		t.Fatal("expected UNIFIED2API_SUPERVISED=1 to force supervised mode")
+	}
+	if !isSupervisedProcess(makeEnv(map[string]string{"UNIFIED2API_SUPERVISED": "true"})) {
+		t.Fatal("expected UNIFIED2API_SUPERVISED=true to force supervised mode")
+	}
+	if isSupervisedProcess(makeEnv(map[string]string{"PM2_HOME": "/home/u/.pm2", "UNIFIED2API_SUPERVISED": "0"})) {
+		t.Fatal("expected UNIFIED2API_SUPERVISED=0 to override PM2_HOME")
+	}
+}
+
+func containsStr(s, sub string) bool {
+	return len(sub) == 0 || (len(s) >= len(sub) && func() bool {
+		for i := 0; i <= len(s)-len(sub); i++ {
+			if s[i:i+len(sub)] == sub {
+				return true
+			}
+		}
+		return false
+	}())
+}
+
+func TestPoolAdminAssignsChatGPTProxy(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	redactor := security.NewRedactor()
+
+	store, err := hub.SaveInitialConfig(cfgPath, hub.RootConfig{
+		Version: 1,
+		Hub: hub.HubConfig{
+			DataDir: dir,
+			Auth:    hub.AuthConfig{Username: "admin", Password: "secret-password-123", SessionTTLMinutes: 60},
+			SharedPool: &hub.SharedPoolConfig{
+				Proxies: []hub.SharedProxyConfig{
+					{ID: "px-cg-1", Name: "Proxy-1", URL: "socks5://127.0.0.1:1080", Enabled: true},
+				},
+			},
+		},
+		Providers: map[hub.ProviderID]hub.ProviderEntry{
+			"chatgpt": {Enabled: true, Config: json.RawMessage(`{}`)},
+		},
+	}, redactor)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedHub, err := buildSharedHubFromConfig(store.Snapshot().Hub.SharedPool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sharedHub.Close()
+
+	reg, poolBackend, err := registerAllProviders(store, sharedHub, nil)
+	if err != nil {
+		t.Fatalf("registerAllProviders: %v", err)
+	}
+	defer reg.ShutdownAll(context.Background())
+
+	cgProv, ok := reg.Get("chatgpt")
+	if !ok {
+		t.Fatal("missing chatgpt provider")
+	}
+
+	adminRec := httptest.NewRecorder()
+	// Minimal well-formed 3-segment base64url JWT for ChatGPT access_token validation.
+	testJWT := "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJlbWFpbCI6InBvb2wtdGVzdEBleGFtcGxlLmNvbSIsImV4cCI6MTk5OTk5OTk5OX0.sig"
+	createReq := httptest.NewRequest(http.MethodPost, "/accounts", strings.NewReader(`{"email":"pool-test@example.com","access_token":"`+testJWT+`"}`))
+	createReq.Header.Set("Content-Type", "application/json")
+	cgProv.AdminHandler(hub.AdminDeps{RefreshSecrets: func() {}}).ServeHTTP(adminRec, createReq)
+	if adminRec.Code != http.StatusCreated && adminRec.Code != http.StatusOK {
+		t.Fatalf("create chatgpt account status=%d body=%s", adminRec.Code, adminRec.Body.String())
+	}
+
+	var created struct {
+		Account struct {
+			ID string `json:"id"`
+		} `json:"account"`
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(adminRec.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	acctID := created.Account.ID
+	if acctID == "" {
+		acctID = created.ID
+	}
+	if acctID == "" {
+		t.Fatalf("empty created account id: %s", adminRec.Body.String())
+	}
+
+	assignResp, err := poolBackend.AssignProxies(context.Background(), hub.ProxyAssignRequest{
+		Mode:          hub.ProxyAssignModeSingle,
+		TargetProxyID: "px-cg-1",
+		Targets:       []hub.ProxyAssignTargetRef{{ProviderID: "chatgpt", AccountID: acctID}},
+	})
+	if err != nil {
+		t.Fatalf("AssignProxies(single): %v", err)
+	}
+	if assignResp.AppliedCount != 1 {
+		t.Fatalf("AppliedCount = %d, want 1", assignResp.AppliedCount)
+	}
+	if len(assignResp.Proxies) != 1 || assignResp.Proxies[0].AssignedByProvider["chatgpt"] != 1 {
+		t.Fatalf("expected chatgpt count=1 on px-cg-1, got %+v", assignResp.Proxies)
+	}
+
+	unassignResp, err := poolBackend.AssignProxies(context.Background(), hub.ProxyAssignRequest{
+		Mode:    hub.ProxyAssignModeUnassign,
+		Targets: []hub.ProxyAssignTargetRef{{ProviderID: "chatgpt", AccountID: acctID}},
+	})
+	if err != nil {
+		t.Fatalf("AssignProxies(unassign): %v", err)
+	}
+	if unassignResp.AppliedCount != 1 {
+		t.Fatalf("unassign AppliedCount = %d, want 1", unassignResp.AppliedCount)
+	}
+	if len(unassignResp.Proxies) != 1 || unassignResp.Proxies[0].AssignedByProvider["chatgpt"] != 0 {
+		t.Fatalf("expected chatgpt count=0 after unassign, got %+v", unassignResp.Proxies)
+	}
+}
+
+func TestPoolAdminAssignsCodeBuddyProxy(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	redactor := security.NewRedactor()
+
+	store, err := hub.SaveInitialConfig(cfgPath, hub.RootConfig{
+		Version: 1,
+		Hub: hub.HubConfig{
+			DataDir: dir,
+			Auth:    hub.AuthConfig{Username: "admin", Password: "secret-password-123", SessionTTLMinutes: 60},
+			SharedPool: &hub.SharedPoolConfig{
+				Proxies: []hub.SharedProxyConfig{
+					{ID: "px-cb-1", Name: "Proxy-CB-1", URL: "http://u:pw@127.0.0.1:8899", Enabled: true},
+				},
+			},
+		},
+		Providers: map[hub.ProviderID]hub.ProviderEntry{
+			"codebuddy": {Enabled: true, Config: json.RawMessage(`{}`)},
+		},
+	}, redactor)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	sharedHub, err := buildSharedHubFromConfig(store.Snapshot().Hub.SharedPool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer sharedHub.Close()
+
+	reg, poolBackend, err := registerAllProviders(store, sharedHub, nil)
+	if err != nil {
+		t.Fatalf("registerAllProviders: %v", err)
+	}
+	defer reg.ShutdownAll(context.Background())
+
+	cbProv, ok := reg.Get("codebuddy")
+	if !ok {
+		t.Fatal("missing codebuddy provider")
+	}
+
+	rec := httptest.NewRecorder()
+	createReq := httptest.NewRequest(http.MethodPost, "/accounts", strings.NewReader(`{"name":"cb-pool-1","region":"intl","api_key":"ck_pool_test_key_12345"}`))
+	createReq.Header.Set("Content-Type", "application/json")
+	cbProv.AdminHandler(hub.AdminDeps{RefreshSecrets: func() {}}).ServeHTTP(rec, createReq)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("create codebuddy account status=%d body=%s", rec.Code, rec.Body.String())
+	}
+
+	var created struct {
+		ID string `json:"id"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &created); err != nil || created.ID == "" {
+		t.Fatalf("decode created codebuddy account failed: err=%v body=%s", err, rec.Body.String())
+	}
+
+	assignResp, err := poolBackend.AssignProxies(context.Background(), hub.ProxyAssignRequest{
+		Mode:          hub.ProxyAssignModeSingle,
+		TargetProxyID: "px-cb-1",
+		Targets:       []hub.ProxyAssignTargetRef{{ProviderID: "codebuddy", AccountID: created.ID}},
+	})
+	if err != nil {
+		t.Fatalf("AssignProxies(single): %v", err)
+	}
+	if assignResp.AppliedCount != 1 {
+		t.Fatalf("AppliedCount = %d, want 1", assignResp.AppliedCount)
+	}
+	if len(assignResp.Proxies) != 1 || assignResp.Proxies[0].AssignedByProvider["codebuddy"] != 1 {
+		t.Fatalf("expected codebuddy count=1 on px-cb-1, got %+v", assignResp.Proxies)
+	}
+
+	unassignResp, err := poolBackend.AssignProxies(context.Background(), hub.ProxyAssignRequest{
+		Mode:    hub.ProxyAssignModeUnassign,
+		Targets: []hub.ProxyAssignTargetRef{{ProviderID: "codebuddy", AccountID: created.ID}},
+	})
+	if err != nil {
+		t.Fatalf("AssignProxies(unassign): %v", err)
+	}
+	if unassignResp.AppliedCount != 1 || unassignResp.Proxies[0].AssignedByProvider["codebuddy"] != 0 {
+		t.Fatalf("expected codebuddy count=0 after unassign, got %+v", unassignResp.Proxies)
+	}
+}
+
+func TestConvertSharedResilienceAndPoolAdapterPreserveBoolFlags(t *testing.T) {
+	defaulted := convertSharedResilience(nil)
+	if !defaulted.AutoPauseEnabled() || !defaulted.SingleFlightEnabled() {
+		t.Fatalf("expected nil config flags to default true, got autoPause=%v singleFlight=%v",
+			defaulted.AutoPauseEnabled(), defaulted.SingleFlightEnabled())
+	}
+
+	autoPauseFalse := false
+	singleFlightFalse := false
+	converted := convertSharedResilience(&hub.SharedResilienceConfig{
+		BaseCooldownSec:      15,
+		AutoPauseProxy:       &autoPauseFalse,
+		SingleFlightRecovery: &singleFlightFalse,
+	})
+	autoPauseFalse = true
+	singleFlightFalse = true
+	if converted.AutoPauseEnabled() || converted.SingleFlightEnabled() {
+		t.Fatalf("expected explicit false flags to survive convertSharedResilience without caller aliasing, got autoPause=%v singleFlight=%v",
+			converted.AutoPauseEnabled(), converted.SingleFlightEnabled())
+	}
+
+	initAutoPause := false
+	initSingleFlight := true
+	sharedHub, err := buildSharedHubFromConfig(&hub.SharedPoolConfig{
+		Resilience: &hub.SharedResilienceConfig{
+			BaseCooldownSec:      20,
+			AutoPauseProxy:       &initAutoPause,
+			SingleFlightRecovery: &initSingleFlight,
+		},
+	})
+	if err != nil {
+		t.Fatalf("buildSharedHubFromConfig: %v", err)
+	}
+	defer sharedHub.Close()
+
+	adapter := &poolAdminAdapter{sh: sharedHub}
+	got := adapter.Resilience()
+	if got.AutoPauseProxy == nil || *got.AutoPauseProxy {
+		t.Fatalf("expected initial AutoPauseProxy=false, got %v", got.AutoPauseProxy)
+	}
+	if got.SingleFlightRecovery == nil || !*got.SingleFlightRecovery {
+		t.Fatalf("expected initial SingleFlightRecovery=true, got %v", got.SingleFlightRecovery)
+	}
+
+	nextAutoPause := true
+	nextSingleFlight := false
+	if err := adapter.UpdateResilience(hub.SharedResilienceConfig{
+		BaseCooldownSec:      30,
+		AutoPauseProxy:       &nextAutoPause,
+		SingleFlightRecovery: &nextSingleFlight,
+	}); err != nil {
+		t.Fatalf("UpdateResilience: %v", err)
+	}
+	updated := adapter.Resilience()
+	if updated.AutoPauseProxy == nil || !*updated.AutoPauseProxy {
+		t.Fatalf("expected updated AutoPauseProxy=true, got %v", updated.AutoPauseProxy)
+	}
+	if updated.SingleFlightRecovery == nil || *updated.SingleFlightRecovery {
+		t.Fatalf("expected updated SingleFlightRecovery=false, got %v", updated.SingleFlightRecovery)
+	}
+
+	// Ensure reading Resilience() does not alias internal state.
+	*updated.SingleFlightRecovery = true
+	reRead := adapter.Resilience()
+	if reRead.SingleFlightRecovery == nil || *reRead.SingleFlightRecovery {
+		t.Fatalf("expected internal SingleFlightRecovery to remain false after mutating returned pointer")
+	}
+
+	var _ freekit.ResilienceConfig = converted
+}

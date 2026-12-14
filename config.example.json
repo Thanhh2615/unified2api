@@ -5,13 +5,38 @@
     "gateway_listen": "127.0.0.1:8080",
     "webui_listen": "127.0.0.1:8081",
     "webui_enabled": false,
+    "shared_pool": {
+      "proxies": [],
+      "resilience": {
+        "base_cooldown_sec": 15,
+        "max_backoff_steps": 5,
+        "retry_after_max_sec": 300,
+        "auth_failure_threshold": 2,
+        "cb_failure_threshold": 5,
+        "cb_reset_sec": 60,
+        "recovery_probe_sec": 60
+      }
+    },
     "data_dir": ".",
+    // Optional update channel configuration ("auto" | "dev" | "production").
+    "updates": {
+      "channel": "auto",
+      "release_repo": "Thanhh2615/unified2api"
+    },
     "routing": {
       "default_provider": "",
-      "priority": ["opencode", "claude"],
+      "priority": ["opencode", "claude", "cmdcode", "codebuddy", "chatgpt"],
       "rules": [],
       "cross_failover": false,
       "expose_prefixed_models": true
+    },
+    // Optional hosted web tools (GET /v1/search, POST /v1/mcp).
+    // Set brave_key, exa_key or tavily_key to enable that backend;
+    // the gemini backend reuses the Gemini cookie pool and needs a live account.
+    "search": {
+      "enabled": false,
+      "order": ["gemini", "brave", "exa", "tavily"],
+      "timeout_sec": 20
     },
     "auth": {
       "username": "admin",
@@ -29,6 +54,35 @@
     "claude": {
       "enabled": false,
       "mirror": {"enabled": false, "listen": "127.0.0.1:8789", "legacy_api_enabled": false},
+      "config": {}
+    },
+    "cmdcode": {
+      "enabled": false,
+      "config": {}
+    },
+    "gemini": {
+      "enabled": false,
+      "mirror": {"enabled": false, "listen": "127.0.0.1:8790", "legacy_api_enabled": false},
+      "config": {}
+    },
+    "codebuddy": {
+      "enabled": false,
+      "config": {}
+    },
+    "chatgpt": {
+      "enabled": false,
+      "config": {}
+    },
+    "openrouter": {
+      "enabled": false,
+      "config": {}
+    },
+    "cloudflare": {
+      "enabled": false,
+      "config": {}
+    },
+    "nvidia-nim": {
+      "enabled": false,
       "config": {}
     }
   }
