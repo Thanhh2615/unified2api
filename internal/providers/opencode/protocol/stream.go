@@ -646,14 +646,15 @@ func (renamer *streamToolRenamer) toolState(key string) *streamToolRenameState {
 // a terminal or error event and whether any frame failed to parse. It never
 // modifies the bytes it is given.
 type streamUsageTracker struct {
-	parser   *bridgeStreamParser
-	forward  func([]byte) error
-	buffer   []byte
-	usage    Usage
-	reported bool
-	normal   bool
-	error    bool
-	parseErr error
+	parser    *bridgeStreamParser
+	forward   func([]byte) error
+	buffer    []byte
+	dataLines []string
+	usage     Usage
+	reported  bool
+	normal    bool
+	error     bool
+	parseErr  error
 }
 
 // streamUsageObserver builds a usage tracker whose parser reads the given
@@ -729,7 +730,8 @@ func (observer *streamUsageTracker) ParseError() error { return observer.parseEr
 // consume parses one complete SSE frame and records its terminal events,
 // usage and parse error before Write decides whether the frame can be relayed.
 func (observer *streamUsageTracker) consume(frame []byte) {
-	err := readSSE(bytes.NewReader(frame), func(eventName, data string) error {
+	var err error
+	observer.dataLines, err = parseSSEFrameBytes(frame, observer.dataLines[:0], func(eventName, data string) error {
 		events, err := observer.parser.Parse(eventName, data)
 		if err != nil {
 			if observer.parseErr == nil {
@@ -775,54 +777,91 @@ func nextSSEBoundary(data []byte) (int, int) {
 	return lf, 2
 }
 
-// readSSE reads a stream and calls handler once per complete SSE record, with
-// the record's event name and its data lines joined by newlines. A record ends
-// at a blank line; comment lines are skipped, and a record without any data
-// line is not delivered. A final record whose data is not terminated by a
-// blank line is an unexpected EOF rather than a complete event. Scanner
-// errors, and errors returned by handler, end the read.
+// readSSE reads a stream directly from one shared bufio.Reader (without
+// allocating a 64 KiB bufio.Scanner buffer per invocation) and calls handler
+// once per complete SSE record.
 func readSSE(reader io.Reader, handler func(eventName, data string) error) error {
-	scanner := bufio.NewScanner(reader)
-	scanner.Buffer(make([]byte, 64<<10), maxSSEFrameBytes)
-	var eventName string
-	var dataLines []string
-	frameBytes := 0
+	bufReader, ok := reader.(*bufio.Reader)
+	if !ok {
+		bufReader = bufio.NewReaderSize(reader, 4<<10)
+	}
+	var (
+		eventName  string
+		dataLines  []string
+		lineBuf    []byte
+		frameBytes int
+	)
 	flush := func() error {
 		if len(dataLines) == 0 {
 			eventName = ""
 			return nil
 		}
-		err := handler(eventName, strings.Join(dataLines, "\n"))
+		var data string
+		if len(dataLines) == 1 {
+			data = dataLines[0]
+		} else {
+			data = strings.Join(dataLines, "\n")
+		}
+		err := handler(eventName, data)
 		eventName = ""
 		dataLines = dataLines[:0]
 		return err
 	}
-	for scanner.Scan() {
-		line := strings.TrimSuffix(scanner.Text(), "\r")
+	for {
+		lineBuf = lineBuf[:0]
+		var line []byte
+		var readErr error
+		for {
+			part, err := bufReader.ReadSlice('\n')
+			if err == bufio.ErrBufferFull {
+				if frameBytes+len(lineBuf)+len(part) > maxSSEFrameBytes {
+					return errSSEFrameTooLarge
+				}
+				lineBuf = append(lineBuf, part...)
+				continue
+			}
+			if len(lineBuf) > 0 {
+				if frameBytes+len(lineBuf)+len(part) > maxSSEFrameBytes {
+					return errSSEFrameTooLarge
+				}
+				lineBuf = append(lineBuf, part...)
+				line = lineBuf
+			} else {
+				line = part
+			}
+			readErr = err
+			break
+		}
+		if len(line) == 0 && readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return readErr
+		}
+		line = bytes.TrimSuffix(line, []byte("\n"))
+		line = bytes.TrimSuffix(line, []byte("\r"))
 		frameBytes += len(line) + 1
 		if frameBytes > maxSSEFrameBytes {
 			return errSSEFrameTooLarge
 		}
-		if line == "" {
+		if len(line) == 0 {
 			if err := flush(); err != nil {
 				return err
 			}
 			frameBytes = 0
-			continue
+		} else if line[0] == ':' {
+			// Skip SSE comment lines.
+		} else if bytes.HasPrefix(line, []byte("event:")) {
+			eventName = string(bytes.TrimSpace(line[len("event:"):]))
+		} else if bytes.HasPrefix(line, []byte("data:")) {
+			dataLines = append(dataLines, string(bytes.TrimSpace(line[len("data:"):])))
 		}
-		if strings.HasPrefix(line, ":") {
-			continue
+		if readErr != nil {
+			if readErr == io.EOF {
+				break
+			}
+			return readErr
 		}
-		if strings.HasPrefix(line, "event:") {
-			eventName = strings.TrimSpace(strings.TrimPrefix(line, "event:"))
-			continue
-		}
-		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(strings.TrimPrefix(line, "data:")))
-		}
-	}
-	if err := scanner.Err(); err != nil {
-		return err
 	}
 	if len(dataLines) > 0 {
 		// A blank line is the SSE record delimiter. Do not parse a final
@@ -831,4 +870,64 @@ func readSSE(reader io.Reader, handler func(eventName, data string) error) error
 		return errSSEUnexpectedEOF
 	}
 	return nil
+}
+
+// parseSSEFrameBytes parses an in-memory complete SSE frame without allocating a
+// bufio.Reader or 64 KiB scanner buffer, reusing dataLines storage across frames.
+func parseSSEFrameBytes(frame []byte, dataLines []string, handler func(eventName, data string) error) ([]string, error) {
+	var eventName string
+	frameBytes := 0
+	flush := func() error {
+		if len(dataLines) == 0 {
+			eventName = ""
+			return nil
+		}
+		var data string
+		if len(dataLines) == 1 {
+			data = dataLines[0]
+		} else {
+			data = strings.Join(dataLines, "\n")
+		}
+		err := handler(eventName, data)
+		eventName = ""
+		dataLines = dataLines[:0]
+		return err
+	}
+	for len(frame) > 0 {
+		idx := bytes.IndexByte(frame, '\n')
+		var rawLine []byte
+		if idx < 0 {
+			rawLine = frame
+			frame = nil
+		} else {
+			rawLine = frame[:idx]
+			frame = frame[idx+1:]
+		}
+		line := bytes.TrimSuffix(rawLine, []byte("\r"))
+		frameBytes += len(line) + 1
+		if frameBytes > maxSSEFrameBytes {
+			return dataLines[:0], errSSEFrameTooLarge
+		}
+		if len(line) == 0 {
+			if err := flush(); err != nil {
+				return dataLines[:0], err
+			}
+			frameBytes = 0
+			continue
+		}
+		if line[0] == ':' {
+			continue
+		}
+		if bytes.HasPrefix(line, []byte("event:")) {
+			eventName = string(bytes.TrimSpace(line[len("event:"):]))
+			continue
+		}
+		if bytes.HasPrefix(line, []byte("data:")) {
+			dataLines = append(dataLines, string(bytes.TrimSpace(line[len("data:"):])))
+		}
+	}
+	if len(dataLines) > 0 {
+		return dataLines[:0], errSSEUnexpectedEOF
+	}
+	return dataLines[:0], nil
 }

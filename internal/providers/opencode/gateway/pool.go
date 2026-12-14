@@ -11,7 +11,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,6 +31,8 @@ import (
 type proxyTransport struct {
 	index        int
 	name         string
+	host         string
+	hostCached   bool
 	pool         bool
 	keysOnly     bool
 	client       *http.Client
@@ -39,6 +40,16 @@ type proxyTransport struct {
 	healthy      atomic.Bool
 	checking     atomic.Bool
 	blockedUntil atomic.Int64
+}
+
+func (t *proxyTransport) proxyHostName() string {
+	if t == nil {
+		return ""
+	}
+	if t.hostCached {
+		return t.host
+	}
+	return proxyHost(t.name)
 }
 
 // proxyTransports holds every configured proxy route, indexed by
@@ -73,16 +84,22 @@ type anonymousNodes struct {
 	next     atomic.Uint64
 	cooldown time.Duration
 	hasPool  bool
+	// blacklist persists daily/long 429 exclusions across reloads/restarts;
+	// resetLoc is the IANA timezone used for daily boundaries (default UTC).
+	blacklist *proxyBlacklistStore
+	resetLoc  *time.Location
 	// breaker stops the whole lane after repeated failures or when every
 	// exit is under the free tier's IP block: the lane then pauses for
 	// backoff.base, doubling every further trip (one strike per trip) up to
 	// backoff.max. A success closes the breaker. probing marks the single
 	// half-open attempt allowed after the window expires.
 	backoff        anonymousBackoff
+	breakerMu      sync.Mutex
 	breakerUntil   atomic.Int64
 	breakerStrikes atomic.Int32
 	consecutive    atomic.Int32
-	probing        atomic.Bool
+	probeSeq       atomic.Uint64
+	probeOwner     atomic.Uint64
 }
 
 type anonymousBackoff struct {
@@ -92,9 +109,34 @@ type anonymousBackoff struct {
 }
 
 type anonymousNode struct {
-	proxy         *proxyTransport
-	failures      atomic.Uint32
-	cooldownUntil atomic.Int64
+	proxy                  *proxyTransport
+	failures               atomic.Uint32
+	cooldownUntil          atomic.Int64
+	rateLimitCooldownUntil atomic.Int64
+	rateLimitedUntil       atomic.Int64
+	rateLimitStreak        atomic.Uint32
+	last429Unix            atomic.Int64
+	rateLimitReason        atomic.Value
+	ewmaLatencyMs          atomic.Int64
+	successStreak          atomic.Uint32
+	lastSuccessUnix        atomic.Int64
+}
+
+func (n *anonymousNode) rateLimited(now time.Time) bool {
+	if n == nil || (n.proxy != nil && n.proxy.pool) {
+		return false
+	}
+	return n.rateLimitedUntil.Load() > now.UnixNano()
+}
+
+func (n *anonymousNode) rateLimitReasonText() string {
+	if n == nil {
+		return ""
+	}
+	if v, ok := n.rateLimitReason.Load().(string); ok {
+		return v
+	}
+	return ""
 }
 
 // anonymousCursor walks the anonymous nodes for one request from start;
@@ -130,7 +172,7 @@ func (c *anonymousCursor) MarkHostFailed(node *anonymousNode) {
 	if c == nil || node == nil || node.proxy == nil {
 		return
 	}
-	host := proxyHost(node.proxy.name)
+	host := node.proxy.proxyHostName()
 	if host == "" {
 		return
 	}
@@ -143,7 +185,7 @@ func (c *anonymousCursor) MarkHostFailed(node *anonymousNode) {
 // anonymousPool builds one anonymous node per proxy transport, or an empty
 // pool when the anonymous tier is disabled.
 func anonymousPool(enabled bool, transports *proxyTransports, cooldown time.Duration, backoff anonymousBackoff) *anonymousNodes {
-	pool := &anonymousNodes{cooldown: cooldown, backoff: backoff}
+	pool := &anonymousNodes{cooldown: cooldown, backoff: backoff, resetLoc: time.UTC}
 	if !enabled || transports == nil {
 		return pool
 	}
@@ -158,6 +200,181 @@ func anonymousPool(enabled bool, transports *proxyTransports, cooldown time.Dura
 		pool.nodes = append(pool.nodes, &anonymousNode{proxy: proxy})
 	}
 	return pool
+}
+
+// AttachBlacklist binds a durable daily 429 store and reset timezone to p.
+func (p *anonymousNodes) AttachBlacklist(store *proxyBlacklistStore, loc *time.Location) {
+	if p == nil {
+		return
+	}
+	if loc == nil {
+		loc = time.UTC
+	}
+	p.blacklist = store
+	p.resetLoc = loc
+	if store != nil {
+		store.SetTimezone(loc)
+	}
+}
+
+func (p *anonymousNodes) isRateLimited(node *anonymousNode, now time.Time) bool {
+	if p == nil || node == nil || node.proxy == nil || node.proxy.pool {
+		return false
+	}
+	if node.rateLimited(now) {
+		return true
+	}
+	if p.blacklist != nil {
+		if _, ok := p.blacklist.IsBlacklisted(node.proxy.name, now); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *anonymousNodes) effectiveRateLimit(node *anonymousNode, now time.Time) (until time.Time, tier rateLimitTier, reason string, active bool) {
+	if p == nil || node == nil || node.proxy == nil || node.proxy.pool {
+		return time.Time{}, "", "", false
+	}
+	nowUTC := now.UTC()
+	if p.blacklist != nil {
+		if entry, ok := p.blacklist.IsBlacklisted(node.proxy.name, nowUTC); ok {
+			until, tier, reason, active = entry.ExpiresAt.UTC(), rateLimitTierDaily, entry.Reason, true
+		}
+	}
+	if raw := node.rateLimitedUntil.Load(); raw > nowUTC.UnixNano() {
+		memUntil := time.Unix(0, raw).UTC()
+		if !active || memUntil.After(until) {
+			until = memUntil
+			if !active {
+				tier = rateLimitTierCooldown
+				reason = node.rateLimitReasonText()
+			}
+			active = true
+		}
+	}
+	return until, tier, reason, active
+}
+
+// HasAvailable reports whether at least one configured anonymous proxy is not
+// IP-blocked (403) and not rate-limited/blacklisted (429).
+func (p *anonymousNodes) HasAvailable(now time.Time) bool {
+	if p == nil || len(p.nodes) == 0 {
+		return false
+	}
+	nowUTC := now.UTC()
+	for _, node := range p.nodes {
+		if node == nil || node.proxy == nil {
+			continue
+		}
+		if node.proxy.blocked(nowUTC) {
+			continue
+		}
+		if node.proxy.pool {
+			return true
+		}
+		if !p.isRateLimited(node, nowUTC) {
+			return true
+		}
+	}
+	return false
+}
+
+// AllRateLimited reports whether every configured static anonymous exit is
+// excluded (429 rate-limited/blacklisted or 403 blocked), with at least one
+// 429 exclusion active, and returns the earliest future 429 expiry timestamp.
+func (p *anonymousNodes) AllRateLimited(now time.Time) (bool, time.Time) {
+	if p == nil || len(p.nodes) == 0 || p.hasPool {
+		return false, time.Time{}
+	}
+	nowUTC := now.UTC()
+	var earliest time.Time
+	saw429 := false
+	for _, node := range p.nodes {
+		if node == nil || node.proxy == nil {
+			continue
+		}
+		if until, _, _, active := p.effectiveRateLimit(node, nowUTC); active {
+			saw429 = true
+			if earliest.IsZero() || until.Before(earliest) {
+				earliest = until
+			}
+			continue
+		}
+		if node.proxy.blocked(nowUTC) {
+			continue
+		}
+		return false, time.Time{}
+	}
+	return saw429, earliest
+}
+
+// ClearRateLimit clears in-memory 429 state (and persistent store entries if
+// attached) for one proxy by fingerprint/redacted URL, or for all proxies when
+// idOrRedacted is empty.
+func (p *anonymousNodes) ClearRateLimit(idOrRedacted string, now time.Time) (int, error) {
+	if p == nil {
+		return 0, nil
+	}
+	target := strings.TrimSpace(idOrRedacted)
+	clearedIDs := make(map[string]struct{})
+	// Persist disk removal first so an atomic write failure does not leave RAM
+	// and disk diverged.
+	if p.blacklist != nil {
+		var (
+			storeIDs []string
+			err      error
+		)
+		if target == "" {
+			storeIDs, err = p.blacklist.clearAllIDs(now)
+		} else {
+			storeIDs, err = p.blacklist.removeIDs(target, now)
+		}
+		if err != nil {
+			return 0, err
+		}
+		for _, id := range storeIDs {
+			clearedIDs[id] = struct{}{}
+		}
+	}
+	targetFP := config.Fingerprint(target)
+	targetRedacted := config.RedactURL(target)
+	cleanTarget, _ := config.ParseProxyEntry(target)
+	cleanFP := config.Fingerprint(cleanTarget)
+	cleanRedacted := config.RedactURL(cleanTarget)
+	for _, node := range p.nodes {
+		if node == nil || node.proxy == nil {
+			continue
+		}
+		proxyID := config.Fingerprint(node.proxy.name)
+		proxyRedacted := config.RedactURL(node.proxy.name)
+		matched := target == "" ||
+			proxyID == target ||
+			proxyRedacted == target ||
+			node.proxy.name == target ||
+			(targetFP != "" && proxyID == targetFP) ||
+			(targetRedacted != "" && proxyRedacted == targetRedacted) ||
+			(cleanFP != "" && proxyID == cleanFP) ||
+			(cleanRedacted != "" && proxyRedacted == cleanRedacted)
+		if !matched {
+			continue
+		}
+		prevRL := node.rateLimitedUntil.Swap(0)
+		mirrored := node.rateLimitCooldownUntil.Swap(0)
+		clearedCooldown := false
+		if mirrored > 0 {
+			clearedCooldown = node.cooldownUntil.CompareAndSwap(mirrored, 0)
+		} else if prevRL > 0 {
+			clearedCooldown = node.cooldownUntil.CompareAndSwap(prevRL, 0)
+		}
+		node.rateLimitStreak.Store(0)
+		node.last429Unix.Store(0)
+		node.rateLimitReason.Store("")
+		if prevRL > 0 || clearedCooldown {
+			clearedIDs[proxyID] = struct{}{}
+		}
+	}
+	return len(clearedIDs), nil
 }
 
 func (p *anonymousNodes) Len() int {
@@ -241,18 +458,34 @@ func (p *anonymousNodes) CursorForOffset(affinity string, offset int) anonymousC
 // half-open probe, so the lane is not flooded before it is known to work
 // again; every winner must release the probe through NoteSuccess, NoteFailure,
 // NoteNeutral or ReleaseProbe.
-func (p *anonymousNodes) AllowAttempt() bool {
+func (p *anonymousNodes) AllowAttempt() (uint64, bool) {
 	if p == nil || p.backoff.threshold < 1 {
-		return true
+		return 0, true
 	}
+	now := time.Now().UnixNano()
 	until := p.breakerUntil.Load()
+	if until == 0 && p.probeOwner.Load() == 0 {
+		return 0, true
+	}
+	if until != 0 && now < until {
+		return 0, false
+	}
+	p.breakerMu.Lock()
+	defer p.breakerMu.Unlock()
+	now = time.Now().UnixNano()
+	until = p.breakerUntil.Load()
 	if until == 0 {
-		return true
+		if p.probeOwner.Load() == 0 {
+			return 0, true
+		}
+		return 0, false
 	}
-	if time.Now().UnixNano() < until {
-		return false
+	if now < until || p.probeOwner.Load() != 0 {
+		return 0, false
 	}
-	return p.probing.CompareAndSwap(false, true)
+	token := p.probeSeq.Add(1)
+	p.probeOwner.Store(token)
+	return token, true
 }
 
 // Open reports whether the breaker currently holds the lane shut. A half-open
@@ -265,71 +498,110 @@ func (p *anonymousNodes) Open() bool {
 	return until != 0 && time.Now().UnixNano() < until
 }
 
-// ReleaseProbe returns an unused half-open probe slot. It is safe to call
-// after any outcome has already closed or reopened the breaker.
-func (p *anonymousNodes) ReleaseProbe() {
+// ReleaseProbe returns an unused half-open probe slot only if token owns the
+// active probe lease. Pre-trip callers (token == 0) and stale owners are ignored.
+func (p *anonymousNodes) ReleaseProbe(token uint64) {
+	if p == nil || token == 0 {
+		return
+	}
+	p.breakerMu.Lock()
+	defer p.breakerMu.Unlock()
+	p.probeOwner.CompareAndSwap(token, 0)
+}
+
+// NoteSuccess closes the breaker and forgets the strikes when permitted by
+// probe ownership (or when the breaker is closed and idle).
+func (p *anonymousNodes) NoteSuccess(token uint64) {
 	if p == nil {
 		return
 	}
-	p.probing.Store(false)
-}
-
-// NoteSuccess closes the breaker and forgets the strikes.
-func (p *anonymousNodes) NoteSuccess() {
-	if p == nil {
+	if token == 0 && p.breakerUntil.Load() == 0 && p.probeOwner.Load() == 0 && p.consecutive.Load() == 0 && p.breakerStrikes.Load() == 0 {
+		return
+	}
+	p.breakerMu.Lock()
+	defer p.breakerMu.Unlock()
+	owner := p.probeOwner.Load()
+	if owner != 0 {
+		if token != owner {
+			return
+		}
+	} else if p.breakerUntil.Load() != 0 {
 		return
 	}
 	p.consecutive.Store(0)
 	p.breakerStrikes.Store(0)
+	p.probeOwner.Store(0)
 	p.breakerUntil.Store(0)
-	p.probing.Store(false)
 }
 
 // NoteNeutral releases a half-open probe and closes the breaker without
-// counting a strike. It is used when the upstream answered the lane but
-// rejected the request itself (for example a context-length 400): the lane is
-// reachable, so it should not stay paused, and the request is not evidence of
-// an upstream outage.
-func (p *anonymousNodes) NoteNeutral() {
+// counting a strike. Non-owners cannot disturb an active half-open probe or
+// reopen an open breaker.
+func (p *anonymousNodes) NoteNeutral(token uint64) {
 	if p == nil {
 		return
 	}
+	if token == 0 && p.breakerUntil.Load() == 0 && p.probeOwner.Load() == 0 && p.consecutive.Load() == 0 {
+		return
+	}
+	p.breakerMu.Lock()
+	defer p.breakerMu.Unlock()
+	owner := p.probeOwner.Load()
+	if owner != 0 {
+		if token != owner {
+			return
+		}
+	} else if p.breakerUntil.Load() != 0 {
+		return
+	}
 	p.consecutive.Store(0)
+	p.probeOwner.Store(0)
 	p.breakerUntil.Store(0)
-	p.probing.Store(false)
 }
 
 // NoteFailure records one failed attempt. It reports the pause window when the
-// consecutive-failure threshold trips the breaker. A failure during the
-// half-open probe reopens the breaker immediately with the next, longer window
-// instead of waiting for another threshold's worth of traffic.
-func (p *anonymousNodes) NoteFailure() (time.Duration, bool) {
+// consecutive-failure threshold trips the breaker. A failure owned by the
+// active half-open probe reopens the breaker immediately; stale non-owner
+// failures cannot stomp an active probe or re-trip an open breaker.
+func (p *anonymousNodes) NoteFailure(token uint64) (time.Duration, bool) {
 	if p == nil || p.backoff.threshold < 1 {
 		return 0, false
 	}
-	now := time.Now().UnixNano()
+	p.breakerMu.Lock()
+	defer p.breakerMu.Unlock()
+	owner := p.probeOwner.Load()
 	until := p.breakerUntil.Load()
-	if p.probing.Load() || (until != 0 && now >= until) {
-		return p.trip()
+	if owner != 0 {
+		if token != owner {
+			return 0, false
+		}
+		return p.tripLocked()
+	}
+	if until != 0 {
+		return 0, false
 	}
 	if p.consecutive.Add(1) < p.backoff.threshold {
 		return 0, false
 	}
-	return p.trip()
+	return p.tripLocked()
 }
 
-// ForceOpen trips the breaker immediately. The anonymous walk calls it when
-// every exit is under the free tier's IP block: another request cannot reach a
-// working exit, and probing would only extend the penalty.
-func (p *anonymousNodes) ForceOpen() (time.Duration, bool) {
+// ForceOpen trips the breaker immediately unless a different active half-open
+// probe already holds ownership.
+func (p *anonymousNodes) ForceOpen(token uint64) (time.Duration, bool) {
 	if p == nil || p.backoff.threshold < 1 {
 		return 0, false
 	}
-	return p.trip()
+	p.breakerMu.Lock()
+	defer p.breakerMu.Unlock()
+	if owner := p.probeOwner.Load(); owner != 0 && token != owner {
+		return 0, false
+	}
+	return p.tripLocked()
 }
 
-// trip opens the breaker for the next backoff window and returns it.
-func (p *anonymousNodes) trip() (time.Duration, bool) {
+// tripLocked opens the breaker for the next backoff window and clears probeOwner.
+func (p *anonymousNodes) tripLocked() (time.Duration, bool) {
 	p.consecutive.Store(0)
 	strike := p.breakerStrikes.Add(1)
 	pause := p.backoff.base << min(strike-1, 30)
@@ -337,19 +609,19 @@ func (p *anonymousNodes) trip() (time.Duration, bool) {
 		pause = p.backoff.max
 	}
 	p.breakerUntil.Store(time.Now().Add(pause).UnixNano())
-	p.probing.Store(false)
+	p.probeOwner.Store(0)
 	return pause, true
 }
 
-// Next returns the next node to try. Its first pass visits every node once
-// from the cursor's start and returns each healthy, non-cooling static proxy
-// and each rotating proxy-pool transport (#pool) it reaches, so healthy nodes
-// are tried first. When the pool contains #pool transports, Next then keeps
-// cycling through only those, so retry.max_attempts can draw a fresh upstream
-// connection (and new exit IP) on every attempt. Otherwise it falls back to
-// the nodes this cursor has not returned yet, healthy ones first and, among
-// those, the one whose cooldown expires earliest, and returns nil only once
-// every node has been returned.
+// Next returns the next eligible anonymous proxy to try.
+//
+// Exits currently blocked (403) or rate-limited/blacklisted (429) are strictly
+// excluded from both the primary pass and the transient fallback pass.
+// On the first pick for a cursor, the session's sticky start node wins when
+// clean so prompt cache affinity is preserved. Subsequent picks prioritize
+// healthy, uncooled exits on distinct hosts with the best EWMA latency (falling
+// back to unexplored clean exits in cursor order), then same-host clean exits,
+// and finally transient 5xx/unhealthy exits — never 429 or 403 exits.
 func (c *anonymousCursor) Next() *anonymousNode {
 	if c.pool == nil || len(c.pool.nodes) == 0 {
 		return nil
@@ -366,43 +638,115 @@ func (c *anonymousCursor) Next() *anonymousNode {
 		}
 		return c.pool.nodes[index]
 	}
-	now := time.Now().UnixNano()
-	isBlocked := func(node *anonymousNode) bool {
-		return node.proxy != nil && node.proxy.blockedUntil.Load() > now
+	nowTime := time.Now().UTC()
+	now := nowTime.UnixNano()
+	isExcluded := func(node *anonymousNode) bool {
+		if node == nil || node.proxy == nil {
+			return true
+		}
+		if node.proxy.blockedUntil.Load() > now {
+			return true
+		}
+		return c.pool.isRateLimited(node, nowTime)
 	}
 	hasFailedHost := func(node *anonymousNode) bool {
 		if len(c.failedHosts) == 0 || node.proxy == nil {
 			return false
 		}
-		host := proxyHost(node.proxy.name)
+		host := node.proxy.proxyHostName()
 		return host != "" && c.failedHosts[host]
 	}
-	for c.offset < n {
-		idx := (c.start + c.offset) % n
-		c.offset++
-		node := c.pool.nodes[idx]
-		if isBlocked(node) {
-			// The free tier flagged this egress IP: the answer would be the
-			// same on every lane, so neither a fresh leg nor the cooldown
-			// fallback below may return it.
-			c.used[idx] = true
-			continue
+
+	// Pass 0: preserve sticky session affinity on the first pick when clean.
+	if c.offset == 0 {
+		idx := c.start % n
+		if idx < 0 {
+			idx += n
 		}
-		if node.proxy.pool || (!c.used[idx] && !hasFailedHost(node) && node.proxy.healthy.Load() && node.cooldownUntil.Load() <= now) {
+		node := c.pool.nodes[idx]
+		c.offset = 1
+		if !c.used[idx] && !isExcluded(node) && (node.proxy.pool || (!hasFailedHost(node) && node.proxy.healthy.Load() && node.cooldownUntil.Load() <= now)) {
 			c.used[idx] = true
 			return node
 		}
+	}
+
+	// Pass 1: score clean, healthy, uncooled static exits (distinct hosts first,
+	// then same-host alternate ports) while returning #pool transports immediately.
+	const slowEWMAThresholdMs = 5000
+	candidateRank := func(node *anonymousNode) (rank int, score int64) {
+		ewma := node.ewmaLatencyMs.Load()
+		if ewma <= 0 {
+			return 1, 0 // fresh or unmeasured clean exit (e.g. catalog refresh)
+		}
+		bonus := int64(min(node.successStreak.Load(), 5)) * 25
+		if ewma <= slowEWMAThresholdMs {
+			return 2, ewma - bonus // proven fast clean exit
+		}
+		return 0, ewma - bonus // proven slow exit
+	}
+	betterCandidate := func(curIdx int, curRank int, curScore int64, bestIdx int, bestRank int, bestScore int64) bool {
+		if bestIdx < 0 {
+			return true
+		}
+		if curRank != bestRank {
+			return curRank > bestRank
+		}
+		if curRank != 1 && curScore != bestScore {
+			return curScore < bestScore
+		}
+		return false // preserve cursor step order on ties
+	}
+
+	bestDiffIdx, bestDiffRank, bestDiffScore := -1, -1, int64(0)
+	bestSameIdx, bestSameRank, bestSameScore := -1, -1, int64(0)
+	for step := range n {
+		idx := (c.start + step) % n
+		if c.used[idx] {
+			continue
+		}
+		node := c.pool.nodes[idx]
+		if isExcluded(node) {
+			c.used[idx] = true
+			continue
+		}
+		if node.proxy.pool {
+			c.used[idx] = true
+			return node
+		}
+		if !node.proxy.healthy.Load() || node.cooldownUntil.Load() > now {
+			continue
+		}
+		rank, score := candidateRank(node)
+		if !hasFailedHost(node) {
+			if betterCandidate(idx, rank, score, bestDiffIdx, bestDiffRank, bestDiffScore) {
+				bestDiffIdx, bestDiffRank, bestDiffScore = idx, rank, score
+			}
+		} else if betterCandidate(idx, rank, score, bestSameIdx, bestSameRank, bestSameScore) {
+			bestSameIdx, bestSameRank, bestSameScore = idx, rank, score
+		}
+	}
+	if bestDiffIdx >= 0 {
+		c.used[bestDiffIdx] = true
+		return c.pool.nodes[bestDiffIdx]
 	}
 	if c.pool.hasPool {
 		for range n {
 			idx := (c.start + c.offset) % n
 			c.offset++
 			node := c.pool.nodes[idx]
-			if node.proxy.pool && !isBlocked(node) {
+			if node.proxy.pool && !isExcluded(node) {
 				return node
 			}
 		}
 	}
+	if bestSameIdx >= 0 {
+		c.used[bestSameIdx] = true
+		return c.pool.nodes[bestSameIdx]
+	}
+
+	// Pass 2: transient fallback only for non-429, non-403 nodes (e.g. 5xx
+	// cooldown or transiently unhealthy transport).
 	choice := -1
 	var earliest int64
 	choiceHealthy := false
@@ -412,7 +756,8 @@ func (c *anonymousCursor) Next() *anonymousNode {
 			continue
 		}
 		node := c.pool.nodes[idx]
-		if isBlocked(node) {
+		if isExcluded(node) {
+			c.used[idx] = true
 			continue
 		}
 		healthy := node.proxy.healthy.Load()
@@ -429,18 +774,75 @@ func (c *anonymousCursor) Next() *anonymousNode {
 }
 
 func (p *anonymousNodes) MarkSuccess(node *anonymousNode) {
+	p.MarkSuccessWithLatency(node, 0)
+}
+
+// MarkSuccessWithLatency resets failure/429 streaks and updates the node's
+// EWMA latency (alpha = 0.25) so failover prefers fast, proven exits.
+func (p *anonymousNodes) MarkSuccessWithLatency(node *anonymousNode, latency time.Duration) {
 	if node == nil {
 		return
 	}
 	node.failures.Store(0)
+	node.rateLimitCooldownUntil.Store(0)
 	node.cooldownUntil.Store(0)
+	node.rateLimitedUntil.Store(0)
+	node.rateLimitStreak.Store(0)
+	node.last429Unix.Store(0)
+	node.rateLimitReason.Store("")
+	node.successStreak.Add(1)
+	node.lastSuccessUnix.Store(time.Now().UTC().UnixNano())
+	if latency > 0 {
+		ms := max(latency.Milliseconds(), 1)
+		prev := node.ewmaLatencyMs.Load()
+		if prev <= 0 {
+			node.ewmaLatencyMs.Store(ms)
+		} else {
+			node.ewmaLatencyMs.Store((prev*3 + ms) / 4)
+		}
+	}
 }
 
-// RestoreProxy clears cooldowns for anonymous nodes bound to a recovered
-// proxy, mirroring upstreamNodes.RestoreProxy for key nodes. Without this, an
-// outage-era cooldown survives the proxy's recovery and the anonymous lane
-// stays skipped even though the route is healthy again. It returns how many
-// nodes it cleared.
+// MarkRateLimited records an upstream 429 for node using upstream reset hints
+// and two-stage escalation (15m RAM cooldown -> durable daily blacklist).
+// Rotating #pool nodes are left unpenalized because each request draws a fresh
+// egress connection.
+func (p *anonymousNodes) MarkRateLimited(node *anonymousNode, signal rateLimitSignal, model string, now time.Time) rateLimitDecision {
+	if p == nil || node == nil || node.proxy == nil || node.proxy.pool {
+		return rateLimitDecision{}
+	}
+	nowUTC := now.UTC()
+	prevAt := node.last429Unix.Swap(nowUTC.UnixNano())
+	var streak uint32
+	if prevAt > 0 && nowUTC.Sub(time.Unix(0, prevAt)) <= escalationWindow {
+		streak = node.rateLimitStreak.Add(1)
+	} else {
+		node.rateLimitStreak.Store(1)
+		streak = 1
+	}
+	loc := p.resetLoc
+	if loc == nil {
+		loc = time.UTC
+	}
+	proxyID := config.Fingerprint(node.proxy.name)
+	decision := resolveRateLimitExpiry(nowUTC, signal, streak, loc, proxyID)
+	untilNano := decision.Until.UTC().UnixNano()
+	if existing := node.rateLimitedUntil.Load(); existing < untilNano {
+		node.rateLimitedUntil.Store(untilNano)
+	}
+	node.rateLimitReason.Store(decision.Reason)
+	node.successStreak.Store(0)
+	if decision.Persist && p.blacklist != nil {
+		if err := p.blacklist.Add(node.proxy.name, decision, model, nowUTC); err != nil && p.blacklist.logger != nil {
+			p.blacklist.logger.Warn("proxy blacklist persist failed", "component", "upstream", "event", "proxy_blacklist_persist_failed", "proxy", config.RedactURL(node.proxy.name), "error", err)
+		}
+	}
+	return decision
+}
+
+// RestoreProxy clears transient failure cooldowns for anonymous nodes bound to
+// a recovered proxy. Active 429 rate-limit exclusions and daily blacklists are
+// deliberately preserved.
 func (p *anonymousNodes) RestoreProxy(proxy *proxyTransport) int {
 	if p == nil || proxy == nil {
 		return 0
@@ -454,51 +856,52 @@ func (p *anonymousNodes) RestoreProxy(proxy *proxyTransport) int {
 			continue
 		}
 		node.failures.Store(0)
+		node.rateLimitCooldownUntil.Store(0)
 		node.cooldownUntil.Store(0)
 		cleared++
 	}
 	return cleared
 }
 
-// maxAnonymousRetryAfterMultiplier bounds an upstream Retry-After on the
-// anonymous lane to the same 8x ceiling as its exponential backoff. The lane
-// is rate limited per exit IP, and a cooling node is reached only through the
-// cursor's fallback: after every eligible node, and not at all while #pool
-// transports are present, since the cursor then keeps cycling those. A quota
-// response asking for hours would keep the exit demoted long after a network
-// change gave it a fresh allowance. Key lanes keep honoring Retry-After in
-// full.
+// maxAnonymousRetryAfterMultiplier bounds transient non-429 backoff on the
+// anonymous lane. Upstream 429 exclusions are handled via MarkRateLimited
+// without the 5-minute truncation.
 const maxAnonymousRetryAfterMultiplier = 8
 
 // MarkFailure cools node down after an error or a 401, 403, 429 or 5xx
 // response; any other response leaves it untouched, and #pool nodes are never
-// cooled. Rate limits (429) start at a stronger 60s minimum floor so adjacent
-// requests do not immediately re-hit a rate-limited exit.
+// cooled. A 429 delegates to MarkRateLimited while mirroring cooldownUntil for
+// legacy callers that inspect it.
 func (p *anonymousNodes) MarkFailure(node *anonymousNode, resp *http.Response, err error) {
 	if node == nil || (node.proxy != nil && node.proxy.pool) {
 		return
 	}
-	if err == nil && resp != nil && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+	if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+		now := time.Now().UTC()
+		sig := parseRateLimitSignal(resp, now)
+		dec := p.MarkRateLimited(node, sig, "", now)
+		if !dec.Until.IsZero() {
+			untilNano := dec.Until.UnixNano()
+			node.rateLimitCooldownUntil.Store(untilNano)
+			node.cooldownUntil.Store(untilNano)
+		}
+		return
+	}
+	if err == nil && resp != nil && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden && resp.StatusCode < 500 {
 		return
 	}
 	failures := node.failures.Add(1)
 	base := p.cooldown
 	maxDelay := p.cooldown * maxAnonymousRetryAfterMultiplier
-	if resp != nil && resp.StatusCode == http.StatusTooManyRequests {
-		if rateBase := max(p.cooldown*4, 60*time.Second); rateBase > base {
-			base = rateBase
-		}
-		if rateMax := max(maxDelay, 5*time.Minute); rateMax > maxDelay {
-			maxDelay = rateMax
-		}
-	}
 	delay := min(base*time.Duration(1<<min(failures-1, 3)), maxDelay)
 	if resp != nil {
 		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After")); retryAfter > delay {
 			delay = min(retryAfter, maxDelay)
 		}
 	}
+	node.rateLimitCooldownUntil.Store(0)
 	node.cooldownUntil.Store(time.Now().Add(delay).UnixNano())
+	node.successStreak.Store(0)
 }
 
 func (p *proxyTransports) hasHealthy() bool {
@@ -593,7 +996,7 @@ func transportPool(proxies []string, cfg config.PerformanceConfig, responseHeade
 		// different origin. The configured endpoint owns the request directly.
 		rejectRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 		proxy := &proxyTransport{
-			index: len(p.items), name: raw, pool: isPool,
+			index: len(p.items), name: raw, host: proxyHost(raw), hostCached: true, pool: isPool,
 			client: &http.Client{Transport: transport, CheckRedirect: rejectRedirect},
 			bun:    &http.Client{Transport: bun, CheckRedirect: rejectRedirect},
 		}
@@ -711,13 +1114,14 @@ func isProxyFailure(err error) bool {
 // upstreamNode keeps a key stable while allowing its proxy binding to change
 // atomically when a proxy becomes unavailable.
 type upstreamNode struct {
-	key            string
-	index          int
-	preferredProxy int
-	bound          bool
-	proxyIndex     atomic.Int64
-	failures       atomic.Uint32
-	cooldownUntil  atomic.Int64
+	key              string
+	index            int
+	preferredProxy   int
+	bound            bool
+	proxyIndex       atomic.Int64
+	failures         atomic.Uint32
+	cooldownUntil    atomic.Int64
+	rateLimitedUntil atomic.Int64
 }
 
 // upstreamNodes is one tier's key pool. bindingsMu serializes rebinding and
@@ -815,9 +1219,14 @@ func (p *upstreamNodes) RestoreProxy(recoveredProxy int) int {
 			continue
 		}
 		if node.bound {
-			// Clear failures and cooldown so bound node immediately resumes traffic on recovered proxy.
+			// Clear transient proxy failures/cooldown so bound node resumes
+			// traffic on recovered proxy, while preserving any active 429.
 			node.failures.Store(0)
-			node.cooldownUntil.Store(0)
+			if rl := node.rateLimitedUntil.Load(); rl > time.Now().UnixNano() {
+				node.cooldownUntil.Store(rl)
+			} else {
+				node.cooldownUntil.Store(0)
+			}
 			continue
 		}
 		if current == recoveredProxy {
@@ -829,7 +1238,11 @@ func (p *upstreamNodes) RestoreProxy(recoveredProxy int) int {
 		p.bindingCount[recoveredProxy]++
 		node.proxyIndex.Store(int64(recoveredProxy))
 		node.failures.Store(0)
-		node.cooldownUntil.Store(0)
+		if rl := node.rateLimitedUntil.Load(); rl > time.Now().UnixNano() {
+			node.cooldownUntil.Store(rl)
+		} else {
+			node.cooldownUntil.Store(0)
+		}
 		moved++
 	}
 	return moved
@@ -895,7 +1308,11 @@ func (p *upstreamNodes) RebindProxy(failedProxy int) int {
 		p.bindingCount[target]++
 		node.proxyIndex.Store(int64(target))
 		node.failures.Store(0)
-		node.cooldownUntil.Store(0)
+		if rl := node.rateLimitedUntil.Load(); rl > time.Now().UnixNano() {
+			node.cooldownUntil.Store(rl)
+		} else {
+			node.cooldownUntil.Store(0)
+		}
 		moved++
 	}
 	return moved
@@ -960,11 +1377,10 @@ func (p *upstreamNodes) CursorFor(affinity string) nodeCursor {
 }
 
 // Next chooses an uncooled key on a healthy proxy first, then the earliest
-// cooling key on any healthy proxy. Only when no healthy proxy has a key does
-// it fall back to an uncooled key on an unhealthy proxy, then the earliest
-// cooldown overall. It moves the cursor past the selected node. Unlike
-// anonymousCursor.Next it never returns nil for a non-empty pool and may revisit
-// a node, so callers bound attempts themselves.
+// non-429 cooling key on any healthy proxy, then an uncooled key on an
+// unhealthy proxy, then the earliest non-429 cooldown overall. Keys currently
+// under an upstream 429 (rateLimitedUntil > now) are strictly skipped so
+// callers fail fast instead of hammering rate-limited keys.
 func (c *nodeCursor) Next() *upstreamNode {
 	if c.pool == nil || len(c.pool.nodes) == 0 {
 		return nil
@@ -976,6 +1392,9 @@ func (c *nodeCursor) Next() *upstreamNode {
 	for offset := range len(c.pool.nodes) {
 		i := (c.next + offset) % len(c.pool.nodes)
 		node := c.pool.nodes[i]
+		if node.rateLimitedUntil.Load() > now {
+			continue
+		}
 		proxy := c.pool.Proxy(node)
 		healthy := proxy != nil && proxy.healthy.Load()
 		until := node.cooldownUntil.Load()
@@ -1009,39 +1428,87 @@ func (c *nodeCursor) Next() *upstreamNode {
 	return c.pool.nodes[choice]
 }
 
+// NextAvailableAfter returns the earliest future 429 expiry across keys in p
+// when all keys are currently rate-limited, or zero if any key is eligible.
+func (p *upstreamNodes) NextAvailableAfter(now time.Time) time.Time {
+	if p == nil || len(p.nodes) == 0 {
+		return time.Time{}
+	}
+	nowNano := now.UTC().UnixNano()
+	var earliest int64
+	for _, node := range p.nodes {
+		rl := node.rateLimitedUntil.Load()
+		if rl <= nowNano {
+			return time.Time{}
+		}
+		if earliest == 0 || rl < earliest {
+			earliest = rl
+		}
+	}
+	if earliest == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, earliest).UTC()
+}
+
 func (p *upstreamNodes) MarkSuccess(node *upstreamNode) {
 	node.failures.Store(0)
 	node.cooldownUntil.Store(0)
+	node.rateLimitedUntil.Store(0)
+}
+
+// MarkNeutral clears transient failures/cooldown after a client-level 4xx
+// without wiping an active 429 rate-limit horizon.
+func (p *upstreamNodes) MarkNeutral(node *upstreamNode) {
+	if node == nil {
+		return
+	}
+	node.failures.Store(0)
+	if rl := node.rateLimitedUntil.Load(); rl > time.Now().UnixNano() {
+		node.cooldownUntil.Store(rl)
+	} else {
+		node.cooldownUntil.Store(0)
+	}
 }
 
 // MarkFailure cools node down after an error or a 401, 403, 429 or 5xx
 // response; any other response leaves it untouched. The cooldown doubles with
 // each consecutive failure, from the base cooldown up to 8x, and an upstream
-// Retry-After longer than that is honored in full.
+// Retry-After or reset header longer than that is honored in full (capped at
+// 48h). On 429, rateLimitedUntil is also set so nodeCursor.Next never falls
+// back to a rate-limited key.
 func (p *upstreamNodes) MarkFailure(node *upstreamNode, resp *http.Response, err error) {
 	if err == nil && resp != nil && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
 		return
 	}
+	now := time.Now().UTC()
 	failures := node.failures.Add(1)
 	multiplier := time.Duration(1 << min(failures-1, 3))
 	delay := p.cooldown * multiplier
+	until := now.Add(delay)
 	if resp != nil {
-		if retryAfter := parseRetryAfter(resp.Header.Get("Retry-After")); retryAfter > delay {
-			delay = retryAfter
+		sig := parseRateLimitSignal(resp, now)
+		if sig.HasReset && sig.ResetAt.After(until) {
+			until = sig.ResetAt
 		}
 	}
-	node.cooldownUntil.Store(time.Now().Add(delay).UnixNano())
+	untilNano := until.UnixNano()
+	node.cooldownUntil.Store(untilNano)
+	if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+		if existing := node.rateLimitedUntil.Load(); existing < untilNano {
+			node.rateLimitedUntil.Store(untilNano)
+		}
+	}
 }
 
-// parseRetryAfter reads a Retry-After header in delta-seconds or HTTP-date
-// form. It returns 0 for an empty, non-positive or unparsable value and for a
-// date already in the past.
+// parseRetryAfter reads a Retry-After header in delta-seconds (integer or
+// positive fractional seconds) or HTTP-date form. It returns 0 for an empty,
+// non-positive or unparsable value and for a date already in the past.
 func parseRetryAfter(value string) time.Duration {
-	if seconds, err := strconv.Atoi(strings.TrimSpace(value)); err == nil && seconds > 0 {
-		return time.Duration(seconds) * time.Second
+	now := time.Now().UTC()
+	when, _ := parseRetryAfterTime(strings.TrimSpace(value), now)
+	if when.IsZero() {
+		return 0
 	}
-	if when, err := http.ParseTime(value); err == nil {
-		return max(time.Until(when), 0)
-	}
-	return 0
+	return max(when.Sub(now), 0)
 }

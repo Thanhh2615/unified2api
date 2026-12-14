@@ -3,6 +3,7 @@ package handler
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -12,6 +13,7 @@ import (
 	"unified2api/internal/hub"
 	"unified2api/internal/providers/claude/middleware"
 	"unified2api/internal/providers/claude/repository"
+	"unified2api/internal/providers/claude/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -42,7 +44,16 @@ func TestAdminKeyScopeAndPoolFiltering(t *testing.T) {
 	r.GET("/api/keys", AdminListKeys)
 	pool := r.Group("/pool")
 	pool.Use(middleware.PoolAuth())
-	pool.GET("/api/list", PoolList)
+	pool.GET("/api/list", func(c *gin.Context) {
+		apiKey := middleware.CurrentAPIKey(c)
+		items := []gin.H{}
+		for _, account := range repository.LoadAccounts() {
+			if service.AccountUsable(&account) && apiKey.AllowsAccount(&account) {
+				items = append(items, gin.H{"email": account.Email})
+			}
+		}
+		c.JSON(http.StatusOK, gin.H{"accounts": items})
+	})
 
 	// 1. Create a plan-scoped API key.
 	createReq := httptest.NewRequest(http.MethodPost, "/api/keys", bytes.NewBufferString(`{"name":"pro-only","key":"sk-pro-only","scope_type":"plans","scope_plans":["claude_pro"]}`))
@@ -149,5 +160,115 @@ func TestAdminKeyScopeAndPoolFiltering(t *testing.T) {
 	r.ServeHTTP(missingRec, missingReq)
 	if missingRec.Code != http.StatusNotFound {
 		t.Fatalf("updating missing key returned %d (%s), want 404", missingRec.Code, missingRec.Body.String())
+	}
+}
+
+func TestAdminRefreshAccountSurfacesProxyError(t *testing.T) {
+	if err := repository.InitDB(filepath.Join(t.TempDir(), "app.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		service.SetAccountProxyResolver(nil)
+		_ = repository.CloseDB()
+	})
+
+	if err := repository.UpsertAccount(&repository.Account{
+		Email:   "pinned@example.com",
+		ProxyID: "px-down",
+		Status:  "error",
+		Cookies: map[string]string{"sessionKey": "sk-1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	service.SetAccountProxyResolver(func(string) (string, error) {
+		return "", errors.New("proxy paused: http://user:secretpass@127.0.0.1:9999")
+	})
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.POST("/accounts/refresh", AdminRefreshAccount)
+
+	req := httptest.NewRequest(http.MethodPost, "/accounts/refresh", strings.NewReader(`{"email":"pinned@example.com"}`))
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	r.ServeHTTP(w, req)
+
+	if w.Code != http.StatusBadGateway {
+		t.Fatalf("AdminRefreshAccount on proxy failure = %d, want 502: %s", w.Code, w.Body.String())
+	}
+	if strings.Contains(w.Body.String(), "secretpass") {
+		t.Fatalf("AdminRefreshAccount leaked proxy credential: %s", w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"error"`) {
+		t.Fatalf("AdminRefreshAccount missing error field: %s", w.Body.String())
+	}
+}
+
+func TestAdminUpdateAccountProxyValidationAndGenericDBError(t *testing.T) {
+	if err := repository.InitDB(filepath.Join(t.TempDir(), "app.db")); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		service.SetAccountProxyResolver(nil)
+		_ = repository.CloseDB()
+	})
+
+	if err := repository.UpsertAccount(&repository.Account{
+		Email:   "alice@example.com",
+		Status:  "active",
+		Cookies: map[string]string{"sessionKey": "sk-1"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	service.SetAccountProxyResolver(func(proxyID string) (string, error) {
+		if proxyID == "px-valid" {
+			return "http://127.0.0.1:8888", nil
+		}
+		return "", errors.New("proxy not found")
+	})
+
+	gin.SetMode(gin.TestMode)
+	r := gin.New()
+	r.PATCH("/accounts/proxy", AdminUpdateAccountProxy)
+
+	// 1. Unknown proxy_id must be rejected with 400.
+	badReq := httptest.NewRequest(http.MethodPatch, "/accounts/proxy", strings.NewReader(`{"email":"alice@example.com","proxy_id":"px-unknown"}`))
+	badReq.Header.Set("Content-Type", "application/json")
+	badRec := httptest.NewRecorder()
+	r.ServeHTTP(badRec, badReq)
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("unknown proxy_id status = %d, want 400: %s", badRec.Code, badRec.Body.String())
+	}
+
+	// 2. Valid proxy_id succeeds with 200.
+	okReq := httptest.NewRequest(http.MethodPatch, "/accounts/proxy", strings.NewReader(`{"email":"alice@example.com","proxy_id":"px-valid"}`))
+	okReq.Header.Set("Content-Type", "application/json")
+	okRec := httptest.NewRecorder()
+	r.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid proxy_id status = %d, want 200: %s", okRec.Code, okRec.Body.String())
+	}
+
+	// 3. Clearing proxy_id ("") succeeds with 200.
+	clrReq := httptest.NewRequest(http.MethodPatch, "/accounts/proxy", strings.NewReader(`{"email":"alice@example.com","proxy_id":""}`))
+	clrReq.Header.Set("Content-Type", "application/json")
+	clrRec := httptest.NewRecorder()
+	r.ServeHTTP(clrRec, clrReq)
+	if clrRec.Code != http.StatusOK {
+		t.Fatalf("clear proxy_id status = %d, want 200: %s", clrRec.Code, clrRec.Body.String())
+	}
+
+	// 4. Repository DB failure must return generic client error without internal DB strings.
+	_ = repository.CloseDB()
+	dbErrReq := httptest.NewRequest(http.MethodPatch, "/accounts/proxy", strings.NewReader(`{"email":"alice@example.com","proxy_id":""}`))
+	dbErrReq.Header.Set("Content-Type", "application/json")
+	dbErrRec := httptest.NewRecorder()
+	r.ServeHTTP(dbErrRec, dbErrReq)
+	if dbErrRec.Code != http.StatusInternalServerError {
+		t.Fatalf("closed DB status = %d, want 500: %s", dbErrRec.Code, dbErrRec.Body.String())
+	}
+	if strings.Contains(strings.ToLower(dbErrRec.Body.String()), "sqlite") || strings.Contains(strings.ToLower(dbErrRec.Body.String()), "database is closed") {
+		t.Fatalf("raw DB error leaked to client: %s", dbErrRec.Body.String())
 	}
 }

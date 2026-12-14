@@ -120,9 +120,11 @@ func (g *Gateway) probeFreeModel(ctx context.Context, model string) probeResult 
 	}
 	var lanes []lane
 	anonymousPaused := false
+	var probeToken uint64
 	if g.cfg.Anonymous {
-		if g.anonymous.AllowAttempt() {
-			defer g.anonymous.ReleaseProbe()
+		var ok bool
+		if probeToken, ok = g.anonymous.AllowAttempt(); ok {
+			defer g.anonymous.ReleaseProbe(probeToken)
 			if g.warp != nil {
 				// WARP replaces the anonymous proxy: try the anonymous
 				// upstreams in preference order without consulting the proxy
@@ -172,7 +174,7 @@ func (g *Gateway) probeFreeModel(ctx context.Context, model string) probeResult 
 		if result.success && lane.name == "anonymous" {
 			// A successful anonymous probe proves the lane answers again;
 			// close the breaker so user traffic resumes immediately.
-			g.anonymous.NoteSuccess()
+			g.anonymous.NoteSuccess(probeToken)
 		}
 		if result.success {
 			if g.cfg.ForcedEffort(model) == "auto" && protocol != wire.SystemOne {

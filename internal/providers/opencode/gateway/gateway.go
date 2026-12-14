@@ -613,6 +613,7 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 			w.Header().Set("X-Accel-Buffering", "no")
 			streamBody := wire.RenameStreamReader(resp.Body, upstreamRoute.Protocol, toolRenames)
 			streamBody = wire.RenameStreamModel(streamBody, model, publicModel)
+			streamBody = wire.FilterStreamCompressionMarkers(streamBody, upstreamRoute.Protocol)
 			var usage wire.Usage
 			var usageReported bool
 			if external == upstreamRoute.Protocol {
@@ -674,6 +675,7 @@ func (g *Gateway) handleInference(external wire.Protocol) http.HandlerFunc {
 			responseBody = collapsed
 		}
 		responseBody = wire.RenameResponseTool(responseBody, upstreamRoute.Protocol, toolRenames)
+		responseBody = wire.FilterResponseCompressionMarkers(responseBody, upstreamRoute.Protocol)
 		if usage, reported := wire.ResponseUsage(upstreamRoute.Protocol, responseBody); meta != nil {
 			meta.Usage, meta.UsageReported = usage, reported
 		}

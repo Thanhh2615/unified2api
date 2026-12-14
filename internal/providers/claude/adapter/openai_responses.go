@@ -29,7 +29,7 @@ func OpenAIResponses(c *gin.Context) {
 	var req responsesRequest
 	raw, err := bindRequest(c, &req)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "无效请求体: "+err.Error())
+		apiError(c, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 	msgs, images := normalizeResponseInput(req.Input)
@@ -37,7 +37,7 @@ func OpenAIResponses(c *gin.Context) {
 		msgs = append([]Message{{Role: "system", Content: req.Instructions}}, msgs...)
 	}
 	if len(msgs) == 0 {
-		apiError(c, http.StatusBadRequest, "input 不能为空")
+		apiError(c, http.StatusBadRequest, "input must not be empty")
 		return
 	}
 	model := modelOrDefault(req.Model)
@@ -45,7 +45,7 @@ func OpenAIResponses(c *gin.Context) {
 	tools := parseTools(req.Tools)
 	prompt, err := buildPrompt(msgs, images, tools, true, req.ToolChoice)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "图片处理失败: "+err.Error())
+		apiError(c, http.StatusBadRequest, "image processing failed: "+err.Error())
 		return
 	}
 	prompt.RawRequest = raw

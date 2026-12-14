@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"mime/multipart"
+	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -29,12 +31,98 @@ import (
 
 const claudeAIBaseURL = "https://claude.ai"
 
+const (
+	claudeDefaultRateLimitCooldown = 60 * time.Second
+	claudeMaxRateLimitCooldown     = 48 * time.Hour
+)
+
+// RateLimitError represents an upstream HTTP 429 rate-limit verdict with parsed Retry-After duration.
+type RateLimitError struct {
+	StatusCode int
+	RetryAfter time.Duration
+	Message    string
+}
+
+func (e *RateLimitError) Error() string {
+	if e == nil {
+		return "rate limit exceeded"
+	}
+	if e.Message != "" {
+		return e.Message
+	}
+	return "rate limit exceeded"
+}
+
+func parseClaudeRetryAfter(h http.Header, now time.Time) time.Duration {
+	if h == nil {
+		return 0
+	}
+	maxSeconds := float64(claudeMaxRateLimitCooldown / time.Second)
+	var best time.Duration
+	updateBest := func(d time.Duration) {
+		if d <= 0 {
+			return
+		}
+		if d > claudeMaxRateLimitCooldown {
+			d = claudeMaxRateLimitCooldown
+		}
+		if d > best {
+			best = d
+		}
+	}
+
+	if raw := strings.TrimSpace(h.Get("Retry-After")); raw != "" {
+		if secs, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(secs) && !math.IsInf(secs, 0) && secs > 0 {
+			if secs >= maxSeconds {
+				updateBest(claudeMaxRateLimitCooldown)
+			} else {
+				updateBest(time.Duration(secs * float64(time.Second)))
+			}
+		} else if t, err := http.ParseTime(raw); err == nil {
+			updateBest(t.Sub(now))
+		}
+	}
+
+	for _, key := range []string{"X-RateLimit-Reset", "RateLimit-Reset"} {
+		raw := strings.TrimSpace(h.Get(key))
+		if raw == "" {
+			continue
+		}
+		if v, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(v) && !math.IsInf(v, 0) && v > 0 {
+			switch {
+			case v >= 1e12:
+				if v > float64(math.MaxInt64/2) {
+					updateBest(claudeMaxRateLimitCooldown)
+				} else {
+					updateBest(time.UnixMilli(int64(v)).Sub(now))
+				}
+			case v >= 1e9:
+				if v > float64(math.MaxInt64/2) {
+					updateBest(claudeMaxRateLimitCooldown)
+				} else {
+					updateBest(time.Unix(int64(v), 0).Sub(now))
+				}
+			default:
+				if v >= maxSeconds {
+					updateBest(claudeMaxRateLimitCooldown)
+				} else {
+					updateBest(time.Duration(v * float64(time.Second)))
+				}
+			}
+		} else if t, err := http.ParseTime(raw); err == nil {
+			updateBest(t.Sub(now))
+		}
+	}
+	return best
+}
+
 const claudeAIUserAgent = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
 	"AppleWebKit/537.36 (KHTML, like Gecko) Chrome/149.0.0.0 Safari/537.36"
 
 type ClaudeAI struct {
 	orgUUID  string
 	client   tlsclient.HttpClient
+	proxyErr error
 	headers  map[string]string
 	modeMu   sync.Mutex
 	modeSet  bool
@@ -44,22 +132,30 @@ type ClaudeAI struct {
 // NewClaudeAI 构造 Claude Web 客户端。
 func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) *ClaudeAI {
 	jar, _ := cookiejar.New(nil)
-	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(),
+	opts := []tlsclient.HttpClientOption{
 		tlsclient.WithClientProfile(profiles.Chrome_146),
 		tlsclient.WithTimeoutSeconds(3000),
 		tlsclient.WithCookieJar(jar),
 		tlsclient.WithInsecureSkipVerify(),
-	)
-	if err != nil {
-		client, _ = tlsclient.NewHttpClient(tlsclient.NewNoopLogger())
 	}
 	if proxy != "" {
-		_ = client.SetProxy(proxy)
+		opts = append(opts, tlsclient.WithProxyUrl(proxy))
 	}
-	if u, parseErr := url.Parse(claudeAIBaseURL); parseErr == nil {
-		client.SetCookies(u, []*fhttp.Cookie{{Name: "sessionKey", Value: sessionKey, Domain: "claude.ai"}})
+	client, err := tlsclient.NewHttpClient(tlsclient.NewNoopLogger(), opts...)
+	var proxyErr error
+	if proxy != "" && (err != nil || client == nil || client.GetProxy() != proxy) {
+		// Fail closed instead of silently falling back to direct egress if tls-client rejects or clears proxy.
+		proxyErr = fmt.Errorf("invalid proxy configuration: %w", err)
+		client = nil
+	} else if err != nil {
+		client, _ = tlsclient.NewHttpClient(tlsclient.NewNoopLogger())
 	}
-	claudeAI := &ClaudeAI{client: client, headers: BuildHeaders(identity), modeSet: true}
+	if client != nil {
+		if u, parseErr := url.Parse(claudeAIBaseURL); parseErr == nil {
+			client.SetCookies(u, []*fhttp.Cookie{{Name: "sessionKey", Value: sessionKey, Domain: "claude.ai"}})
+		}
+	}
+	claudeAI := &ClaudeAI{client: client, proxyErr: proxyErr, headers: BuildHeaders(identity), modeSet: true}
 	if len(orgUUID) > 0 {
 		claudeAI.orgUUID = orgUUID[0]
 	}
@@ -67,6 +163,9 @@ func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) *ClaudeA
 }
 
 func (claudeAI *ClaudeAI) request(method, target string, body io.Reader) (*fhttp.Request, error) {
+	if claudeAI.proxyErr != nil {
+		return nil, claudeAI.proxyErr
+	}
 	req, err := fhttp.NewRequest(method, target, body)
 	if err != nil {
 		return nil, err
@@ -100,6 +199,15 @@ func (claudeAI *ClaudeAI) WarmUp() error {
 	return nil
 }
 
+type userInfoHTTPError struct {
+	statusCode int
+	body       string
+}
+
+func (e *userInfoHTTPError) Error() string {
+	return fmt.Sprintf("查询账号信息 HTTP %d: %s", e.statusCode, e.body)
+}
+
 // GetUserInfo 查询账号信息。
 func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 	req, err := claudeAI.request(fhttp.MethodGet, claudeAIBaseURL+"/api/account", nil)
@@ -118,7 +226,10 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 	}
 	slog.Debug("[ClaudeAI] GetUserInfo 响应", "status", resp.StatusCode, "body", utils.Truncate(string(body), 500))
 	if resp.StatusCode != fhttp.StatusOK {
-		return nil, fmt.Errorf("查询账号信息 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
+		return nil, &userInfoHTTPError{
+			statusCode: resp.StatusCode,
+			body:       utils.Truncate(string(body), 200),
+		}
 	}
 
 	var acct ClaudeAccount
@@ -391,8 +502,13 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	defer func() { resp.Body.Close() }()
 
 	if resp.StatusCode == fhttp.StatusTooManyRequests {
-		body, _ := io.ReadAll(resp.Body)
-		return 429, nil, fmt.Errorf("rate limit exceeded: %s", string(body))
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		retryAfter := parseClaudeRetryAfter(http.Header(resp.Header), time.Now().UTC())
+		return 429, nil, &RateLimitError{
+			StatusCode: 429,
+			RetryAfter: retryAfter,
+			Message:    fmt.Sprintf("rate limit exceeded: %s", strings.TrimSpace(string(body))),
+		}
 	}
 	if resp.StatusCode != fhttp.StatusOK {
 		body, readErr := io.ReadAll(resp.Body)

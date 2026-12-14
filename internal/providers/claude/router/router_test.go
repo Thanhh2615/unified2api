@@ -76,14 +76,32 @@ func TestMirrorHandlerLaunchTicketAndCSPAndRootRedirect(t *testing.T) {
 		t.Fatal("cookie value not accepted by broker")
 	}
 
-	// Replay ticket -> 401.
+	// Replay ticket without session cookie -> 401.
 	replayRec := httptest.NewRecorder()
 	h.ServeHTTP(replayRec, httptest.NewRequest(http.MethodGet, "/__hub_launch?ticket="+tEmail, nil))
 	if replayRec.Code != http.StatusUnauthorized {
 		t.Fatalf("replayed ticket status = %d, want 401", replayRec.Code)
 	}
 
-	// Invalid ticket -> 401.
+	// Replay ticket WITH an already-valid session cookie -> 302 to /new (when pool_acct is set) or /pool.
+	authReplayWithAcctRec := httptest.NewRecorder()
+	authReplayWithAcctReq := httptest.NewRequest(http.MethodGet, "/__hub_launch?ticket="+tEmail, nil)
+	authReplayWithAcctReq.AddCookie(mirrorCookie)
+	authReplayWithAcctReq.AddCookie(&http.Cookie{Name: "pool_acct", Value: "alice@example.com"})
+	h.ServeHTTP(authReplayWithAcctRec, authReplayWithAcctReq)
+	if authReplayWithAcctRec.Code != http.StatusFound || authReplayWithAcctRec.Header().Get("Location") != "/new" {
+		t.Fatalf("authenticated replay (with pool_acct) = (%d, %q), want (302, /new)", authReplayWithAcctRec.Code, authReplayWithAcctRec.Header().Get("Location"))
+	}
+
+	authReplayPoolRec := httptest.NewRecorder()
+	authReplayPoolReq := httptest.NewRequest(http.MethodGet, "/__hub_launch?ticket="+tEmail, nil)
+	authReplayPoolReq.AddCookie(mirrorCookie)
+	h.ServeHTTP(authReplayPoolRec, authReplayPoolReq)
+	if authReplayPoolRec.Code != http.StatusFound || authReplayPoolRec.Header().Get("Location") != "/pool" {
+		t.Fatalf("authenticated replay (no pool_acct) = (%d, %q), want (302, /pool)", authReplayPoolRec.Code, authReplayPoolRec.Header().Get("Location"))
+	}
+
+	// Invalid ticket without session cookie -> 401.
 	badRec := httptest.NewRecorder()
 	h.ServeHTTP(badRec, httptest.NewRequest(http.MethodGet, "/__hub_launch?ticket=invalid", nil))
 	if badRec.Code != http.StatusUnauthorized {
@@ -294,6 +312,72 @@ func TestAdminHandlerPoolLaunchAndConfigUpdate(t *testing.T) {
 	admin.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/config", nil))
 	if getRec.Code != http.StatusOK || !strings.Contains(getRec.Body.String(), `"web_uc_host":"uc.local"`) || !strings.Contains(getRec.Body.String(), `"legacy_api_enabled":true`) {
 		t.Fatalf("GET /config unexpected: %d %s", getRec.Code, getRec.Body.String())
+	}
+}
+
+func TestClaudeMirrorAdminRejectsLaunchWhenNotListening(t *testing.T) {
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "claude", "app.db")
+	if err := repository.InitDB(dbPath); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repository.CloseDB() })
+
+	cfgPath := filepath.Join(tmp, "config.json")
+	store, err := hub.SaveInitialConfig(cfgPath, hub.RootConfig{
+		Version: 1,
+		Hub: hub.HubConfig{
+			DataDir: tmp,
+			Auth:    hub.AuthConfig{Username: "admin", Password: "super-long-admin-password"},
+		},
+		Providers: map[hub.ProviderID]hub.ProviderEntry{
+			"claude": {
+				Enabled: true,
+				Mirror:  &hub.MirrorConfig{Enabled: true, Listen: "127.0.0.1:8789", LegacyAPIEnabled: false},
+			},
+		},
+	}, security.NewRedactor())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	broker := hub.NewMirrorBroker()
+	admin := NewAdminHandler(hub.AdminDeps{
+		IssueMirrorTicket: broker.IssueTicket,
+		MirrorLaunchURLs: func(r *http.Request, ticket string) (string, string) {
+			u := "http://127.0.0.1:8789/__hub_launch?ticket=" + ticket
+			return u, u
+		},
+		MirrorListening: func() bool { return false },
+	}, store)
+
+	poolRec := httptest.NewRecorder()
+	admin.ServeHTTP(poolRec, httptest.NewRequest(http.MethodGet, "/pool", nil))
+	if poolRec.Code != http.StatusOK {
+		t.Fatalf("GET /pool = %d: %s", poolRec.Code, poolRec.Body.String())
+	}
+	var poolResp struct {
+		MirrorEnabled   bool   `json:"mirror_enabled"`
+		MirrorListen    string `json:"mirror_listen"`
+		MirrorListening bool   `json:"mirror_listening"`
+		RestartRequired bool   `json:"restart_required"`
+	}
+	if err := json.Unmarshal(poolRec.Body.Bytes(), &poolResp); err != nil {
+		t.Fatalf("decode /pool: %v", err)
+	}
+	if !poolResp.MirrorEnabled || poolResp.MirrorListening || !poolResp.RestartRequired || poolResp.MirrorListen != "127.0.0.1:8789" {
+		t.Fatalf("unexpected /pool flags when not listening: %+v", poolResp)
+	}
+
+	launchReq := httptest.NewRequest(http.MethodPost, "/pool/launch", bytes.NewBufferString(`{"email":"alice@example.com"}`))
+	launchReq.Header.Set("Content-Type", "application/json")
+	launchRec := httptest.NewRecorder()
+	admin.ServeHTTP(launchRec, launchReq)
+	if launchRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("POST /pool/launch = %d, want 503: %s", launchRec.Code, launchRec.Body.String())
+	}
+	if !strings.Contains(launchRec.Body.String(), `"mirror_restart_required"`) || !strings.Contains(launchRec.Body.String(), `"restart_required":true`) {
+		t.Fatalf("unexpected 503 body: %s", launchRec.Body.String())
 	}
 }
 

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -145,9 +147,30 @@ func runNonStream(c *gin.Context, endpoint, model string, prompt service.Prompt)
 		if errors.As(err, &upstream) && upstream.StatusCode >= 400 {
 			code = upstream.StatusCode
 		}
+		if code == http.StatusTooManyRequests {
+			if retryAfter := extractRetryAfter(err); retryAfter > 0 {
+				secs := int(math.Ceil(retryAfter.Seconds()))
+				if secs < 1 {
+					secs = 1
+				}
+				c.Header("Retry-After", strconv.Itoa(secs))
+			}
+		}
 		apiError(c, code, err.Error())
 	}
 	return text, usage, err == nil
+}
+
+func extractRetryAfter(err error) time.Duration {
+	var rl *service.RateLimitError
+	if errors.As(err, &rl) && rl != nil && rl.RetryAfter > 0 {
+		return rl.RetryAfter
+	}
+	var ce *service.CompletionError
+	if errors.As(err, &ce) && ce != nil && ce.RetryAfter > 0 {
+		return ce.RetryAfter
+	}
+	return 0
 }
 
 func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, output string, res service.CompletionResult, err error, start time.Time, firstTokenMs int64) repository.TextUsage {

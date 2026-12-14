@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	_ "time/tzdata"
 	"unicode"
 
 	"unified2api/internal/providers/opencode/jsonutil"
@@ -308,6 +309,24 @@ type PerformanceConfig struct {
 	// abusive stays out of the anonymous cursor. Upstream does not publish
 	// the block duration, so the default is a conservative 15 minutes.
 	FreeTierBlockSeconds int `json:"free_tier_block_seconds"`
+	// RateLimitResetTimezone names the IANA timezone used to compute the daily
+	// 429 blacklist reset boundary (for example "UTC" or "Asia/Ho_Chi_Minh").
+	// Empty defaults to UTC.
+	RateLimitResetTimezone string `json:"rate_limit_reset_timezone,omitempty"`
+}
+
+// ResetLocation returns the configured IANA timezone for daily 429 resets,
+// falling back to UTC when unset or invalid.
+func (cfg PerformanceConfig) ResetLocation() *time.Location {
+	tz := strings.TrimSpace(cfg.RateLimitResetTimezone)
+	if tz == "" {
+		return time.UTC
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil {
+		return time.UTC
+	}
+	return loc
 }
 
 // AttemptTimeout returns the bound for a single upstream attempt. When
@@ -528,6 +547,12 @@ func normalize(path string, cfg Config, embedded bool) (Config, error) {
 	}
 	if cfg.Performance.FreeTierBlockSeconds < 0 {
 		return Config{}, errors.New("performance.free_tier_block_seconds must not be negative (0 uses the built-in cool-down)")
+	}
+	cfg.Performance.RateLimitResetTimezone = strings.TrimSpace(cfg.Performance.RateLimitResetTimezone)
+	if cfg.Performance.RateLimitResetTimezone != "" {
+		if _, err := time.LoadLocation(cfg.Performance.RateLimitResetTimezone); err != nil {
+			return Config{}, fmt.Errorf("performance.rate_limit_reset_timezone %q is not a valid IANA timezone: %w", cfg.Performance.RateLimitResetTimezone, err)
+		}
 	}
 	if cfg.Logging.Level != "debug" && cfg.Logging.Level != "info" && cfg.Logging.Level != "warn" && cfg.Logging.Level != "error" {
 		return Config{}, errors.New("logging.level must be debug, info, warn, or error")

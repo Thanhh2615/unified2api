@@ -77,6 +77,7 @@ func quotaError(status int, body string) bool {
 type groupAttempt struct {
 	err              error
 	quota, committed bool
+	status           int
 	pause            time.Duration
 	reason           string
 }
@@ -124,7 +125,16 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
 			continue
 		}
 		counted := false
-		for n := 1; n <= 3 && ctx.Err() == nil; n++ {
+		ordinaryAttempts := 0
+		quotaAttempts := 0
+		keyCap := 1
+		var goCursor *nodeCursor
+		if g.cfg.GoOAuth == nil && g.goNodes != nil {
+			c := g.goNodes.CursorFor(ids.Session)
+			goCursor = &c
+			keyCap = max(min(g.goNodes.Len(), max(g.cfg.Retry.MaxAttempts, 1)), 1)
+		}
+		for ctx.Err() == nil {
 			total++
 			if meta != nil {
 				meta.Model = token.Model
@@ -134,7 +144,7 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
 				meta.Usage = wire.Usage{}
 				meta.UsageReported = false
 			}
-			result := g.rotationAttempt(ctx, w, r, external, payload, alias, route, ids, total)
+			result := g.rotationAttempt(ctx, w, r, external, payload, alias, route, ids, total, goCursor)
 			outcome := result.reason
 			if result.err == nil {
 				outcome = "success"
@@ -182,6 +192,12 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
 				break
 			}
 			if result.quota {
+				quotaAttempts++
+				// On HTTP 429 with multiple Go keys, try remaining un-rate-limited
+				// Go keys before pausing the model across the whole rotation group.
+				if g.cfg.GoOAuth == nil && result.status == http.StatusTooManyRequests && quotaAttempts < keyCap && g.goNodes != nil && g.goNodes.NextAvailableAfter(time.Now().UTC()).IsZero() {
+					continue
+				}
 				g.rotation.Fail(token, result.pause, result.reason)
 				break
 			}
@@ -189,8 +205,10 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
 				ordinaryModels++
 				counted = true
 			}
-			if n == 3 {
+			ordinaryAttempts++
+			if ordinaryAttempts >= 3 {
 				g.rotation.Fail(token, 15*time.Second, result.reason)
+				break
 			}
 		}
 		if ordinaryModels >= 3 {
@@ -201,20 +219,22 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
 		return
 	}
 	status := http.StatusServiceUnavailable
-	message := "该分组暂无可用模型（已暂停、下架、额度不足或重试次数已用尽），请稍后重试"
+	message := "no available model in this rotation group (paused, delisted, quota exhausted, or retries depleted); retry shortly"
 	if ctx.Err() != nil {
 		status = http.StatusGatewayTimeout
-		message = "分组请求整体超时"
+		message = "rotation group request timed out"
 	}
 	wire.WriteError(w, external, status, message, "rotation_unavailable", ids.Request)
 }
 
+const minRotationQuotaPause = 15 * time.Second
+
 // rotationAttempt makes one upstream call for a rotation group model with the
-// attempt-th key the session's Go cursor yields. Nothing reaches the client
-// unless the first useful output (for a non-streaming reply, the whole body)
-// arrives within the rotation's first_output_seconds, and the reply names the
-// group alias as its model.
-func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter, original *http.Request, external wire.Protocol, payload map[string]any, alias string, route models.Route, ids identity.RequestIDs, attempt int) groupAttempt {
+// next eligible Go key from goCursor. Nothing reaches the client unless the
+// first useful output (for a non-streaming reply, the whole body) arrives
+// within the rotation's first_output_seconds, and the reply names the group
+// alias as its model.
+func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter, original *http.Request, external wire.Protocol, payload map[string]any, alias string, route models.Route, ids identity.RequestIDs, attempt int, goCursor *nodeCursor) groupAttempt {
 	result := groupAttempt{reason: "upstream_error", pause: 60 * time.Second}
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
@@ -241,12 +261,21 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
 		var body []byte
 		body, toolRenames, shaped = g.shapeKeyBody(ctx, bodies[config.TierGo], route, config.TierGo)
 		setRequestShape(parent, shaped, toolRenames)
-		cursor := g.goNodes.CursorFor(ids.Session)
 		var node *upstreamNode
-		for selection := 0; selection < attempt; selection++ {
+		if goCursor != nil {
+			node = goCursor.Next()
+		} else {
+			cursor := g.goNodes.CursorFor(ids.Session)
 			node = cursor.Next()
 		}
 		if node == nil {
+			if nextAt := g.goNodes.NextAvailableAfter(time.Now().UTC()); !nextAt.IsZero() {
+				result.err = errors.New("all Go keys are currently rate-limited")
+				result.quota = true
+				result.reason = "quota_or_rate_limit"
+				result.pause = max(time.Until(nextAt), minRotationQuotaPause)
+				return result
+			}
 			result.err = errors.New("no Go key")
 			return result
 		}
@@ -301,15 +330,13 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
 		result.committed = true
 		return result
 	}
-	retryAfter := resp.Header.Get("Retry-After")
-	if pause := parseRetryAfter(retryAfter); pause > 0 {
-		result.pause = pause
-	} else if strings.TrimSpace(retryAfter) == "0" {
-		result.pause = 0
-	} else if _, err := http.ParseTime(retryAfter); err == nil {
-		result.pause = 0
-	}
 	if resp.StatusCode/100 != 2 {
+		result.status = resp.StatusCode
+		if sig := parseRateLimitSignal(resp, time.Now().UTC()); sig.HasReset {
+			result.pause = max(time.Until(sig.ResetAt), minRotationQuotaPause)
+		} else if sig.ExplicitZero {
+			result.pause = minRotationQuotaPause
+		}
 		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 		result.err = fmt.Errorf("upstream HTTP %d", resp.StatusCode)
 		result.quota = quotaError(resp.StatusCode, string(b))
@@ -341,6 +368,7 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
 			defer g.monitor.EndStream()
 		}
 		streamBody := wire.RenameStreamReader(resp.Body, route.Protocol, toolRenames)
+		streamBody = wire.FilterStreamCompressionMarkers(streamBody, route.Protocol)
 		usage, reported, committed, err := wire.RotationStream(original.Context(), w, streamBody, route.Protocol, external, alias, ready)
 		if meta != nil {
 			meta.Usage = usage
@@ -379,6 +407,7 @@ func (g *Gateway) rotationAttempt(parent context.Context, w http.ResponseWriter,
 	}
 	if err == nil {
 		b = wire.RenameResponseTool(b, route.Protocol, toolRenames)
+		b = wire.FilterResponseCompressionMarkers(b, route.Protocol)
 	}
 	var document map[string]any
 	if err == nil {

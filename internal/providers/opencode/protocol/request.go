@@ -26,6 +26,7 @@ func PrepareRequest(from, to Protocol, input map[string]any, upstreamURL string)
 		jsonutil.Put(output, "max_output_tokens", floorResponsesMaxTokens(output["max_output_tokens"]))
 	}
 	normalizeRequestTools(to, output)
+	sanitizeCompressionMarkers(to, output)
 	normalizeToolReasoningHistory(to, jsonutil.StringAt(output, "model"), upstreamURL, output)
 	return output, nil
 }

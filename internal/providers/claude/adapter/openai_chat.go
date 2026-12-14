@@ -133,11 +133,11 @@ func OpenAIChat(c *gin.Context) {
 	var req openAIChatRequest
 	raw, err := bindRequest(c, &req)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "无效请求体: "+err.Error())
+		apiError(c, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 	if len(req.Messages) == 0 {
-		apiError(c, http.StatusBadRequest, "messages 不能为空")
+		apiError(c, http.StatusBadRequest, "messages must not be empty")
 		return
 	}
 	model := modelOrDefault(req.Model)
@@ -146,7 +146,7 @@ func OpenAIChat(c *gin.Context) {
 	tools := parseTools(req.Tools)
 	prompt, err := buildPrompt(msgs, images, tools, allowParallel(req.ParallelToolCalls), req.ToolChoice)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "图片处理失败: "+err.Error())
+		apiError(c, http.StatusBadRequest, "image processing failed: "+err.Error())
 		return
 	}
 	prompt.RawRequest = raw
@@ -234,7 +234,7 @@ func openAIStream(c *gin.Context, model string, prompt service.Prompt, includeUs
 		stream.send(gin.H{"content": text}, nil)
 	})
 	if err != nil {
-		stream.send(gin.H{"content": "\n[错误] " + err.Error()}, nil)
+		stream.send(gin.H{"content": "\n[error] " + err.Error()}, nil)
 	}
 	stream.finish("stop", usage, includeUsage)
 }
@@ -333,7 +333,7 @@ func openAIToolStream(c *gin.Context, model string, prompt service.Prompt, inclu
 		}
 	})
 	if err != nil {
-		stream.send(gin.H{"content": "\n[错误] " + err.Error()}, nil)
+		stream.send(gin.H{"content": "\n[error] " + err.Error()}, nil)
 	}
 	stream.finish(stopReason, usage, includeUsage)
 }

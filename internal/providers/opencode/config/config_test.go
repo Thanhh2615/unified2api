@@ -87,3 +87,43 @@ func TestLoadStreamIdleTimeoutSeconds(t *testing.T) {
 		t.Fatal("expected error for negative stream_idle_timeout_seconds, got nil")
 	}
 }
+
+func TestRateLimitResetTimezone(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.json")
+
+	base := DefaultConfig()
+	base.Anonymous = true
+	base.ServerKeys = []string{"sk-test-local-key"}
+	base.WebUI.Enabled = false
+
+	// Empty defaults to UTC.
+	cfg, err := Normalize(path, Clone(base))
+	if err != nil {
+		t.Fatalf("empty timezone normalize: %v", err)
+	}
+	if loc := cfg.Performance.ResetLocation(); loc == nil || loc.String() != "UTC" {
+		t.Fatalf("default ResetLocation = %v, want UTC", loc)
+	}
+
+	// Valid IANA timezone passes and trims whitespace.
+	withVN := Clone(base)
+	withVN.Performance.RateLimitResetTimezone = " Asia/Ho_Chi_Minh "
+	cfg, err = Normalize(path, withVN)
+	if err != nil {
+		t.Fatalf("valid IANA timezone normalize: %v", err)
+	}
+	if cfg.Performance.RateLimitResetTimezone != "Asia/Ho_Chi_Minh" {
+		t.Fatalf("trimmed timezone = %q, want Asia/Ho_Chi_Minh", cfg.Performance.RateLimitResetTimezone)
+	}
+	if loc := cfg.Performance.ResetLocation(); loc == nil || loc.String() != "Asia/Ho_Chi_Minh" {
+		t.Fatalf("VN ResetLocation = %v, want Asia/Ho_Chi_Minh", loc)
+	}
+
+	// Invalid IANA timezone fails validation.
+	bad := Clone(base)
+	bad.Performance.RateLimitResetTimezone = "Mars/Phobos"
+	if _, err := Normalize(path, bad); err == nil {
+		t.Fatal("expected error for invalid rate_limit_reset_timezone, got nil")
+	}
+}

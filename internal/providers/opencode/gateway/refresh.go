@@ -282,16 +282,17 @@ func (g *Gateway) refreshZen(ctx context.Context) []string {
 // node per attempt: one pass over the nodes, or up to retry.max_attempts
 // attempts when #pool transports exist. base only labels the logs.
 func (g *Gateway) refreshAnonymousTier(ctx context.Context, base string) []string {
-	if !g.anonymous.AllowAttempt() {
+	probeToken, ok := g.anonymous.AllowAttempt()
+	if !ok {
 		// The breaker is open, or its half-open probe is already running:
 		// refreshing now would only add to the block. Keeping nil leaves the
 		// previous catalog in place.
 		g.logger.Debug("anonymous model catalog refresh skipped; circuit breaker is not closed", "component", "models", "event", "anonymous_refresh_paused", "upstream", config.RedactURL(base))
 		return nil
 	}
-	defer g.anonymous.ReleaseProbe()
+	defer g.anonymous.ReleaseProbe(probeToken)
 	if g.warp != nil {
-		return g.refreshAnonymousWARP(ctx, base)
+		return g.refreshAnonymousWARP(ctx, base, probeToken)
 	}
 	cursor := g.anonymous.CursorFor("")
 	limit := min(g.anonymous.Len(), g.maxAnonymousExits())
@@ -319,7 +320,7 @@ func (g *Gateway) refreshAnonymousTier(ctx context.Context, base string) []strin
 		cancel()
 		if err == nil {
 			g.anonymous.MarkSuccess(node)
-			g.anonymous.NoteSuccess()
+			g.anonymous.NoteSuccess(probeToken)
 			return models
 		}
 		g.anonymous.MarkFailure(node, nil, err)
@@ -333,7 +334,7 @@ func (g *Gateway) refreshAnonymousTier(ctx context.Context, base string) []strin
 // proxy. The catalog is what makes free models discoverable at all, so with
 // the WARP switch on it must not depend on a working proxy pool. One lease per
 // attempt; the pool learns about a blocked exit through Report.
-func (g *Gateway) refreshAnonymousWARP(ctx context.Context, base string) []string {
+func (g *Gateway) refreshAnonymousWARP(ctx context.Context, base string, probeToken uint64) []string {
 	limit := max(g.cfg.Retry.MaxAttempts, 1)
 	for attempt := 1; attempt <= limit; attempt++ {
 		refreshCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
@@ -367,7 +368,7 @@ func (g *Gateway) refreshAnonymousWARP(ctx context.Context, base string) []strin
 		owned.close()
 		cancel()
 		if err == nil {
-			g.anonymous.NoteSuccess()
+			g.anonymous.NoteSuccess(probeToken)
 			return listed
 		}
 		g.logger.Debug("anonymous model catalog refresh attempt failed", "component", "models", "event", "anonymous_refresh_attempt_failed", "upstream", config.RedactURL(base), "attempt", attempt, "proxy", egress, "error", err)

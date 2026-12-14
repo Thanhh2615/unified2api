@@ -103,6 +103,8 @@ func (a *Server) registerProviderRoutes(mux *http.ServeMux, prefix string, wrapA
 	mux.Handle("POST "+prefix+"/config/reload", wrapCSRF(http.HandlerFunc(a.handleReload)))
 	mux.Handle("POST "+prefix+"/config/reveal", wrapCSRF(http.HandlerFunc(a.handleReveal)))
 	mux.Handle("POST "+prefix+"/proxies/check", wrapCSRF(http.HandlerFunc(a.handleCheckProxy)))
+	mux.Handle("GET "+prefix+"/proxies/blacklist", wrapAuth(http.HandlerFunc(a.handleGetProxyBlacklist)))
+	mux.Handle("DELETE "+prefix+"/proxies/blacklist", wrapCSRF(http.HandlerFunc(a.handleDeleteProxyBlacklist)))
 	mux.Handle("GET "+prefix+"/monitor", wrapAuth(http.HandlerFunc(a.handleMonitor)))
 	mux.Handle("GET "+prefix+"/debug/models", wrapAuth(http.HandlerFunc(a.handleDebugModels)))
 	mux.Handle("GET "+prefix+"/models/availability", wrapAuth(http.HandlerFunc(a.handleAvailability)))
@@ -251,10 +253,11 @@ type ModelsUpdate struct {
 
 type PerformanceUpdate struct {
 	config.PerformanceConfig
-	FirstEventTimeoutSeconds *int `json:"first_event_timeout_seconds,omitempty"`
-	StreamIdleTimeoutSeconds *int `json:"stream_idle_timeout_seconds,omitempty"`
-	MaxAnonymousExits        *int `json:"max_anonymous_exits,omitempty"`
-	FreeTierBlockSeconds     *int `json:"free_tier_block_seconds,omitempty"`
+	FirstEventTimeoutSeconds *int    `json:"first_event_timeout_seconds,omitempty"`
+	StreamIdleTimeoutSeconds *int    `json:"stream_idle_timeout_seconds,omitempty"`
+	MaxAnonymousExits        *int    `json:"max_anonymous_exits,omitempty"`
+	FreeTierBlockSeconds     *int    `json:"free_tier_block_seconds,omitempty"`
+	RateLimitResetTimezone   *string `json:"rate_limit_reset_timezone,omitempty"`
 }
 
 type LoggingUpdate struct {
@@ -278,22 +281,22 @@ type RetryUpdate struct {
 // value or the ID of the existing one. The WebUI username and password are
 // not changed here; they go through /api/account.
 type ConfigUpdate struct {
-	Listen        string                   `json:"listen"`
-	ServerKeys    []SecretInput            `json:"server_keys"`
-	ZenKeys       []SecretInput            `json:"zen_keys"`
-	GoKeys        []SecretInput            `json:"go_keys"`
-	Anonymous     bool                     `json:"anonymous"`
-	KeysDirect    *bool                    `json:"keys_direct,omitempty"`
-	Warp          WarpUpdate               `json:"warp"`
-	Proxies       []SecretInput            `json:"proxies"`
-	ProxyFile     string                   `json:"proxyfile"`
-	ProxyBindings map[string]string        `json:"proxy_bindings,omitempty"`
-	Upstream      config.UpstreamConfig    `json:"upstream"`
-	Retry         RetryUpdate              `json:"retry"`
-	Models        ModelsUpdate      `json:"models"`
-	Performance   PerformanceUpdate `json:"performance"`
-	Logging       LoggingUpdate     `json:"logging"`
-	Prefer        config.Tier              `json:"prefer"`
+	Listen        string                `json:"listen"`
+	ServerKeys    []SecretInput         `json:"server_keys"`
+	ZenKeys       []SecretInput         `json:"zen_keys"`
+	GoKeys        []SecretInput         `json:"go_keys"`
+	Anonymous     bool                  `json:"anonymous"`
+	KeysDirect    *bool                 `json:"keys_direct,omitempty"`
+	Warp          WarpUpdate            `json:"warp"`
+	Proxies       []SecretInput         `json:"proxies"`
+	ProxyFile     string                `json:"proxyfile"`
+	ProxyBindings map[string]string     `json:"proxy_bindings,omitempty"`
+	Upstream      config.UpstreamConfig `json:"upstream"`
+	Retry         RetryUpdate           `json:"retry"`
+	Models        ModelsUpdate          `json:"models"`
+	Performance   PerformanceUpdate     `json:"performance"`
+	Logging       LoggingUpdate         `json:"logging"`
+	Prefer        config.Tier           `json:"prefer"`
 	// A pointer distinguishes an omitted field (legacy clients should keep the
 	// current reasoning configuration) from an explicit empty object (clear it).
 	Reasoning *config.ReasoningConfig `json:"reasoning,omitempty"`
@@ -437,6 +440,10 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		candidate.Performance.FreeTierBlockSeconds = latest.Performance.FreeTierBlockSeconds
 		if update.Performance.FreeTierBlockSeconds != nil {
 			candidate.Performance.FreeTierBlockSeconds = *update.Performance.FreeTierBlockSeconds
+		}
+		candidate.Performance.RateLimitResetTimezone = latest.Performance.RateLimitResetTimezone
+		if update.Performance.RateLimitResetTimezone != nil {
+			candidate.Performance.RateLimitResetTimezone = *update.Performance.RateLimitResetTimezone
 		}
 		candidate.Logging.FilePath = latest.Logging.FilePath
 		if update.Logging.FilePath != nil {

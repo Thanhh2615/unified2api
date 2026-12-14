@@ -19,13 +19,13 @@ func AdminUsage(c *gin.Context) {
 		Limit          int    `form:"limit" binding:"required,gt=0"`
 	}
 	if err := c.ShouldBindQuery(&query); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择统计范围和分组"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid range or group parameter"})
 		return
 	}
 	usage, err := repository.LoadUsage(query.Days, query.TimezoneOffset, query.Account, query.Group, query.Offset, query.Limit)
 	if err != nil {
-		slog.Error("[用量统计] 查询失败", "err", err)
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "用量读取失败，请稍后重试"})
+		slog.Error("[claude-usage] query failed", "err", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load usage data, please retry"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"usage": usage, "token_source": "estimated", "current_token_method": "cl100k_base", "cache_tokens": nil})

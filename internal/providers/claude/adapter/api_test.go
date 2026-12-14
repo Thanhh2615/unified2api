@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 
 	"unified2api/internal/providers/claude/repository"
 	"unified2api/internal/providers/claude/service"
@@ -164,5 +165,41 @@ func TestUpstreamStatus(t *testing.T) {
 	OpenAIChat(c)
 	if w.Code != http.StatusTooManyRequests {
 		t.Fatalf("status=%d body=%s", w.Code, w.Body.String())
+	}
+}
+
+func TestUpstream429PropagatesRetryAfterHeader(t *testing.T) {
+	old := runner
+	defer func() { runner = old }()
+
+	for _, tc := range []struct {
+		name      string
+		body      string
+		handler   gin.HandlerFunc
+		retrySec  time.Duration
+		wantHdr   string
+	}{
+		{"chat with retry-after", `{"messages":[{"role":"user","content":"hi"}]}`, OpenAIChat, 44200 * time.Millisecond, "45"},
+		{"responses with retry-after", `{"input":"hi"}`, OpenAIResponses, 12 * time.Second, "12"},
+		{"messages with retry-after", `{"messages":[{"role":"user","content":"hi"}]}`, AnthropicMessages, 30 * time.Second, "30"},
+		{"chat without retry-after omits header", `{"messages":[{"role":"user","content":"hi"}]}`, OpenAIChat, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runner = testRunner(func(string, service.Prompt, func(string)) (service.CompletionResult, error) {
+				rl := &service.RateLimitError{StatusCode: http.StatusTooManyRequests, RetryAfter: tc.retrySec, Message: "rate limited"}
+				return service.CompletionResult{StatusCode: http.StatusTooManyRequests}, &service.CompletionError{StatusCode: http.StatusTooManyRequests, Err: fmt.Errorf("failed: %w", rl)}
+			})
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1", strings.NewReader(tc.body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			tc.handler(c)
+			if w.Code != http.StatusTooManyRequests {
+				t.Fatalf("status = %d, want 429: %s", w.Code, w.Body.String())
+			}
+			if got := w.Header().Get("Retry-After"); got != tc.wantHdr {
+				t.Fatalf("Retry-After = %q, want %q", got, tc.wantHdr)
+			}
+		})
 	}
 }

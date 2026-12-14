@@ -19,6 +19,7 @@ var db *gorm.DB
 
 // CloseDB closes the active SQLite connection if initialized.
 func CloseDB() error {
+	InvalidateAccountCache()
 	if db == nil {
 		return nil
 	}
@@ -65,6 +66,7 @@ func InitDB(dbPath ...string) error {
 		return fmt.Errorf("migrate database schema: %w", err)
 	}
 	db = conn
+	InvalidateAccountCache()
 	return nil
 }
 

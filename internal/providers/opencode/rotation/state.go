@@ -250,7 +250,7 @@ func (m *Manager) Select(id string, visited map[string]bool) (Token, bool) {
 		}
 		// A request-local skip must not change a newer, healthy global selection.
 		if !modelUsable(g, g.Current) {
-			m.switchLocked(g, model, "当前模型暂停或已下架")
+			m.switchLocked(g, model, "current model paused or delisted")
 			m.saveLocked()
 		}
 		return Token{g.ID, model, g.Generation}, true
@@ -311,13 +311,13 @@ func (m *Manager) Manual(id, model string) error {
 	defer m.mu.Unlock()
 	g := m.groupLocked(id)
 	if g == nil || !slices.Contains(g.Order, model) || !g.Available[model] {
-		return fmt.Errorf("请选择该组当前可用的 Go 模型")
+		return fmt.Errorf("select a currently available Go model in this group")
 	}
 	delete(g.Paused, model)
-	m.switchLocked(g, model, "管理员手动切换")
+	m.switchLocked(g, model, "manual admin switch")
 	m.saveLocked()
 	if m.state.PersistenceError != "" {
-		return fmt.Errorf("轮转状态保存失败")
+		return fmt.Errorf("failed to persist rotation state")
 	}
 	return nil
 }

@@ -227,11 +227,11 @@ func warpProxy(label string) *proxyTransport {
 // proxy. The lane breaker still applies; per-proxy cooldowns and the block
 // cursor do not, because a block is a property of the WARP exit and rotation
 // replaces it.
-func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int, proxyFallback bool) (response *http.Response, resultErr error, resultAttempts int) {
+func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int, proxyFallback bool, probeToken uint64) (response *http.Response, resultErr error, resultAttempts int) {
 	deferredFailure := false
 	defer func() {
-		if deferredFailure && ctx.Err() == nil && !shouldFallbackWARP(ctx, response, resultErr) && (response == nil || response.StatusCode/100 != 2) && !errors.Is(resultErr, errDeterministicClientRejection) {
-			if pause, tripped := g.anonymous.NoteFailure(); tripped {
+		if deferredFailure && ctx.Err() == nil && !shouldFallbackWARP(ctx, response, resultErr, g.anonymous.HasAvailable(time.Now().UTC())) && (response == nil || response.StatusCode/100 != 2) && upstreamStatus(response) != http.StatusTooManyRequests && !errors.Is(resultErr, errDeterministicClientRejection) {
+			if pause, tripped := g.anonymous.NoteFailure(probeToken); tripped {
 				g.logger.Warn("anonymous lane circuit breaker opened", "component", "upstream", "event", "anonymous_breaker_open", "paused_for", pause.String())
 			}
 		}
@@ -247,9 +247,8 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 	for index, baseURL := range upstreams {
 		prepared[index], renames[index] = prepareAnonymousBody(rawBody, protocol, models.IsV1Upstream(baseURL), g.requestEnvironment(ctx))
 	}
-	// A 429 is scoped to the exit that carried it, so the request keeps
-	// rotating exits until the configured attempt budget is spent; only then
-	// does the last 429 reach the client.
+	// An upstream 429 ends this request immediately instead of rotating
+	// remaining WARP exits.
 	isTitle := isTitleGenerationBody(rawBody)
 	limit := g.cfg.Retry.MaxAttempts
 	if limit < 1 || isTitle {
@@ -266,7 +265,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 	var lastErr error
 	blocked, halted := false, false
 	attempts := 0
-	triedEgresses := make(map[string]bool)
+warpWalk:
 	for attempts < limit {
 		if ctx.Err() != nil {
 			if lastErr == nil {
@@ -307,7 +306,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 			lastStatus = status
 			g.recordUpstreamAttempt(ctx, route, ids, attemptOffset+attempts, "anonymous", "anonymous", true, warpProxy(egress), resp, err, duration)
 			if err == nil && status/100 == 2 {
-				g.anonymous.NoteSuccess()
+				g.anonymous.NoteSuccess(probeToken)
 				rememberAnonymousStream(ctx, nil, resp.Body)
 				g.logger.Debug("anonymous WARP upstream accepted request", "component", "upstream", "event", "anonymous_attempt_succeeded", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "key_id", "anonymous", "channel", "anonymous", "anonymous", true, "proxy", egress, "status", status, "duration_ms", duration.Milliseconds())
 				return resp, nil, attempts
@@ -318,6 +317,16 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 				// A broken tunnel affects both upstream gates; rotate the exit
 				// instead of repeating the request on the same lease.
 				break
+			}
+			if status == http.StatusTooManyRequests {
+				// Stop scanning on the first upstream 429 for this request so
+				// one rate-limited call does not rotate remaining WARP exits;
+				// doWARPAttempt already reported Retry-After to the pool.
+				lastErr = nil
+				if isTitle {
+					break warpWalk
+				}
+				return resp, nil, attempts
 			}
 			if peekNetworkAbuseBlock(resp) {
 				lastErr = errFreeTierIPBlocked
@@ -331,13 +340,6 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 				g.logger.Warn("upstream rejected the request; not trying other upstreams", "component", "upstream", "event", "deterministic_rejection", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "status", status, "duration_ms", duration.Milliseconds())
 				break
 			}
-			if status == http.StatusTooManyRequests {
-				triedEgresses[strings.TrimPrefix(egress, "warp:")] = true
-				if !g.warp.HasUntriedActive(triedEgresses) {
-					g.logger.Warn("all active WARP exits exhausted or cooling down; stopping retries", "component", "upstream", "event", "warp_429_exhausted", "request_id", ids.Request, "attempt", attempts)
-					break
-				}
-			}
 			g.logger.Debug("anonymous WARP upstream returned an error response; trying the next upstream or exit", "component", "upstream", "event", "anonymous_attempt_response_failed", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "key_id", "anonymous", "channel", "anonymous", "anonymous", true, "proxy", egress, "status", status, "duration_ms", duration.Milliseconds())
 			if index+1 < len(upstreams) {
 				break
@@ -346,17 +348,12 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 		if halted || ctx.Err() != nil {
 			break
 		}
-		if lastStatus == http.StatusTooManyRequests {
-			if !g.warp.HasUntriedActive(triedEgresses) {
-				break
-			}
-		}
-		if !leaseBlocked && lastStatus != http.StatusTooManyRequests {
+		if !leaseBlocked {
 			if proxyFallback {
 				deferredFailure = true
 				continue
 			}
-			if pause, tripped := g.anonymous.NoteFailure(); tripped {
+			if pause, tripped := g.anonymous.NoteFailure(probeToken); tripped {
 				g.logger.Warn("anonymous lane circuit breaker opened", "component", "upstream", "event", "anonymous_breaker_open", "status", lastStatus, "paused_for", pause.String())
 				break
 			}
@@ -366,7 +363,7 @@ func (g *Gateway) doWarpAnonymousUpstream(ctx context.Context, route models.Rout
 		return nil, ctx.Err(), attempts
 	}
 	if halted {
-		g.anonymous.NoteNeutral()
+		g.anonymous.NoteNeutral(probeToken)
 		return lastResponse, errDeterministicClientRejection, attempts
 	}
 	if isTitle {
@@ -399,8 +396,12 @@ func (g *Gateway) observeKeyResultWARP(ctx context.Context, nodes *upstreamNodes
 		return
 	}
 	status := upstreamStatus(resp)
-	if err == nil && status/100 == 2 || isNonRetryableClientResponse(resp, err) {
+	if err == nil && status/100 == 2 {
 		nodes.MarkSuccess(node)
+		return
+	}
+	if isNonRetryableClientResponse(resp, err) {
+		nodes.MarkNeutral(node)
 		return
 	}
 	if err != nil && resp == nil {

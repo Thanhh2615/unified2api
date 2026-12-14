@@ -35,11 +35,11 @@ func AnthropicMessages(c *gin.Context) {
 	var req anthropicRequest
 	raw, err := bindRequest(c, &req)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "无效请求体: "+err.Error())
+		apiError(c, http.StatusBadRequest, "invalid request body: "+err.Error())
 		return
 	}
 	if len(req.Messages) == 0 {
-		apiError(c, http.StatusBadRequest, "messages 不能为空")
+		apiError(c, http.StatusBadRequest, "messages must not be empty")
 		return
 	}
 	model := modelOrDefault(req.Model)
@@ -62,7 +62,7 @@ func AnthropicMessages(c *gin.Context) {
 
 	prompt, err := buildPrompt(msgs, images, tools, true, req.ToolChoice)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "图片处理失败: "+err.Error())
+		apiError(c, http.StatusBadRequest, "image processing failed: "+err.Error())
 		return
 	}
 	prompt.ForceInline = true
@@ -250,7 +250,7 @@ func anthropicStream(c *gin.Context, model string, prompt service.Prompt) {
 	})
 	stop := "end_turn"
 	if err != nil {
-		stream.delta(gin.H{"type": "text_delta", "text": "\n[错误] " + err.Error()})
+		stream.delta(gin.H{"type": "text_delta", "text": "\n[error] " + err.Error()})
 		stop = "error"
 	}
 	stream.close()
@@ -335,7 +335,7 @@ func anthropicToolStream(c *gin.Context, model string, prompt service.Prompt) {
 	if err != nil {
 		// 始终新开一个 text 块承载错误信息，避免写入已关闭/非文本块。
 		stream.open(gin.H{"type": "text", "text": ""})
-		stream.delta(gin.H{"type": "text_delta", "text": "\n[错误] " + err.Error()})
+		stream.delta(gin.H{"type": "text_delta", "text": "\n[error] " + err.Error()})
 		stream.close()
 		stopReason = "error"
 	}

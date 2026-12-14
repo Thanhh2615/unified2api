@@ -121,3 +121,69 @@ func TestIsUCHostAndArtifactUnauthorized(t *testing.T) {
 		t.Fatalf("UC unauthorized status = %d, want 401", rec.Code)
 	}
 }
+
+func TestMirrorAuthFailurePostsToAllAllowedWebUIOriginsAndRendersFallback(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/new", nil)
+	req.Header.Set("Sec-Fetch-Dest", "iframe")
+	req.Header.Set("Accept", "text/html")
+
+	opts := hub.MirrorOptions{
+		ValidateCredential: func(string) bool { return false },
+		WebUIOrigins:       func() []string { return []string{"http://127.0.0.1:8081", "http://localhost:8081"} },
+	}
+	ServeMirrorReverseProxy(rec, req, true, opts)
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	body := rec.Body.String()
+	for _, want := range []string{
+		`"http://127.0.0.1:8081"`,
+		`"http://localhost:8081"`,
+		"unified2api:mirror-auth-needed",
+		"background:#0b0e14",
+		"Mirror session",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("expected %q in mirror auth fallback body: %s", want, body)
+		}
+	}
+	if strings.Contains(body, `"*"`) {
+		t.Fatalf("must not use wildcard targetOrigin when origins are known: %s", body)
+	}
+}
+
+func TestIsUCHostDoesNotHijackLocalhostMainMirror(t *testing.T) {
+	if IsUCHost("localhost:8789") {
+		t.Fatal("bare localhost must not be hijacked as UC artifact host when WebUCHost is unset")
+	}
+	if !IsUCHost("uc.localhost:8789") {
+		t.Fatal("uc.localhost must route as UC artifact host")
+	}
+}
+
+// TestMirrorAuthFailureFailsClosedWithoutWebUIOrigins pins L-2: with no known
+// WebUI origin the fallback page must stay dark (no wildcard postMessage), so a
+// signed-in email can never be broadcast to an arbitrary parent frame.
+func TestMirrorAuthFailureFailsClosedWithoutWebUIOrigins(t *testing.T) {
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/new", nil)
+	req.Header.Set("Sec-Fetch-Dest", "iframe")
+	req.Header.Set("Accept", "text/html")
+
+	ServeMirrorReverseProxy(rec, req, true, hub.MirrorOptions{
+		ValidateCredential: func(string) bool { return false },
+	})
+
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("status = %d, want 401", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, `"*"`) {
+		t.Fatalf("must not fall back to wildcard postMessage targets: %s", body)
+	}
+	if !strings.Contains(body, "unified2api:mirror-auth-needed") {
+		t.Fatalf("expected the fallback page to still render: %s", body)
+	}
+}

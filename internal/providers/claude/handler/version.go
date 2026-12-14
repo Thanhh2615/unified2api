@@ -14,7 +14,7 @@ import (
 func AppVersion(c *gin.Context) {
 	var current string
 	if _, err := fmt.Sscan(meta.Version, &current); err != nil || !semver.IsValid(current) {
-		c.JSON(http.StatusInternalServerError, gin.H{"error": "当前版本信息无法读取"})
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "unable to read current version"})
 		return
 	}
 	latest, err := service.LatestVersion()

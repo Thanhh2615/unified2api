@@ -37,10 +37,10 @@ func TestImportOpenCodeJSONCSidecarsAndOverwriteGuard(t *testing.T) {
 		t.Fatal(err)
 	}
 	sidecars := map[string]string{
-		"config.json.rotation.json":                   `{"sota":{"order":["a"]}}`,
+		"config.json.rotation.json":                      `{"sota":{"order":["a"]}}`,
 		"config.json.609206f1a809dc9f.availability.json": `{"models":{}}`,
-		"config.json.models.catalog.json":             `{"updated_at":"2026-01-01T00:00:00Z"}`,
-		"config.json.models.dev.json":                 `{"models":{}}`,
+		"config.json.models.catalog.json":                `{"updated_at":"2026-01-01T00:00:00Z"}`,
+		"config.json.models.dev.json":                    `{"models":{}}`,
 	}
 	for name, content := range sidecars {
 		if err := os.WriteFile(filepath.Join(srcDir, name), []byte(content), 0o600); err != nil {

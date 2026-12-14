@@ -141,6 +141,7 @@ func (resumer *gatewayStreamResumer) ResumeSegment(partial, reasoning string) (i
 		resumer.g.logger.Info("anonymous stream continued", "component", "stream", "event", "stream_continued", "request_id", resumer.ids.Request, "model", resumer.route.ID, "attempts", resumer.attemptOffset)
 	}
 	reader := wire.RenameStreamReader(io.MultiReader(bytes.NewReader(prefix), buffered), wire.Chat, requestShapeFrom(ctx).renames)
+	reader = wire.FilterStreamCompressionMarkers(reader, wire.Chat)
 	return &continuationBody{Reader: reader, body: response.Body, cleanup: cleanup}, nil
 }
 

@@ -22,7 +22,7 @@ func AdminLogin(c *gin.Context) {
 		middleware.SetAuthCookie(c, body.Credential)
 		c.JSON(http.StatusOK, gin.H{"role": "pool"})
 	} else {
-		c.JSON(http.StatusUnauthorized, gin.H{"error": "密码或密钥错误"})
+		c.JSON(http.StatusUnauthorized, gin.H{"error": "invalid password or API key"})
 	}
 }
 

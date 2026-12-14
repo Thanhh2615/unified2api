@@ -182,7 +182,7 @@ func proxyModifyResponse(resp *http.Response) error {
 				resp.Header.Add("Set-Cookie", "pool_acct=; Path=/; Max-Age=0")
 				if pc.isIframe {
 					resp.Header.Del(k)
-					payload := mirrorAuthNeededHTML(pc.email, primaryWebUIOrigin(pc.webuiOrigins))
+					payload := mirrorAuthNeededHTML(pc.email, allowedWebUIOrigins(pc.webuiOrigins))
 					if resp.Body != nil {
 						_ = resp.Body.Close()
 					}
@@ -490,6 +490,7 @@ func ServeMirrorReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool
 		pc.usage = &repository.UsageRecord{Account: email, Model: message.Model, Endpoint: "mirror", CreatedAt: time.Now().UTC()}
 	}
 	ctx := context.WithValue(r.Context(), ctxKey{}, pc)
+	ctx = service.WithAccountProxyID(ctx, record.ProxyID)
 	defer func() {
 		if v := recover(); v != nil {
 			if v == http.ErrAbortHandler {
@@ -532,7 +533,7 @@ func IsUCHost(hostport string) bool {
 	if configured := hostname(config.Get().WebUCHost); configured != "" {
 		return strings.EqualFold(host, configured)
 	}
-	return strings.EqualFold(host, "localhost")
+	return false
 }
 
 func artifactOrigin(r *http.Request) string {
@@ -540,8 +541,8 @@ func artifactOrigin(r *http.Request) string {
 	mainHost := hostname(r.Host)
 	ucHostName := hostname(config.Get().WebUCHost)
 	if ucHostName == "" {
-		if mainHost == "127.0.0.1" || mainHost == "::1" {
-			ucHostName = "localhost"
+		if mainHost == "127.0.0.1" || mainHost == "::1" || strings.EqualFold(mainHost, "localhost") {
+			ucHostName = "uc.localhost"
 		} else {
 			ucHostName = "uc." + mainHost
 		}
@@ -691,16 +692,16 @@ func injectPoolBar(data []byte, email string) []byte {
 
 	bar := `<div id="__pool_bar__" class="pb-card">` +
 		`<span class="pb-acct" title="` + safeEmail + `">` +
-		`<span class="pb-label">账号</span>` +
+		`<span class="pb-label">Account</span>` +
 		`<b class="pb-email">` + safeEmail + `</b></span>` +
-		`<a class="pb-switch" href="/">切换账号</a>` +
+		`<a class="pb-switch" href="/">Switch account</a>` +
 		`</div>`
 
 	css := `<style>` +
 		`#__pool_bar__.pb-card{position:fixed;right:14px;top:120px;z-index:2147483647;` +
 		`display:flex;align-items:center;gap:9px;max-width:360px;box-sizing:border-box;` +
 		`padding:9px 11px;` +
-		`font:12px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI","Microsoft YaHei",sans-serif;` +
+		`font:12px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;` +
 		`color:#3d3a34;background:rgba(252,251,248,.92);` +
 		`-webkit-backdrop-filter:saturate(1.4) blur(10px);backdrop-filter:saturate(1.4) blur(10px);` +
 		`border:1px solid #e7e3da;border-radius:12px;` +
@@ -740,11 +741,29 @@ func PrimaryWebUIOrigin(webuiOrigins func() []string) string {
 	return ""
 }
 
-func primaryWebUIOrigin(webuiOrigins func() []string) string {
-	if origin := PrimaryWebUIOrigin(webuiOrigins); origin != "" {
-		return origin
+func allowedWebUIOrigins(webuiOrigins func() []string) []string {
+	if webuiOrigins == nil {
+		return nil
 	}
-	return "*"
+	out := make([]string, 0, 2)
+	seen := make(map[string]struct{}, 2)
+	for _, raw := range webuiOrigins() {
+		trimmed := strings.TrimRight(strings.TrimSpace(raw), "/")
+		if trimmed == "" {
+			continue
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+			continue
+		}
+		norm := strings.ToLower(u.Scheme) + "://" + u.Host
+		if _, dup := seen[norm]; dup {
+			continue
+		}
+		seen[norm] = struct{}{}
+		out = append(out, norm)
+	}
+	return out
 }
 
 func isMirrorIframeRequest(r *http.Request) bool {
@@ -760,7 +779,7 @@ func isMirrorIframeRequest(r *http.Request) bool {
 func WriteMirrorAuthNeeded(w http.ResponseWriter, r *http.Request, email string, webuiOrigins func() []string) {
 	w.Header().Set("Cache-Control", "no-store")
 	if isMirrorIframeRequest(r) {
-		payload := mirrorAuthNeededHTML(email, primaryWebUIOrigin(webuiOrigins))
+		payload := mirrorAuthNeededHTML(email, allowedWebUIOrigins(webuiOrigins))
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
 		w.WriteHeader(http.StatusUnauthorized)
 		_, _ = w.Write(payload)
@@ -771,7 +790,7 @@ func WriteMirrorAuthNeeded(w http.ResponseWriter, r *http.Request, email string,
 	_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
 }
 
-func mirrorAuthNeededHTML(email, targetOrigin string) []byte {
+func mirrorAuthNeededHTML(email string, origins []string) []byte {
 	msgJSON, _ := json.Marshal(struct {
 		Type  string `json:"type"`
 		Email string `json:"email"`
@@ -779,6 +798,13 @@ func mirrorAuthNeededHTML(email, targetOrigin string) []byte {
 		Type:  "unified2api:mirror-auth-needed",
 		Email: email,
 	})
-	originJSON, _ := json.Marshal(targetOrigin)
-	return []byte(fmt.Sprintf(`<!doctype html><html><body><script>(function(){var msg=%s;var target=%s;if(window.parent&&window.parent!==window){window.parent.postMessage(msg,target);}else if(target.indexOf("http")===0){window.location.replace(target+"/#claude/pool");}})();</script></body></html>`, msgJSON, originJSON))
+	targets := origins
+	if targets == nil {
+		// Fail closed: without a known WebUI origin the page renders dark and
+		// posts nowhere, so a signed-in email is never broadcast to an unknown
+		// parent frame via a wildcard targetOrigin.
+		targets = []string{}
+	}
+	targetsJSON, _ := json.Marshal(targets)
+	return []byte(fmt.Sprintf(`<!doctype html><html><head><meta charset="utf-8"><style>html,body{margin:0;height:100%%;background:#0b0e14;color:#e5e7eb;font-family:system-ui,-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;text-align:center}p{max-width:360px;font-size:13px;line-height:1.5;color:#9ca3af;margin:0;padding:16px}</style></head><body><p>Mirror session expired or blocked. Reload the mirror stage or open in a new tab.</p><script>(function(){var msg=%s;var targets=%s;if(window.parent&&window.parent!==window){for(var i=0;i<targets.length;i++){try{window.parent.postMessage(msg,targets[i]);}catch(e){}}}else if(targets.length>0&&targets[0].indexOf("http")===0){window.location.replace(targets[0]+"/#claude/pool");}})();</script></body></html>`, msgJSON, targetsJSON))
 }

@@ -1,8 +1,10 @@
 package config
 
 import (
+	"encoding/json"
 	"fmt"
 	"log/slog"
+	"math"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -77,8 +79,11 @@ func Load() {
 	if current.StatusCheckIntervalSeconds < 21600 {
 		current.StatusCheckIntervalSeconds = 21600
 	}
+	current.RetryCount = clampRetryCount(current.RetryCount)
 	if current.MaxChatHistoryLength <= 0 {
 		current.MaxChatHistoryLength = 12000
+	} else {
+		current.MaxChatHistoryLength = clampMaxChatHistoryLength(current.MaxChatHistoryLength)
 	}
 }
 
@@ -148,21 +153,37 @@ func Update(patch map[string]any) Settings {
 	for k, v := range patch {
 		switch k {
 		case "proxy":
-			current.Proxy = strings.TrimSpace(fmt.Sprint(v))
+			if v != nil {
+				current.Proxy = strings.TrimSpace(fmt.Sprint(v))
+			}
 		case "admin_password":
-			current.AdminPassword = strings.TrimSpace(fmt.Sprint(v))
+			if v != nil {
+				current.AdminPassword = strings.TrimSpace(fmt.Sprint(v))
+			}
 		case "status_check_interval_seconds":
-			current.StatusCheckIntervalSeconds = mustAtoi(v)
+			if n, ok := mustAtoi(v); ok {
+				current.StatusCheckIntervalSeconds = clampStatusCheckInterval(n)
+			}
 		case "retry_count":
-			current.RetryCount = mustAtoi(v)
+			if n, ok := mustAtoi(v); ok {
+				current.RetryCount = clampRetryCount(n)
+			}
 		case "chat_delete":
-			current.ChatDelete = mustBool(v)
+			if b, ok := mustBool(v); ok {
+				current.ChatDelete = b
+			}
 		case "max_chat_history_length":
-			current.MaxChatHistoryLength = mustAtoi(v)
+			if n, ok := mustAtoi(v); ok {
+				current.MaxChatHistoryLength = clampMaxChatHistoryLength(n)
+			}
 		case "remove_invalid_account":
-			current.RemoveInvalidAccount = mustBool(v)
+			if b, ok := mustBool(v); ok {
+				current.RemoveInvalidAccount = b
+			}
 		case "detailed_api_log":
-			current.DetailedAPILog = mustBool(v)
+			if b, ok := mustBool(v); ok {
+				current.DetailedAPILog = b
+			}
 		}
 	}
 	if !embedded {
@@ -176,12 +197,74 @@ func Update(patch map[string]any) Settings {
 	return current
 }
 
-func mustAtoi(v any) int {
-	n, _ := strconv.Atoi(strings.TrimSpace(fmt.Sprint(v)))
+const (
+	minMaxChatHistoryLength = 1000
+	maxMaxChatHistoryLength = 1000000
+)
+
+func mustAtoi(v any) (int, bool) {
+	switch x := v.(type) {
+	case nil:
+		return 0, false
+	case int:
+		return x, true
+	case int64:
+		if x < math.MinInt || x > math.MaxInt {
+			return 0, false
+		}
+		return int(x), true
+	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) || math.Trunc(x) != x || x < float64(math.MinInt) || x > float64(math.MaxInt) {
+			return 0, false
+		}
+		return int(x), true
+	case json.Number:
+		n, err := strconv.Atoi(strings.TrimSpace(x.String()))
+		return n, err == nil
+	case string:
+		n, err := strconv.Atoi(strings.TrimSpace(x))
+		return n, err == nil
+	default:
+		n, err := strconv.Atoi(strings.TrimSpace(fmt.Sprint(v)))
+		return n, err == nil
+	}
+}
+
+func mustBool(v any) (bool, bool) {
+	switch x := v.(type) {
+	case bool:
+		return x, true
+	case string:
+		b, err := strconv.ParseBool(strings.TrimSpace(x))
+		return b, err == nil
+	default:
+		return false, false
+	}
+}
+
+func clampRetryCount(n int) int {
+	if n < 0 {
+		return 0
+	}
+	if n > 8 {
+		return 8
+	}
 	return n
 }
 
-func mustBool(v any) bool {
-	b, _ := strconv.ParseBool(strings.TrimSpace(fmt.Sprint(v)))
-	return b
+func clampStatusCheckInterval(n int) int {
+	if n < 21600 {
+		return 21600
+	}
+	return n
+}
+
+func clampMaxChatHistoryLength(n int) int {
+	if n < minMaxChatHistoryLength {
+		return minMaxChatHistoryLength
+	}
+	if n > maxMaxChatHistoryLength {
+		return maxMaxChatHistoryLength
+	}
+	return n
 }

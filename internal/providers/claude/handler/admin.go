@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -27,13 +28,13 @@ func AdminImportAccounts(c *gin.Context) {
 		SessionKeys string `json:"session_keys"`
 	}
 	if err := c.ShouldBindJSON(&body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请求格式错误"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request payload"})
 		return
 	}
 
 	items := parseImportSessionKeys(body.SessionKeys)
 	if len(items) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "没有可导入的 sessionKey"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "no sessionKey found to import"})
 		return
 	}
 	h := c.Writer.Header()
@@ -56,7 +57,7 @@ func AdminImportAccounts(c *gin.Context) {
 		send("progress", gin.H{"total": len(items), "completed": imported + failed, "imported": imported, "failed": failed, "email": result.email, "error": result.err})
 	}
 	send("done", gin.H{"done": true, "total": len(items), "imported": imported, "failed": failed})
-	slog.Info("[导入] 批量导入完成", "total", len(items), "imported", imported, "failed", failed)
+	slog.Info("[claude-import] batch import completed", "total", len(items), "imported", imported, "failed", failed)
 }
 
 func parseImportSessionKeys(text string) []string {
@@ -80,7 +81,7 @@ func importAccounts(items []string) <-chan importResult {
 		var wg sync.WaitGroup
 		// ponytail: 固定 10 并发，上游限流变化时再改为配置项。
 		sem := make(chan struct{}, 10)
-		slog.Info("[导入] 批量导入开始", "total", len(items))
+		slog.Info("[claude-import] batch import started", "total", len(items))
 		for _, key := range items {
 			wg.Go(func() {
 				sem <- struct{}{}
@@ -88,18 +89,18 @@ func importAccounts(items []string) <-chan importResult {
 				client := service.NewClaudeAI(key, config.Get().Proxy, key)
 				info, err := client.GetUserInfo()
 				if err != nil || info == nil || info.Email == "" {
-					slog.Warn("[导入] 查询账号信息失败", "err", err)
-					message := "查询账号信息失败"
+					slog.Warn("[claude-import] failed to query account info", "err", err)
+					message := "failed to fetch account info"
 					if err != nil && strings.Contains(err.Error(), "account_session_invalid") {
-						message = "sessionKey 已失效或格式错误"
+						message = "sessionKey is invalid or expired"
 					}
 					results <- importResult{err: message}
 					return
 				}
 				now := time.Now().UTC()
 				if err := repository.UpsertAccount(&repository.Account{Email: info.Email, OrgUUID: info.OrgUUID, Cookies: map[string]string{"sessionKey": key}, Status: "active", SubscriptionPlan: info.SubscriptionPlan, Models: info.Models, ModelsUpdatedAt: &now}); err != nil {
-					slog.Warn("[导入] 保存账号失败", "email", info.Email, "err", err)
-					results <- importResult{email: info.Email, err: "保存账号失败"}
+					slog.Warn("[claude-import] failed to save account", "email", info.Email, "err", err)
+					results <- importResult{email: info.Email, err: "failed to save account"}
 					return
 				}
 				results <- importResult{email: info.Email}
@@ -116,14 +117,34 @@ func AdminRefreshAccount(c *gin.Context) {
 		Email string `json:"email"`
 	}
 	_ = c.ShouldBindJSON(&body)
-	account, removed := service.RefreshAccount(strings.TrimSpace(body.Email))
+	account, removed, err := service.RefreshAccountDetailed(strings.TrimSpace(body.Email))
 	if removed {
 		c.JSON(http.StatusOK, gin.H{"removed": 1})
 		return
 	}
 	if account == nil {
-		c.JSON(http.StatusNotFound, gin.H{"error": "账号不存在或缺少 sessionKey"})
+		c.JSON(http.StatusNotFound, gin.H{"error": "account not found or missing sessionKey"})
 		return
+	}
+	if err != nil {
+		if errors.Is(err, service.ErrProxyUnavailable) {
+			c.JSON(http.StatusBadGateway, gin.H{
+				"error":     "bound proxy is unavailable",
+				"code":      "proxy_unavailable",
+				"refreshed": false,
+				"account":   service.PublicAccountView(account),
+			})
+			return
+		}
+		if account.Status != "expired" && account.Status != "error" {
+			c.JSON(http.StatusBadGateway, gin.H{
+				"error":     "failed to refresh account from upstream",
+				"code":      "refresh_failed",
+				"refreshed": false,
+				"account":   service.PublicAccountView(account),
+			})
+			return
+		}
 	}
 	c.JSON(http.StatusOK, gin.H{"account": service.PublicAccountView(account)})
 }
@@ -136,7 +157,7 @@ func AdminUpdateConfig(c *gin.Context) {
 	var patch map[string]any
 	_ = c.ShouldBindJSON(&patch)
 	cfg := config.Update(patch)
-	slog.Info("[配置] 已更新配置项", "keys", configKeys(patch))
+	slog.Info("[claude-config] updated settings", "keys", configKeys(patch))
 	c.JSON(http.StatusOK, gin.H{"config": cfg})
 }
 
@@ -146,13 +167,54 @@ func AdminDeleteAccount(c *gin.Context) {
 	}
 	_ = c.ShouldBindJSON(&body)
 	removed := repository.DeleteAccount(body.Email)
-	slog.Info("[删除] 账号已删除", "email", body.Email, "removed", removed)
+	slog.Info("[claude-accounts] deleted account", "email", body.Email, "removed", removed)
 	c.JSON(http.StatusOK, gin.H{"removed": removed})
+}
+
+// AdminUpdateAccountProxy updates or clears proxy_id on a single Claude account.
+func AdminUpdateAccountProxy(c *gin.Context) {
+	var body struct {
+		Email   string `json:"email"`
+		ProxyID string `json:"proxy_id"`
+	}
+	if err := c.ShouldBindJSON(&body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "invalid request payload"})
+		return
+	}
+	email := strings.TrimSpace(body.Email)
+	if email == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"error": "email is required"})
+		return
+	}
+	proxyID := strings.TrimSpace(body.ProxyID)
+	if proxyID != "" {
+		if strings.ContainsAny(proxyID, " \t\r\n") {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid proxy_id"})
+			return
+		}
+		if _, err := service.ResolveProxyID(proxyID); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid or unavailable proxy_id"})
+			return
+		}
+	}
+	updated, err := repository.UpdateAccountProxy(email, proxyID)
+	if err != nil {
+		slog.Error("[claude-accounts] failed to update account proxy", "email", email, "proxy_id", proxyID, "err", err)
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to update account proxy"})
+		return
+	}
+	if !updated {
+		c.JSON(http.StatusNotFound, gin.H{"error": "account not found"})
+		return
+	}
+	acct := repository.AccountByEmail(email)
+	slog.Info("[claude-accounts] updated account proxy", "email", email, "proxy_id", proxyID)
+	c.JSON(http.StatusOK, gin.H{"account": service.PublicAccountView(acct)})
 }
 
 func AdminDeleteExpired(c *gin.Context) {
 	emails := repository.DeleteAccountsByStatus([]string{"expired"})
-	slog.Info("[删除] 一键删除失效账号", "count", len(emails))
+	slog.Info("[claude-accounts] deleted expired accounts", "count", len(emails))
 	c.JSON(http.StatusOK, gin.H{"removed": len(emails), "emails": emails})
 }
 
@@ -227,7 +289,7 @@ func AdminDeleteKey(c *gin.Context) {
 	}
 	_ = c.ShouldBindJSON(&body)
 	removed := repository.DeleteAPIKey(body.ID)
-	slog.Info("[密钥] 删除 API 密钥", "id", body.ID, "removed", removed)
+	slog.Info("[claude-keys] deleted API key", "id", body.ID, "removed", removed)
 	c.JSON(http.StatusOK, gin.H{"removed": removed})
 }
 
@@ -244,7 +306,7 @@ func AdminGetLog(c *gin.Context) {
 	id := int64(atoiDefault(c.Param("id"), 0))
 	log, ok := repository.GetAPILog(id)
 	if !ok {
-		c.JSON(http.StatusNotFound, gin.H{"error": "日志不存在"})
+		c.JSON(http.StatusNotFound, gin.H{"error": "log entry not found"})
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{"log": log})
@@ -258,20 +320,20 @@ func AdminDeleteLogs(c *gin.Context) {
 	_ = c.ShouldBindJSON(&body)
 	if body.Keep != nil {
 		if *body.Keep < 0 {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "保留条数不能小于 0"})
+			c.JSON(http.StatusBadRequest, gin.H{"error": "keep count must be >= 0"})
 			return
 		}
 		removed := repository.TrimAPILogs(*body.Keep)
-		slog.Info("[日志] 清理调用日志", "keep", *body.Keep, "removed", removed)
+		slog.Info("[claude-logs] trimmed logs", "keep", *body.Keep, "removed", removed)
 		c.JSON(http.StatusOK, gin.H{"removed": removed})
 		return
 	}
 	if len(body.IDs) == 0 {
-		c.JSON(http.StatusBadRequest, gin.H{"error": "请选择要删除的日志"})
+		c.JSON(http.StatusBadRequest, gin.H{"error": "select at least one log entry to delete"})
 		return
 	}
 	removed := repository.DeleteAPILogs(body.IDs)
-	slog.Info("[日志] 批量删除调用日志", "removed", removed)
+	slog.Info("[claude-logs] deleted logs", "removed", removed)
 	c.JSON(http.StatusOK, gin.H{"removed": removed})
 }
 

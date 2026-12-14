@@ -64,13 +64,13 @@ func decodeQuota(reader io.Reader) (map[string]quotaWindow, error) {
 		} `json:"usage"`
 	}
 	if err := json.NewDecoder(io.LimitReader(reader, 1<<20)).Decode(&body); err != nil {
-		return nil, errors.New("OpenCode 返回的额度格式无法识别")
+		return nil, errors.New("unrecognized OpenCode quota payload format")
 	}
 	result := map[string]quotaWindow{}
 	for _, name := range []string{"rolling", "weekly", "monthly"} {
 		item, ok := body.Usage[name]
 		if !ok || item.Percent == nil || *item.Percent < 0 || *item.Percent > 100 || item.ResetsAt.IsZero() || (item.Status != "ok" && item.Status != "rate-limited") {
-			return nil, errors.New("OpenCode 返回的额度窗口不完整")
+			return nil, errors.New("incomplete OpenCode quota window response")
 		}
 		result[name] = quotaWindow{Status: item.Status, UsedPercent: *item.Percent, RemainingPercent: 100 - *item.Percent, ResetsAt: item.ResetsAt}
 	}
@@ -83,7 +83,7 @@ func decodeQuota(reader io.Reader) (map[string]quotaWindow, error) {
 func fetchQuota(ctx context.Context, endpoint, key string) (map[string]quotaWindow, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, errors.New("额度查询地址无效")
+		return nil, errors.New("invalid quota endpoint URL")
 	}
 	// The Go lane is a v2 lane: report the v2 CLI identity and a canonical
 	// session pinned to the key instead of anything naming the gateway.
@@ -97,19 +97,19 @@ func fetchQuota(ctx context.Context, endpoint, key string) (map[string]quotaWind
 	client := &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, errors.New("暂时无法连接 OpenCode，请稍后刷新")
+		return nil, errors.New("unable to reach OpenCode right now; retry shortly")
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != 200 {
 		switch resp.StatusCode {
 		case 401:
-			return nil, errors.New("Go API Key 无效或已被撤销")
+			return nil, errors.New("Go API key is invalid or revoked")
 		case 403:
-			return nil, errors.New("此 Key 未获准读取 Go 套餐额度")
+			return nil, errors.New("this key is not authorized to read Go plan quota")
 		case 429:
-			return nil, errors.New("额度查询过于频繁，请稍后刷新")
+			return nil, errors.New("quota lookup rate-limited; retry shortly")
 		default:
-			return nil, fmt.Errorf("OpenCode 额度接口返回 HTTP %d", resp.StatusCode)
+			return nil, fmt.Errorf("OpenCode quota endpoint returned HTTP %d", resp.StatusCode)
 		}
 	}
 	return decodeQuota(resp.Body)
@@ -151,7 +151,7 @@ func (a *Server) handleModelQuotas(w http.ResponseWriter, r *http.Request) {
 		accounts = []quotaAccount{{
 			ID:      config.Fingerprint(connection.Credential.AccountID + "\x00" + connection.Credential.OrganizationID),
 			Display: "Go OAuth", Status: "unavailable", CheckedAt: time.Now().UTC(),
-			Error: "OpenCode 未提供已验证的 OAuth 订阅额度接口，额度保持未知。",
+			Error: "OpenCode does not expose a verified OAuth subscription quota endpoint; quota remains unknown.",
 		}}
 		endpoint = ""
 	}
@@ -208,9 +208,9 @@ func (a *Server) handleModelQuotas(w http.ResponseWriter, r *http.Request) {
 			models = append(models, modelView{ID: model.Model, Protocol: string(protocol)})
 		}
 	}
-	note := "OpenCode 返回套餐共享额度，未提供逐模型独立余额；多个 Go Key 可能属于同一套餐，不能相加。百分比由上游取整。"
+	note := "OpenCode reports shared subscription quota rather than per-model balances; multiple Go keys may share the same plan and cannot be summed. Percentages are rounded upstream."
 	if cfg.GoOAuth != nil {
-		note = "OAuth 订阅使用官方 Go 推理路由；未提供已验证的订阅额度接口，不查询手动 Go Key 或按量计费余额。"
+		note = "OAuth subscriptions use the official Go inference route; no verified subscription quota API is provided, and manual Go keys or PAYG balances are not queried."
 	}
 	httpx.WriteJSON(w, 200, map[string]any{
 		"models": models, "accounts": accounts, "scope": "shared_subscription", "source": endpoint,

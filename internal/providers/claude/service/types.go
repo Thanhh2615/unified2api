@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/json"
 	"slices"
+	"time"
 
 	"unified2api/internal/providers/claude/repository"
 )
@@ -86,6 +87,7 @@ type CompletionResult struct {
 
 type CompletionError struct {
 	StatusCode int
+	RetryAfter time.Duration
 	Err        error
 }
 

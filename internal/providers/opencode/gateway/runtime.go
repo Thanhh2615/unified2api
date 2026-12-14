@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -57,6 +58,7 @@ type ApplyResult struct {
 // free-model availability checks and the listeners bound at startup.
 type RuntimeController struct {
 	rotation           *rotation.Manager
+	proxyBlacklist     *proxyBlacklistStore
 	configPath         string
 	persistConfig      func(config.Config) error
 	reloadConfig       func() (config.Config, error)
@@ -181,6 +183,11 @@ func RuntimeManagerWithOptions(root context.Context, opts RuntimeOptions, cfg co
 		return nil, err
 	}
 	manager.rotation = rotationManager
+	blacklistPath := ""
+	if configPath != "" {
+		blacklistPath = configPath + ".proxy-blacklist.json"
+	}
+	manager.proxyBlacklist = newProxyBlacklistStore(blacklistPath, cfg.Performance.ResetLocation(), logger)
 	runtime, err := manager.build(cfg)
 	if err != nil {
 		return nil, err
@@ -255,6 +262,9 @@ func (m *RuntimeController) build(cfg config.Config) (*gatewayRuntime, error) {
 		return nil, err
 	}
 	gateway.rotation = m.rotation
+	if gateway.anonymous != nil {
+		gateway.anonymous.AttachBlacklist(m.proxyBlacklist, cfg.Performance.ResetLocation())
+	}
 	gateway.onGoOAuthUnauthorized = func(ctx context.Context, credential oauth.Credential) {
 		m.invalidateOAuth(ctx, credential)
 	}
@@ -595,12 +605,13 @@ func (m *RuntimeController) Shutdown() {
 // ResourceSnapshot is the operator view of the current runtime's models, keys,
 // proxies and model metadata (see Resources).
 type ResourceSnapshot struct {
-	Models    modelcatalog.CatalogSnapshot  `json:"models"`
-	Keys      []KeyStatus                   `json:"keys"`
-	Proxies   []ProxyStatus                 `json:"proxies"`
-	Anonymous bool                          `json:"anonymous"`
-	Warp      *WarpStatus                   `json:"warp,omitempty"`
-	Metadata  modelcatalog.MetadataSnapshot `json:"metadata"`
+	Models        modelcatalog.CatalogSnapshot  `json:"models"`
+	Keys          []KeyStatus                   `json:"keys"`
+	Proxies       []ProxyStatus                 `json:"proxies"`
+	Anonymous     bool                          `json:"anonymous"`
+	AnonymousPool *AnonymousPoolSummary         `json:"anonymous_pool,omitempty"`
+	Warp          *WarpStatus                   `json:"warp,omitempty"`
+	Metadata      modelcatalog.MetadataSnapshot `json:"metadata"`
 }
 
 // WarpStatus is the operator view of the WARP egress pool.
@@ -632,13 +643,19 @@ type KeyStatus struct {
 // to it. Anonymous reports whether the anonymous lane, which uses every
 // proxy, is enabled.
 type ProxyStatus struct {
-	Index     int    `json:"index"`
-	Address   string `json:"address"`
-	Healthy   bool   `json:"healthy"`
-	Checking  bool   `json:"checking"`
-	ZenKeys   int    `json:"zen_keys"`
-	GoKeys    int    `json:"go_keys"`
-	Anonymous bool   `json:"anonymous"`
+	ID               string     `json:"id,omitempty"`
+	Index            int        `json:"index"`
+	Address          string     `json:"address"`
+	Healthy          bool       `json:"healthy"`
+	Checking         bool       `json:"checking"`
+	ZenKeys          int        `json:"zen_keys"`
+	GoKeys           int        `json:"go_keys"`
+	Anonymous        bool       `json:"anonymous"`
+	RateLimitedUntil *time.Time `json:"rate_limited_until,omitempty"`
+	RateLimitTier    string     `json:"rate_limit_tier,omitempty"`
+	RateLimitReason  string     `json:"rate_limit_reason,omitempty"`
+	BlockedUntil     *time.Time `json:"blocked_until,omitempty"`
+	EWMALatencyMS    int64      `json:"ewma_latency_ms,omitempty"`
 }
 
 // Resources reports the current runtime's servable models, per-key state and
@@ -682,8 +699,43 @@ func (m *RuntimeController) Resources() ResourceSnapshot {
 	gateway.goNodes.bindingsMu.Lock()
 	goBindings := append([]int(nil), gateway.goNodes.bindingCount...)
 	gateway.goNodes.bindingsMu.Unlock()
+	now := time.Now().UTC()
+	anonByProxy := make(map[*proxyTransport]*anonymousNode)
+	if gateway.anonymous != nil {
+		for _, node := range gateway.anonymous.nodes {
+			if node != nil && node.proxy != nil {
+				anonByProxy[node.proxy] = node
+			}
+		}
+		if gateway.cfg.Anonymous && m.proxyBlacklist != nil {
+			summary := m.proxyBlacklist.Summary(now, gateway.anonymous.nodes, func(n *anonymousNode, at time.Time) bool {
+				return n.rateLimited(at)
+			})
+			result.AnonymousPool = &summary
+		}
+	}
 	for _, proxy := range gateway.transports.items {
-		status := ProxyStatus{Index: proxy.index, Address: config.RedactURL(proxy.name), Healthy: proxy.healthy.Load(), Checking: proxy.checking.Load(), Anonymous: gateway.cfg.Anonymous && !proxy.keysOnly}
+		status := ProxyStatus{
+			ID:        config.Fingerprint(proxy.name),
+			Index:     proxy.index,
+			Address:   config.RedactURL(proxy.name),
+			Healthy:   proxy.healthy.Load(),
+			Checking:  proxy.checking.Load(),
+			Anonymous: gateway.cfg.Anonymous && !proxy.keysOnly,
+		}
+		if untilNano := proxy.blockedUntil.Load(); untilNano > now.UnixNano() {
+			u := time.Unix(0, untilNano).UTC()
+			status.BlockedUntil = &u
+		}
+		if node, ok := anonByProxy[proxy]; ok && gateway.anonymous != nil {
+			status.EWMALatencyMS = node.ewmaLatencyMs.Load()
+			if until, tier, reason, active := gateway.anonymous.effectiveRateLimit(node, now); active {
+				u := until.UTC()
+				status.RateLimitedUntil = &u
+				status.RateLimitTier = string(tier)
+				status.RateLimitReason = reason
+			}
+		}
 		if proxy.index < len(zenBindings) {
 			status.ZenKeys = zenBindings[proxy.index]
 		}
@@ -707,6 +759,42 @@ func (m *RuntimeController) Resources() ResourceSnapshot {
 		}
 	}
 	return result
+}
+
+// ProxyBlacklist returns the active anonymous proxy 429 blacklist snapshot.
+func (m *RuntimeController) ProxyBlacklist() ProxyBlacklistSnapshot {
+	now := time.Now().UTC()
+	var nodes []*anonymousNode
+	if runtime := m.current.Load(); runtime != nil && runtime.gateway != nil && runtime.gateway.anonymous != nil {
+		nodes = runtime.gateway.anonymous.nodes
+	}
+	if m.proxyBlacklist == nil {
+		return ProxyBlacklistSnapshot{}
+	}
+	return m.proxyBlacklist.Snapshot(now, nodes, func(n *anonymousNode, at time.Time) bool {
+		return n.rateLimited(at)
+	})
+}
+
+// ClearProxyBlacklist removes one proxy (by fingerprint or redacted URL) or
+// all proxies (when idOrRedacted is empty) from both the persistent daily 429
+// blacklist and the current gateway's in-memory 429 cooldowns.
+func (m *RuntimeController) ClearProxyBlacklist(idOrRedacted string) (int, ProxyBlacklistSnapshot, error) {
+	now := time.Now().UTC()
+	var (
+		cleared int
+		err     error
+	)
+	if runtime := m.current.Load(); runtime != nil && runtime.gateway != nil && runtime.gateway.anonymous != nil {
+		cleared, err = runtime.gateway.anonymous.ClearRateLimit(idOrRedacted, now)
+	} else if m.proxyBlacklist != nil {
+		if strings.TrimSpace(idOrRedacted) == "" {
+			cleared, err = m.proxyBlacklist.ClearAll(now)
+		} else {
+			cleared, err = m.proxyBlacklist.Remove(idOrRedacted, now)
+		}
+	}
+	return cleared, m.ProxyBlacklist(), err
 }
 
 // DebugModels returns a routing diagnostic for every catalog model, with no

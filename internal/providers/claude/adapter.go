@@ -128,6 +128,31 @@ func applySavedSettings(dst *claudeconfig.Settings, saved router.PersistedSettin
 
 func (p *Provider) ID() hub.ProviderID { return providerID }
 
+// SetProxyResolver wires the Hub shared-proxy resolver for per-account Claude proxy overrides.
+func (p *Provider) SetProxyResolver(resolver service.ProxyURLResolver) {
+	service.SetAccountProxyResolver(resolver)
+}
+
+// AccountProxyCounts returns assigned account counts keyed by shared proxy_id.
+func (p *Provider) AccountProxyCounts() map[string]int {
+	return repository.AccountProxyCounts()
+}
+
+// AccountProxyMap returns current email -> proxy_id mapping for all Claude accounts.
+func (p *Provider) AccountProxyMap() map[string]string {
+	accounts := repository.LoadAccounts()
+	out := make(map[string]string, len(accounts))
+	for _, a := range accounts {
+		out[a.Email] = a.ProxyID
+	}
+	return out
+}
+
+// UpdateAccountsProxyBatch atomically updates proxy_id for multiple Claude accounts.
+func (p *Provider) UpdateAccountsProxyBatch(updates map[string]string) error {
+	return repository.UpdateAccountsProxyBatch(updates)
+}
+
 func (p *Provider) Name() string { return "Claude" }
 
 func (p *Provider) Enabled() bool {

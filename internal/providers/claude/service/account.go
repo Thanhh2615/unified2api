@@ -2,7 +2,10 @@ package service
 
 import (
 	"context"
+	"errors"
 	"log/slog"
+	"net"
+	"net/http"
 	"strings"
 	"time"
 
@@ -14,6 +17,7 @@ import (
 type PublicAccount struct {
 	Email            string                    `json:"email"`
 	OrgUUID          string                    `json:"org_uuid"`
+	ProxyID          string                    `json:"proxy_id"`
 	Status           string                    `json:"status,omitempty"`
 	SubscriptionPlan string                    `json:"subscription_plan"`
 	CreatedAt        time.Time                 `json:"created_at"`
@@ -33,7 +37,54 @@ func SessionKey(account *repository.Account) string {
 }
 
 func AccountUsable(account *repository.Account) bool {
-	return SessionKey(account) != "" && account.Status != "expired"
+	return SessionKey(account) != "" && account.Status != "expired" && account.Status != "error"
+}
+
+func accountUsageBlockedUntil(account *repository.Account, now time.Time) time.Time {
+	return accountUsageBlockedUntilForModel(account, "", now)
+}
+
+func accountUsageBlockedUntilForModel(account *repository.Account, model string, now time.Time) time.Time {
+	if account == nil || account.Usage == nil || len(account.Usage.Windows) == 0 {
+		return time.Time{}
+	}
+	var latest time.Time
+	for name, w := range account.Usage.Windows {
+		if !usageWindowAppliesToModel(name, model) {
+			continue
+		}
+		if w.ResetsAt <= 0 {
+			continue
+		}
+		resetAt := time.Unix(w.ResetsAt, 0).UTC()
+		if !resetAt.After(now) {
+			continue
+		}
+		status := strings.ToLower(strings.TrimSpace(w.Status))
+		blocked := w.Utilization >= 1.0 ||
+			status == "rate_limited" ||
+			status == "exhausted" ||
+			status == "rejected" ||
+			status == "blocked"
+		if blocked && resetAt.After(latest) {
+			latest = resetAt
+		}
+	}
+	return latest
+}
+
+func usageWindowAppliesToModel(windowName, model string) bool {
+	key := strings.ToLower(strings.TrimSpace(windowName))
+	m := strings.ToLower(strings.TrimSpace(model))
+	for _, family := range []string{"opus", "sonnet", "haiku"} {
+		if strings.Contains(key, family) {
+			if m == "" {
+				return true
+			}
+			return strings.Contains(m, family)
+		}
+	}
+	return true
 }
 
 func AccountByEmail(email string) *repository.Account {
@@ -51,6 +102,7 @@ func PublicAccountView(account *repository.Account) *PublicAccount {
 	return &PublicAccount{
 		Email:            account.Email,
 		OrgUUID:          account.OrgUUID,
+		ProxyID:          account.ProxyID,
 		Status:           account.Status,
 		SubscriptionPlan: account.SubscriptionPlan,
 		CreatedAt:        account.CreatedAt,
@@ -109,31 +161,113 @@ func runAccountStatusMonitor(ctx context.Context, fixedInterval time.Duration, o
 	return done
 }
 
+var fetchAccountUserInfo = func(sessionKey, proxyURL, email string) (*UserInfo, error) {
+	return NewClaudeAI(sessionKey, proxyURL, email).GetUserInfo()
+}
+
+type refreshOutcome int
+
+const (
+	refreshOutcomeTransient refreshOutcome = iota
+	refreshOutcomeExpired
+	refreshOutcomeForbidden
+)
+
+func looksLikeCloudflareChallenge(body string) bool {
+	low := strings.ToLower(body)
+	return strings.Contains(low, "just a moment") ||
+		strings.Contains(low, "attention required") ||
+		strings.Contains(low, "cf-mitigated") ||
+		strings.Contains(low, "cf_chl") ||
+		strings.Contains(low, "cloudflare")
+}
+
+func classifyRefreshFailure(err error) refreshOutcome {
+	if err == nil {
+		return refreshOutcomeTransient
+	}
+	msg := err.Error()
+	if strings.Contains(msg, "account_session_invalid") {
+		return refreshOutcomeExpired
+	}
+	var httpErr *userInfoHTTPError
+	if errors.As(err, &httpErr) {
+		switch httpErr.statusCode {
+		case http.StatusUnauthorized:
+			return refreshOutcomeExpired
+		case http.StatusForbidden:
+			if looksLikeCloudflareChallenge(httpErr.body) {
+				return refreshOutcomeTransient
+			}
+			return refreshOutcomeForbidden
+		case http.StatusRequestTimeout, http.StatusTooEarly, http.StatusTooManyRequests:
+			return refreshOutcomeTransient
+		default:
+			if httpErr.statusCode >= 500 {
+				return refreshOutcomeTransient
+			}
+			return refreshOutcomeTransient
+		}
+	}
+	var netErr net.Error
+	if errors.As(err, &netErr) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return refreshOutcomeTransient
+	}
+	if strings.Contains(msg, "HTTP 401") {
+		return refreshOutcomeExpired
+	}
+	if strings.Contains(msg, "HTTP 403") && !looksLikeCloudflareChallenge(msg) {
+		return refreshOutcomeForbidden
+	}
+	return refreshOutcomeTransient
+}
+
 func RefreshAccount(email string) (*repository.Account, bool) {
+	acct, removed, _ := RefreshAccountDetailed(email)
+	return acct, removed
+}
+
+func RefreshAccountDetailed(email string) (*repository.Account, bool, error) {
 	account := repository.AccountByEmail(email)
 	sessionKey := SessionKey(account)
 	if sessionKey == "" {
-		return nil, false
+		return nil, false, errors.New("account not found or missing sessionKey")
 	}
 
-	client := NewClaudeAI(sessionKey, config.Get().Proxy, email)
-	info, err := client.GetUserInfo()
+	proxyURL, proxyErr := ResolveAccountProxy(account, config.Get().Proxy)
+	if proxyErr != nil {
+		slog.Warn("[ClaudeAccount] Bound proxy unavailable during refresh; keeping account unchanged", "email", account.Email, "proxy_id", account.ProxyID, "err", proxyErr)
+		return account, false, proxyErr
+	}
+
+	info, err := fetchAccountUserInfo(sessionKey, proxyURL, email)
 	if repository.AccountByEmail(account.Email) == nil {
-		return nil, false
+		return nil, false, errors.New("account removed during refresh")
 	}
 	if err != nil || info == nil || info.Email == "" {
-		if err != nil && strings.Contains(err.Error(), "account_session_invalid") {
+		if err == nil {
+			err = errors.New("account info missing email")
+			repository.UpdateAccount(account.Email, func(a *repository.Account) { a.Status = "error" })
+			slog.Warn("[账号刷新] 账号信息不完整", "email", account.Email)
+			return repository.AccountByEmail(account.Email), false, err
+		}
+		switch classifyRefreshFailure(err) {
+		case refreshOutcomeExpired:
 			if config.Get().RemoveInvalidAccount {
 				repository.DeleteAccount(account.Email)
 				slog.Warn("[账号刷新] 会话失效，已移除账号", "email", account.Email)
-				return nil, true
+				return nil, true, err
 			}
 			repository.UpdateAccount(account.Email, func(a *repository.Account) { a.Status = "expired" })
-			return repository.AccountByEmail(account.Email), false
+			return repository.AccountByEmail(account.Email), false, err
+		case refreshOutcomeForbidden:
+			repository.UpdateAccount(account.Email, func(a *repository.Account) { a.Status = "error" })
+			slog.Warn("[账号刷新] 权限失效，标记为 error", "email", account.Email, "err", err)
+			return repository.AccountByEmail(account.Email), false, err
+		default:
+			slog.Warn("[账号刷新] 暂时性查询失败，保留原状态", "email", account.Email, "status", account.Status, "err", err)
+			return repository.AccountByEmail(account.Email), false, err
 		}
-		repository.UpdateAccount(account.Email, func(a *repository.Account) { a.Status = "error" })
-		slog.Warn("[账号刷新] 查询失败，保留账号", "email", account.Email, "err", err)
-		return repository.AccountByEmail(account.Email), false
 	}
 
 	repository.UpdateAccount(account.Email, func(a *repository.Account) {
@@ -142,7 +276,7 @@ func RefreshAccount(email string) (*repository.Account, bool) {
 		now := time.Now().UTC()
 		a.Models, a.ModelsUpdatedAt = info.Models, &now
 	})
-	return repository.AccountByEmail(info.Email), false
+	return repository.AccountByEmail(info.Email), false, nil
 }
 
 // AccountModels 按套餐筛选目录；Free 仅开放 Sonnet 和 Haiku。
@@ -168,6 +302,16 @@ func AccountSupportsModel(account *repository.Account, model string) bool {
 		}
 	}
 	return false
+}
+
+// ReloadAccounts refreshes the in-memory account cache from SQLite.
+func ReloadAccounts() []repository.Account {
+	return repository.ReloadAccounts()
+}
+
+// InvalidateAccountCache clears the cached accounts so the next read reloads from SQLite.
+func InvalidateAccountCache() {
+	repository.InvalidateAccountCache()
 }
 
 func checkAccountStatuses() {

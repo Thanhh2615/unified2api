@@ -1,20 +1,40 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
 	"sync"
+	"time"
 
 	"unified2api/internal/providers/claude/config"
 	"unified2api/internal/providers/claude/repository"
 )
 
 var (
-	apiIndexes   = map[string]int{}
-	apiIndexLock sync.Mutex
-	apiClients   = map[string]*accountClient{}
+	apiIndexes    = map[string]int{}
+	apiIndexLock  sync.Mutex
+	apiClients    = map[string]*accountClient{}
+	apiRateLimits = map[uint]time.Time{}
 )
+
+func markAccountRateLimited(accountID uint, until time.Time) {
+	if accountID == 0 || until.IsZero() {
+		return
+	}
+	apiIndexLock.Lock()
+	if existing, ok := apiRateLimits[accountID]; !ok || until.After(existing) {
+		apiRateLimits[accountID] = until.UTC()
+	}
+	apiIndexLock.Unlock()
+}
+
+func resetAccountRateLimitsForTest() {
+	apiIndexLock.Lock()
+	apiRateLimits = map[uint]time.Time{}
+	apiIndexLock.Unlock()
+}
 
 type accountClient struct {
 	sync.Mutex
@@ -38,33 +58,75 @@ func clientFor(acct *repository.Account, proxy string) *accountClient {
 
 // pickAPIAccount selects an active account allowed by apiKey's scope using an independent round-robin cursor.
 func pickAPIAccount(model string, apiKey *repository.APIKey) *repository.Account {
+	acct, _ := pickAPIAccountExcluding(model, apiKey, nil, time.Now().UTC())
+	return acct
+}
+
+// pickAPIAccountExcluding selects an active, non-rate-limited, non-usage-exhausted account
+// not present in excluded. If all eligible accounts are currently rate-limited or usage-blocked,
+// it returns nil alongside the earliest known reset timestamp.
+func pickAPIAccountExcluding(model string, apiKey *repository.APIKey, excluded map[uint]bool, now time.Time) (*repository.Account, time.Time) {
 	accounts := repository.LoadAccounts()
-	usable := make([]repository.Account, 0, len(accounts))
+	scoped := make([]repository.Account, 0, len(accounts))
 	active := map[string]bool{}
+	activeIDs := map[uint]bool{}
 	for i := range accounts {
 		if AccountUsable(&accounts[i]) {
 			active[accounts[i].Email] = true
+			activeIDs[accounts[i].ID] = true
 			if apiKey.AllowsAccount(&accounts[i]) && AccountSupportsModel(&accounts[i], model) {
-				usable = append(usable, accounts[i])
+				scoped = append(scoped, accounts[i])
 			}
 		}
 	}
+
 	apiIndexLock.Lock()
 	for email := range apiClients {
 		if !active[email] {
 			delete(apiClients, email)
 		}
 	}
-	if len(usable) == 0 {
+	for id, until := range apiRateLimits {
+		if !activeIDs[id] || !until.After(now) {
+			delete(apiRateLimits, id)
+		}
+	}
+
+	available := make([]repository.Account, 0, len(scoped))
+	var earliestReset time.Time
+	recordBlocked := func(until time.Time) {
+		if !until.After(now) {
+			return
+		}
+		if earliestReset.IsZero() || until.Before(earliestReset) {
+			earliestReset = until
+		}
+	}
+	for i := range scoped {
+		acct := scoped[i]
+		blockedUntil := apiRateLimits[acct.ID]
+		if usageUntil := accountUsageBlockedUntilForModel(&acct, model, now); usageUntil.After(blockedUntil) {
+			blockedUntil = usageUntil
+		}
+		if blockedUntil.After(now) {
+			recordBlocked(blockedUntil)
+			continue
+		}
+		if excluded != nil && excluded[acct.ID] {
+			continue
+		}
+		available = append(available, acct)
+	}
+	if len(available) == 0 {
 		apiIndexLock.Unlock()
-		return nil
+		return nil, earliestReset
 	}
 	rrKey := apiKey.RoundRobinKey()
 	idx := apiIndexes[rrKey]
-	acct := usable[idx%len(usable)]
+	acct := available[idx%len(available)]
 	apiIndexes[rrKey] = idx + 1
 	apiIndexLock.Unlock()
-	return &acct
+	return &acct, time.Time{}
 }
 
 // delConvSem 限制后台删会话并发。
@@ -78,6 +140,9 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 	var res CompletionResult
 
 	retries := s.RetryCount
+	if retries < 0 {
+		retries = 0
+	}
 	if retries > 8 {
 		retries = 8
 	}
@@ -93,24 +158,59 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 		}
 	}
 
+	tried := make(map[uint]bool)
+	rateLimitFailoverUsed := false
+	var lastRateLimitErr *RateLimitError
 	var lastErr error
-	for attempt := 0; attempt <= retries; attempt++ {
-		acct := pickAPIAccount(reqModel, prompt.APIKey)
+	for attempt := 0; ; attempt++ {
+		if attempt > retries {
+			if retries == 0 && !rateLimitFailoverUsed && lastRateLimitErr != nil && !emitted {
+				rateLimitFailoverUsed = true
+			} else {
+				break
+			}
+		}
+		now := time.Now().UTC()
+		acct, earliestReset := pickAPIAccountExcluding(reqModel, prompt.APIKey, tried, now)
 		if acct == nil {
+			if attempt == 0 && !earliestReset.IsZero() {
+				wait := earliestReset.Sub(now)
+				if wait < time.Second {
+					wait = time.Second
+				}
+				rl := &RateLimitError{
+					StatusCode: 429,
+					RetryAfter: wait,
+					Message:    "all eligible Claude accounts are currently rate limited",
+				}
+				res.StatusCode = 429
+				return res, &CompletionError{StatusCode: 429, RetryAfter: wait, Err: rl}
+			}
+			if attempt > 0 {
+				break
+			}
 			if prompt.APIKey.IsScoped() {
 				return res, fmt.Errorf("no eligible Claude account within this API key's scope supports model %s", reqModel)
 			}
-			return res, fmt.Errorf("没有可使用模型 %s 的账号，请刷新账号模型记录", reqModel)
+			return res, fmt.Errorf("no eligible Claude account supports model %s; refresh account models and retry", reqModel)
 		}
+		tried[acct.ID] = true
 		email := acct.Email
 		res.Account = email
-		lease := clientFor(acct, s.Proxy)
+		res.StatusCode = 0
+		effectiveProxy, proxyErr := ResolveAccountProxy(acct, s.Proxy)
+		if proxyErr != nil {
+			lastErr = proxyErr
+			slog.Warn("[ClaudeDispatcher] Bound proxy unavailable; retrying next account", "email", email, "proxy_id", acct.ProxyID, "err", proxyErr)
+			continue
+		}
+		lease := clientFor(acct, effectiveProxy)
 		lease.Lock()
 		client := lease.ClaudeAI
 		if !lease.ready {
 			if err := client.WarmUp(); err != nil {
 				lastErr = err
-				slog.Warn("[API] 初始化网页会话失败，换号重试", "email", email, "err", err)
+				slog.Warn("[API] Web session warmup failed; retrying next account", "email", email, "err", err)
 				lease.Unlock()
 				continue
 			}
@@ -163,23 +263,21 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 			continue
 		}
 
-		prompt.Text = promptText
-		code, usage, err := client.SendMessage(email, convID, model, prompt, attachments, files, wrappedOnText)
+		sendPrompt := prompt
+		sendPrompt.Text = promptText
+		code, usage, err := client.SendMessage(email, convID, model, sendPrompt, attachments, files, wrappedOnText)
 		res.StatusCode, res.Usage = code, usage
-		if code == 429 {
-			lease.ready = false
-		}
-		if s.ChatDelete && err == nil {
-			cl, cid := client, convID
+		if s.ChatDelete && convID != "" {
+			cl, cid, delLease, delEmail := client, convID, lease, email
 			go func() {
 				select {
 				case delConvSem <- struct{}{}:
 					defer func() { <-delConvSem }()
-					lease.Lock()
+					delLease.Lock()
 					cl.DeleteConversation(cid)
-					lease.Unlock()
+					delLease.Unlock()
 				default:
-					slog.Warn("[API] 删会话并发已满，跳过清理", "conv", cid, "email", email)
+					slog.Warn("[API] 删会话并发已满，跳过清理", "conv", cid, "email", delEmail)
 				}
 			}()
 		}
@@ -189,6 +287,21 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 			return res, nil
 		}
 		lastErr = err
+		if code == 429 {
+			var rl *RateLimitError
+			if !errors.As(err, &rl) || rl == nil {
+				rl = &RateLimitError{StatusCode: 429, Message: err.Error()}
+			}
+			cooldown := rl.RetryAfter
+			if cooldown < claudeDefaultRateLimitCooldown {
+				cooldown = claudeDefaultRateLimitCooldown
+			}
+			if cooldown > claudeMaxRateLimitCooldown {
+				cooldown = claudeMaxRateLimitCooldown
+			}
+			markAccountRateLimited(acct.ID, time.Now().UTC().Add(cooldown))
+			lastRateLimitErr = rl
+		}
 		if emitted {
 			slog.Warn("[API] 流式输出中途失败，已输出部分内容，不再重试", "email", email, "err", err)
 			return res, &CompletionError{StatusCode: code, Err: fmt.Errorf("流式输出中断: %w", err)}
@@ -202,5 +315,13 @@ func (Dispatcher) Complete(reqModel string, prompt Prompt, onText func(string)) 
 	if lastErr == nil {
 		lastErr = fmt.Errorf("请求失败")
 	}
-	return res, &CompletionError{StatusCode: res.StatusCode, Err: fmt.Errorf("请求失败: %w", lastErr)}
+	var rl *RateLimitError
+	if res.StatusCode == 0 && errors.As(lastErr, &rl) {
+		res.StatusCode = 429
+	}
+	var retryAfter time.Duration
+	if res.StatusCode == 429 && errors.As(lastErr, &rl) && rl != nil {
+		retryAfter = rl.RetryAfter
+	}
+	return res, &CompletionError{StatusCode: res.StatusCode, RetryAfter: retryAfter, Err: fmt.Errorf("请求失败: %w", lastErr)}
 }

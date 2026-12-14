@@ -106,6 +106,11 @@ func TestImportClaudeOnlineBackupAndAPIKeysAndSourceReadOnly(t *testing.T) {
 		t.Fatal("source config.yaml was modified")
 	}
 
+	// Release the read handle first: Windows refuses to replace an open file.
+	if err := dstDB.Close(); err != nil {
+		t.Fatalf("close target DB before re-import: %v", err)
+	}
+
 	// Re-import without force must fail cleanly because target DB exists.
 	_, err = ImportClaude(context.Background(), hub.ProviderImportInput{
 		ProviderID:    "claude",

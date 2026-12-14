@@ -56,10 +56,11 @@ func NewAdminHandler(deps hub.AdminDeps, store ...*hub.ConfigStore) http.Handler
 	r.POST("/accounts/export", adminExportAccountsHandler(deps))
 	r.POST("/accounts/import", handler.AdminImportAccounts)
 	r.POST("/accounts/refresh", handler.AdminRefreshAccount)
+	r.PATCH("/accounts/proxy", handler.AdminUpdateAccountProxy)
 	r.POST("/accounts/delete", handler.AdminDeleteAccount)
 	r.POST("/accounts/delete-expired", handler.AdminDeleteExpired)
 
-	r.GET("/pool", handler.PoolList)
+	r.GET("/pool", poolListHandler(deps, cfgStore))
 	r.POST("/pool/launch", poolLaunchHandler(deps, cfgStore))
 
 	r.GET("/logs", handler.AdminListLogs)
@@ -117,6 +118,14 @@ func mirrorLaunchHandler(opts hub.MirrorOptions) http.HandlerFunc {
 		ticket := strings.TrimSpace(r.URL.Query().Get("ticket"))
 		email, sessionToken, ok := opts.ConsumeTicket(ticket)
 		if !ok || sessionToken == "" {
+			if opts.ValidateCredential != nil && opts.ValidateCredential(middleware.RequestMirrorCredential(r)) {
+				target := "/pool"
+				if c, err := r.Cookie("pool_acct"); err == nil && strings.TrimSpace(c.Value) != "" {
+					target = "/new"
+				}
+				http.Redirect(w, r, target, http.StatusFound)
+				return
+			}
 			http.Error(w, "invalid or expired launch ticket", http.StatusUnauthorized)
 			return
 		}
@@ -528,14 +537,73 @@ func adminExportAccountsHandler(deps hub.AdminDeps) gin.HandlerFunc {
 	}
 }
 
+func claudeMirrorConfigFromStore(store *hub.ConfigStore) (enabled bool, listen string) {
+	listen = "127.0.0.1:8789"
+	if store == nil {
+		return true, listen
+	}
+	entry, ok := store.ProviderEntry("claude")
+	if !ok || entry.Mirror == nil {
+		return false, listen
+	}
+	if trimmed := strings.TrimSpace(entry.Mirror.Listen); trimmed != "" {
+		listen = trimmed
+	}
+	return entry.Mirror.Enabled, listen
+}
+
+func poolListHandler(deps hub.AdminDeps, store *hub.ConfigStore) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		current, _ := c.Cookie("pool_acct")
+		apiKey := middleware.CurrentAPIKey(c)
+		items := []gin.H{}
+		for _, account := range repository.LoadAccounts() {
+			if !service.AccountUsable(&account) || !apiKey.AllowsAccount(&account) {
+				continue
+			}
+			status := account.Status
+			if status == "" {
+				status = "unknown"
+			}
+			items = append(items, gin.H{
+				"email":             account.Email,
+				"status":            status,
+				"subscription_plan": account.SubscriptionPlan,
+				"usage":             account.Usage,
+				"usage_updated_at":  account.UsageUpdatedAt,
+			})
+		}
+		mirrorEnabled, mirrorListen := claudeMirrorConfigFromStore(store)
+		mirrorListening := mirrorEnabled
+		if deps.MirrorListening != nil {
+			mirrorListening = deps.MirrorListening()
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"accounts":         items,
+			"current":          current,
+			"mirror_enabled":   mirrorEnabled,
+			"mirror_listen":    mirrorListen,
+			"mirror_listening": mirrorListening,
+			"restart_required": mirrorEnabled && !mirrorListening,
+		})
+	}
+}
+
 func poolLaunchHandler(deps hub.AdminDeps, store *hub.ConfigStore) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if store != nil {
-			entry, ok := store.ProviderEntry("claude")
-			if !ok || entry.Mirror == nil || !entry.Mirror.Enabled {
-				c.JSON(http.StatusConflict, gin.H{"error": "claude mirror is disabled"})
-				return
-			}
+		mirrorEnabled, mirrorListen := claudeMirrorConfigFromStore(store)
+		if store != nil && !mirrorEnabled {
+			c.JSON(http.StatusConflict, gin.H{"error": "claude mirror is disabled"})
+			return
+		}
+		if deps.MirrorListening != nil && !deps.MirrorListening() {
+			c.JSON(http.StatusServiceUnavailable, gin.H{
+				"error":            "claude mirror is enabled in config; restart Unified2API to start listening on " + mirrorListen,
+				"code":             "mirror_restart_required",
+				"restart_required": true,
+				"mirror_listen":    mirrorListen,
+			})
+			return
 		}
 		if deps.IssueMirrorTicket == nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "mirror ticket broker unavailable"})

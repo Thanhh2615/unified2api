@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"net"
 	"net/netip"
+	"strings"
 	"sync"
 	"time"
 )
@@ -438,6 +439,10 @@ func (p *Pool) penalizeFor(bad *exit, reason string, cooldown time.Duration) {
 	}()
 }
 
+func isHardEgressPenalty(reason string) bool {
+	return strings.HasPrefix(reason, "HTTP 429") || strings.HasPrefix(reason, "HTTP 403")
+}
+
 func (p *Pool) replace(old *exit, reason string) {
 	replacement, err := p.createExit(p.ctx)
 	p.mu.Lock()
@@ -451,7 +456,9 @@ func (p *Pool) replace(old *exit, reason string) {
 		return
 	}
 	if err != nil {
-		restored := len(p.active) == 0
+		// Never restore an exit penalized by upstream 429 or 403 IP block:
+		// keeping its egress cooling prevents re-hitting a known-rejected IP.
+		restored := len(p.active) == 0 && !isHardEgressPenalty(reason)
 		if restored {
 			old.clearPenalty()
 			if key := old.egressKey(); key != "" {

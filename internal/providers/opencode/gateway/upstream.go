@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"regexp"
@@ -325,6 +326,11 @@ func (g *Gateway) doUpstreamTiers(ctx context.Context, route models.Route, bodie
 		if err == nil && resp != nil && resp.StatusCode/100 == 2 {
 			return resp, route, attempts, nil
 		}
+		if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests {
+			// An upstream 429 on the anonymous lane ends this request here
+			// rather than silently switching to authenticated key tiers.
+			return resp, effectiveRoute, attempts, nil
+		}
 		if errors.Is(err, errDeterministicClientRejection) {
 			// The request itself was rejected. Another lane or key gets the same
 			// answer, and retrying only buries this error under the next one, so
@@ -437,32 +443,32 @@ func (g *Gateway) maxAnonymousExits() int {
 // rotating #pool proxies may be drawn again until Retry.MaxAttempts proxies
 // were used. For each proxy it tries the upstreams in anonymousUpstreams
 // order: the configured v2 /inference upstream (Upstream.Anonymous) only, since
-// the v1 lane fallback is retired and commented out there. Any failure,
-// including an HTTP error response, advances to the next upstream or proxy; a
-// proxy-route failure, or a proxy marked unhealthy, skips that proxy's
-// remaining upstreams. Only a successful response ends the anonymous phase;
-// exhausting the proxy cursor returns control to the preferred authenticated
-// tiers. It returns the last response (body still open), else the last error,
-// plus the number of attempts made.
+// the v1 lane fallback is retired and commented out there. A 2xx or upstream
+// 429 ends the anonymous phase; any other failure advances to the next upstream
+// or proxy, except a proxy-route failure or unhealthy proxy skips that proxy's
+// remaining upstreams. Exhausting the proxy cursor on other errors returns
+// control to the preferred authenticated tiers. It returns the last response
+// (body still open), else the last error, plus the number of attempts made.
 func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (response *http.Response, resultErr error, resultAttempts int) {
-	if !g.anonymous.AllowAttempt() {
+	probeToken, ok := g.anonymous.AllowAttempt()
+	if !ok {
 		return nil, errAnonymousLanePaused, 0
 	}
-	defer g.anonymous.ReleaseProbe()
+	defer g.anonymous.ReleaseProbe(probeToken)
 	if !g.usesWARP(route.ID, config.TierZen, true) {
-		return g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset)
+		return g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset, probeToken)
 	}
 	fallback := g.cfg.Warp.ProxyFallback && g.anonymous.Len() > 0 && !isDiagnosticRequest(ctx)
 	if _, pinned := relayOverrideFrom(ctx); pinned {
 		fallback = false
 	}
-	warpResponse, warpErr, warpAttempts := g.doWarpAnonymousUpstream(ctx, route, bodies, ids, attemptOffset, fallback)
-	if !fallback || !shouldFallbackWARP(ctx, warpResponse, warpErr) {
+	warpResponse, warpErr, warpAttempts := g.doWarpAnonymousUpstream(ctx, route, bodies, ids, attemptOffset, fallback, probeToken)
+	if !fallback || !shouldFallbackWARP(ctx, warpResponse, warpErr, g.anonymous.HasAvailable(time.Now().UTC())) {
 		return warpResponse, warpErr, warpAttempts
 	}
 	g.logger.Warn("WARP anonymous egress exhausted; trying explicitly enabled proxy fallback", "component", "upstream", "event", "warp_proxy_fallback", "request_id", ids.Request, "warp_attempts", warpAttempts, "warp_status", upstreamStatus(warpResponse))
 	bufferRetryResponse(warpResponse)
-	proxyResponse, proxyErr, proxyAttempts := g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset+warpAttempts)
+	proxyResponse, proxyErr, proxyAttempts := g.doAnonymousProxyUpstream(ctx, route, bodies, ids, attemptOffset+warpAttempts, probeToken)
 	if proxyResponse != nil {
 		if warpResponse != nil && warpResponse != proxyResponse {
 			_ = warpResponse.Body.Close()
@@ -475,14 +481,32 @@ func (g *Gateway) doAnonymousUpstream(ctx context.Context, route models.Route, b
 	return warpResponse, warpErr, warpAttempts + proxyAttempts
 }
 
-func shouldFallbackWARP(ctx context.Context, response *http.Response, err error) bool {
+func shouldFallbackWARP(ctx context.Context, response *http.Response, err error, hasAvailableProxy bool) bool {
 	if ctx.Err() != nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errDeterministicClientRejection) || errors.Is(err, errAnonymousLanePaused) {
 		return false
 	}
-	return response != nil && response.StatusCode == http.StatusTooManyRequests || errors.Is(err, errFreeTierIPBlocked) || errors.Is(err, errWARPUnavailable)
+	if upstreamStatus(response) == http.StatusTooManyRequests {
+		return hasAvailableProxy
+	}
+	return errors.Is(err, errFreeTierIPBlocked) || errors.Is(err, errWARPUnavailable)
 }
 
-func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int) (response *http.Response, resultErr error, resultAttempts int) {
+func synthesizeRateLimitResponse(until, now time.Time, message string) *http.Response {
+	resp := &http.Response{
+		StatusCode: http.StatusTooManyRequests,
+		Header:     make(http.Header),
+	}
+	resp.Header.Set("Content-Type", "application/json")
+	if !until.IsZero() && until.After(now) {
+		secs := max(int(math.Ceil(until.Sub(now).Seconds())), 1)
+		resp.Header.Set("Retry-After", strconv.Itoa(secs))
+	}
+	payload, _ := json.Marshal(map[string]any{"error": map[string]any{"message": message}})
+	resp.Body = io.NopCloser(bytes.NewReader(payload))
+	return resp
+}
+
+func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Route, bodies map[config.Tier][]byte, ids identity.RequestIDs, attemptOffset int, probeToken uint64) (response *http.Response, resultErr error, resultAttempts int) {
 	var lastResponse *http.Response
 	defer func() {
 		if lastResponse != nil && lastResponse != response {
@@ -507,6 +531,7 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 	// exit, so the answer describes that relay alone. An unresolvable relay is
 	// an error rather than a silent fallback, because a typo would otherwise
 	// read as a relay verdict.
+	pinned := false
 	if selection, ok := relayOverrideFrom(ctx); ok {
 		proxy, found := g.RelayProxy(selection)
 		if !found {
@@ -514,6 +539,7 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 		}
 		cursor = g.anonymous.CursorForProxy(proxy)
 		limit = 1
+		pinned = true
 	}
 	proxies := 0
 	attempts := 0
@@ -524,6 +550,18 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 	isTitle := isTitleGenerationBody(rawBody)
 	if isTitle {
 		limit = 1
+	}
+	if !pinned {
+		now := time.Now().UTC()
+		if allLimited, nextAt := g.anonymous.AllRateLimited(now); allLimited {
+			synth := synthesizeRateLimitResponse(nextAt, now, "all configured anonymous proxies are currently rate-limited; retry after reset")
+			if isTitle {
+				if fallback := titleFallback(g.logger, route.ID, rawBody, synth, nil); fallback != nil {
+					return fallback, nil, 0
+				}
+			}
+			return synth, nil, 0
+		}
 	}
 	// The anonymous free tier only serves agent-shaped streaming requests
 	// carrying the required tool definitions (anything else is rejected with 403
@@ -538,6 +576,7 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 	for i, baseURL := range upstreams {
 		preparedBodies[i], toolRenames[i] = prepareAnonymousBody(rawBody, protocol, models.IsV1Upstream(baseURL), g.requestEnvironment(ctx))
 	}
+anonymousWalk:
 	for proxies < limit {
 		if ctx.Err() != nil {
 			// The request-level budget is already gone. Stop scanning instead
@@ -563,6 +602,7 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 		proxies++
 		var nodeResp *http.Response
 		var nodeErr error
+		handledRateLimit := false
 		for index, baseURL := range upstreams {
 			if ctx.Err() != nil {
 				if lastErr == nil && lastResponse == nil {
@@ -602,7 +642,7 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 			nodeResp, nodeErr = resp, err
 			g.recordUpstreamAttempt(ctx, route, ids, attemptOffset+attempts, "anonymous", "anonymous", true, node.proxy, resp, err, duration)
 			if err == nil && resp.StatusCode/100 == 2 {
-				g.observeAnonymousResult(ctx, node, resp, nil)
+				g.observeAnonymousSuccess(ctx, node, resp, duration, probeToken)
 				rememberAnonymousStream(ctx, node, resp.Body)
 				g.logger.Debug("anonymous upstream accepted request", "component", "upstream", "event", "anonymous_attempt_succeeded", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "key_id", "anonymous", "channel", "anonymous", "anonymous", true, "proxy", config.RedactURL(node.proxy.name), "status", resp.StatusCode, "duration_ms", duration.Milliseconds())
 				return resp, nil, attempts
@@ -631,6 +671,31 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 				halted = true
 				g.logger.Warn("upstream rejected the request; not trying other upstreams", "component", "upstream", "event", "deterministic_rejection", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "status", resp.StatusCode, "duration_ms", duration.Milliseconds())
 				break
+			} else if resp.StatusCode == http.StatusTooManyRequests {
+				// Exclude this proxy using upstream reset hints or two-stage
+				// escalation (without striking the lane-wide circuit breaker)
+				// and advance to the next clean exit within maxAnonymousExits.
+				now := time.Now().UTC()
+				signal := parseRateLimitSignal(resp, now)
+				var decision rateLimitDecision
+				if !isDiagnosticRequest(ctx) {
+					g.syncProxyResult(ctx, node.proxy, resp.StatusCode, nil)
+					decision = g.anonymous.MarkRateLimited(node, signal, route.ID, now)
+				}
+				snippet := ""
+				if signal.Snippet != "" {
+					snippet = g.redactor.String(signal.Snippet)
+				}
+				g.logger.Info("anonymous exit rate-limited; excluding proxy and trying next clean exit",
+					"component", "upstream", "event", "anonymous_proxy_rate_limited",
+					"request_id", ids.Request, "attempt", attempts, "model", route.ID,
+					"proxy", config.RedactURL(node.proxy.name), "tier", decision.Tier,
+					"reason", decision.Reason, "expires_at", decision.Until.UTC().Format(time.RFC3339),
+					"retry_after", g.redactor.String(resp.Header.Get("Retry-After")),
+					"snippet", snippet, "duration_ms", duration.Milliseconds())
+				lastErr = nil
+				handledRateLimit = true
+				break
 			} else {
 				g.logger.Debug("anonymous upstream returned an error response; trying the next upstream or proxy", "component", "upstream", "event", "anonymous_attempt_response_failed", "request_id", ids.Request, "attempt", attempts, "tier", config.TierZen, "upstream", config.RedactURL(baseURL), "key_id", "anonymous", "channel", "anonymous", "anonymous", true, "proxy", config.RedactURL(node.proxy.name), "status", resp.StatusCode, "duration_ms", duration.Milliseconds())
 			}
@@ -643,13 +708,20 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 			// proxy cannot shorten the context or repair the payload. Keep the
 			// response and let the caller forward it instead of sending the
 			// same request through every remaining exit.
-			g.anonymous.NoteNeutral()
+			g.anonymous.NoteNeutral(probeToken)
 			break
 		}
 		if ctx.Err() != nil {
 			break
 		}
-		g.observeAnonymousResult(ctx, node, nodeResp, nodeErr)
+		if handledRateLimit {
+			cursor.MarkHostFailed(node)
+			if isTitle {
+				break anonymousWalk
+			}
+			continue
+		}
+		g.observeAnonymousResult(ctx, node, nodeResp, nodeErr, probeToken)
 		cursor.MarkHostFailed(node)
 		if g.anonymous.Open() {
 			// This attempt tripped the breaker (or another request did):
@@ -665,7 +737,7 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 	// cannot reach a working exit, so pause the lane instead of repeating the
 	// 403 walk until the exit cool-downs expire.
 	if blocked && g.anonymous.blockedExits(time.Now()) {
-		if pause, tripped := g.anonymous.ForceOpen(); tripped {
+		if pause, tripped := g.anonymous.ForceOpen(probeToken); tripped {
 			g.logger.Warn("anonymous lane circuit breaker opened", "component", "upstream", "event", "anonymous_breaker_open", "reason", "all_exits_blocked", "request_id", ids.Request, "paused_for", pause.String())
 		}
 	}
@@ -678,11 +750,20 @@ func (g *Gateway) doAnonymousProxyUpstream(ctx context.Context, route models.Rou
 	if lastResponse != nil {
 		// The caller keeps and forwards this response; a block or a
 		// deterministic rejection only changes the error so the keyed tiers
-		// are skipped. A request-level rejection wins over a block seen on an
-		// earlier exit: it is the error the client can act on, and forwarding
-		// the block instead would hide the real cause.
+		// are skipped. A request-level rejection or 429 wins over a block seen
+		// on an earlier exit so the client gets the actionable cause.
 		if halted {
 			return lastResponse, errDeterministicClientRejection, attempts
+		}
+		if lastResponse.StatusCode == http.StatusTooManyRequests {
+			if parseRetryAfter(lastResponse.Header.Get("Retry-After")) <= 0 {
+				now := time.Now().UTC()
+				if allLimited, nextAt := g.anonymous.AllRateLimited(now); allLimited && nextAt.After(now) {
+					secs := max(int(math.Ceil(nextAt.Sub(now).Seconds())), 1)
+					lastResponse.Header.Set("Retry-After", strconv.Itoa(secs))
+				}
+			}
+			return lastResponse, nil, attempts
 		}
 		if blocked {
 			return lastResponse, errFreeTierIPBlocked, attempts
@@ -1206,24 +1287,31 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 	if lastResponse != nil {
 		return lastResponse, nil, attempts
 	}
+	if nextAt := nodes.NextAvailableAfter(time.Now().UTC()); !nextAt.IsZero() {
+		return synthesizeRateLimitResponse(nextAt, time.Now().UTC(), "all configured upstream keys are currently rate-limited; retry after reset"), nil, attempts
+	}
 	return nil, lastErr, attempts
 }
 
 // observeKeyResult feeds the outcome of one key attempt back into proxy health
 // (syncProxyResult) and the key's cooldown. Diagnostics use the same routing
 // and transports as production, but must not update cooldowns, health, or
-// bindings, including after successful attempts. A 2xx or non-retryable 4xx
-// clears the key's cooldown. Other outcomes go to MarkFailure, which cools the
-// key, unless the proxy route itself failed and the key has already been
-// rebound to another proxy.
+// bindings, including after successful attempts. A 2xx clears the key's
+// cooldown and 429 state; a non-retryable 4xx clears only transient cooldown
+// without wiping an active 429 horizon. Other outcomes go to MarkFailure,
+// unless the proxy route itself failed and the key was rebound elsewhere.
 func (g *Gateway) observeKeyResult(ctx context.Context, nodes *upstreamNodes, node *upstreamNode, proxy *proxyTransport, resp *http.Response, err error) {
 	if isDiagnosticRequest(ctx) {
 		return
 	}
 	status := upstreamStatus(resp)
 	proxyFailed := g.syncProxyResult(ctx, proxy, status, err)
-	if err == nil && status/100 == 2 || isNonRetryableClientResponse(resp, err) {
+	if err == nil && status/100 == 2 {
 		nodes.MarkSuccess(node)
+		return
+	}
+	if isNonRetryableClientResponse(resp, err) {
+		nodes.MarkNeutral(node)
 		return
 	}
 	if !proxyFailed || nodes.Proxy(node) == proxy {
@@ -1231,10 +1319,19 @@ func (g *Gateway) observeKeyResult(ctx context.Context, nodes *upstreamNodes, no
 	}
 }
 
+func (g *Gateway) observeAnonymousSuccess(ctx context.Context, node *anonymousNode, resp *http.Response, duration time.Duration, probeToken uint64) {
+	if isDiagnosticRequest(ctx) {
+		return
+	}
+	g.syncProxyResult(ctx, node.proxy, upstreamStatus(resp), nil)
+	g.anonymous.MarkSuccessWithLatency(node, duration)
+	g.anonymous.NoteSuccess(probeToken)
+}
+
 // observeAnonymousResult is the anonymous counterpart of observeKeyResult: it
 // syncs the proxy's health and clears or extends the anonymous node's
 // per-proxy cooldown, except for diagnostic requests.
-func (g *Gateway) observeAnonymousResult(ctx context.Context, node *anonymousNode, resp *http.Response, err error) {
+func (g *Gateway) observeAnonymousResult(ctx context.Context, node *anonymousNode, resp *http.Response, err error, probeToken uint64) {
 	if isDiagnosticRequest(ctx) {
 		return
 	}
@@ -1242,7 +1339,7 @@ func (g *Gateway) observeAnonymousResult(ctx context.Context, node *anonymousNod
 	g.syncProxyResult(ctx, node.proxy, status, err)
 	if err == nil && status/100 == 2 {
 		g.anonymous.MarkSuccess(node)
-		g.anonymous.NoteSuccess()
+		g.anonymous.NoteSuccess(probeToken)
 	} else {
 		g.anonymous.MarkFailure(node, resp, err)
 		if resp != nil && peekNetworkAbuseBlock(resp) {
@@ -1251,7 +1348,7 @@ func (g *Gateway) observeAnonymousResult(ctx context.Context, node *anonymousNod
 			// Counting it here as well would stop the other exits early.
 			return
 		}
-		if pause, tripped := g.anonymous.NoteFailure(); tripped {
+		if pause, tripped := g.anonymous.NoteFailure(probeToken); tripped {
 			g.logger.Warn("anonymous lane circuit breaker opened",
 				"component", "upstream", "event", "anonymous_breaker_open", "status", status, "paused_for", pause.String())
 		}

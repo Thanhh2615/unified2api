@@ -102,7 +102,7 @@ func (a *Server) oauthViewLocked(owner string, plan oauth.Plan) oauthView {
 			ExpiresAt: connection.Credential.ExpiresAt, Models: len(connection.Routes), NeedsLogin: connection.NeedsLogin,
 		}
 		if connection.NeedsLogin {
-			view.Account.Error = "OpenCode 授权已失效或组织发生变化，请重新登录。"
+			view.Account.Error = "OpenCode authorization expired or organization changed; sign in again."
 		}
 	}
 	if attempt := a.oauth[oauthKey{Owner: owner, Plan: plan}]; attempt != nil {
@@ -149,17 +149,17 @@ func (a *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request, plan o
 			AcknowledgePAYG bool `json:"acknowledge_payg"`
 		}
 		if err := decodeAdminJSON(w, r, &input); err != nil {
-			writeAdminError(w, http.StatusBadRequest, "invalid_request", "登录请求格式无效")
+			writeAdminError(w, http.StatusBadRequest, "invalid_request", "invalid login request payload")
 			return
 		}
 		if !input.AcknowledgePAYG {
-			writeAdminError(w, http.StatusBadRequest, "payg_acknowledgement_required", "Zen 按 credits 用量计费，与 Go 订阅额度独立；请明确确认 acknowledge_payg 为 true 后再连接。")
+			writeAdminError(w, http.StatusBadRequest, "payg_acknowledgement_required", "Zen bills by PAYG credits independently of Go subscription quota; set acknowledge_payg to true before connecting.")
 			return
 		}
 	} else {
 		var input struct{}
 		if err := decodeAdminJSON(w, r, &input); err != nil {
-			writeAdminError(w, http.StatusBadRequest, "invalid_request", "登录请求格式无效")
+			writeAdminError(w, http.StatusBadRequest, "invalid_request", "invalid login request payload")
 			return
 		}
 	}
@@ -172,7 +172,7 @@ func (a *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request, plan o
 	}
 	id, err := randomToken(24)
 	if err != nil {
-		writeAdminError(w, http.StatusInternalServerError, "internal_error", "无法创建 OAuth 登录")
+		writeAdminError(w, http.StatusInternalServerError, "internal_error", "failed to create OAuth login")
 		return
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
@@ -187,7 +187,7 @@ func (a *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request, plan o
 	}
 	if len(a.oauth) >= 32 && a.oauth[key] == nil {
 		a.oauthMu.Unlock()
-		writeAdminError(w, http.StatusTooManyRequests, "login_capacity", "待完成的 OAuth 登录过多，请稍后重试")
+		writeAdminError(w, http.StatusTooManyRequests, "login_capacity", "too many pending OAuth logins; retry shortly")
 		return
 	}
 	attempt := &oauthAttempt{ID: id, Status: "starting", Expires: minTime(session.Expires, time.Now().Add(15*time.Minute)), Busy: true, Cancel: cancel}
@@ -200,7 +200,7 @@ func (a *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request, plan o
 	a.oauthMu.Lock()
 	if a.oauth[key] != attempt || !time.Now().Before(attempt.Expires) || !a.sessionValid(owner, a.manager.Config()) {
 		a.oauthMu.Unlock()
-		writeAdminError(w, http.StatusConflict, "login_canceled", "OAuth 登录已取消或管理会话已失效")
+		writeAdminError(w, http.StatusConflict, "login_canceled", "OAuth login was canceled or admin session expired")
 		return
 	}
 	attempt.Busy, attempt.Cancel = false, nil
@@ -231,7 +231,7 @@ func (a *Server) handleOAuthPoll(w http.ResponseWriter, r *http.Request, plan oa
 		OrganizationID string `json:"organization_id,omitempty"`
 	}
 	if err := decodeAdminJSON(w, r, &input); err != nil || input.ID == "" {
-		writeAdminError(w, http.StatusBadRequest, "invalid_request", "登录请求格式无效")
+		writeAdminError(w, http.StatusBadRequest, "invalid_request", "invalid login request payload")
 		return
 	}
 	owner := a.requestSessionID(r)
@@ -243,7 +243,7 @@ func (a *Server) handleOAuthPoll(w http.ResponseWriter, r *http.Request, plan oa
 	attempt := a.oauth[key]
 	if attempt == nil || attempt.ID != input.ID {
 		a.oauthMu.Unlock()
-		writeAdminError(w, http.StatusNotFound, "login_not_found", "OAuth 登录已过期或不存在，请重新开始")
+		writeAdminError(w, http.StatusNotFound, "login_not_found", "OAuth login expired or not found; start again")
 		return
 	}
 	if attempt.Busy || attempt.Status == "failed" || time.Now().Before(attempt.NextPoll) {
@@ -254,7 +254,7 @@ func (a *Server) handleOAuthPoll(w http.ResponseWriter, r *http.Request, plan oa
 	}
 	if input.OrganizationID != "" && !slices.ContainsFunc(attempt.Organizations, func(org oauth.Organization) bool { return org.ID == input.OrganizationID }) {
 		a.oauthMu.Unlock()
-		writeAdminError(w, http.StatusBadRequest, "invalid_organization", "只能选择本次授权允许的组织")
+		writeAdminError(w, http.StatusBadRequest, "invalid_organization", "only organizations authorized in this session may be selected")
 		return
 	}
 	if attempt.Status == "choosing_org" && input.OrganizationID == "" {
@@ -305,7 +305,7 @@ func (a *Server) handleOAuthPoll(w http.ResponseWriter, r *http.Request, plan oa
 				httpx.WriteJSON(w, http.StatusOK, view)
 			} else {
 				a.oauthMu.Unlock()
-				writeAdminError(w, http.StatusConflict, "login_canceled", "OAuth 登录已取消")
+				writeAdminError(w, http.StatusConflict, "login_canceled", "OAuth login was canceled")
 			}
 			return
 		}
@@ -325,7 +325,7 @@ func (a *Server) handleOAuthPoll(w http.ResponseWriter, r *http.Request, plan oa
 	a.oauthMu.Lock()
 	if a.oauth[key] != attempt || !time.Now().Before(attempt.Expires) || !a.sessionValid(owner, a.manager.Config()) {
 		a.oauthMu.Unlock()
-		writeAdminError(w, http.StatusConflict, "login_canceled", "OAuth 登录已取消或管理会话已失效")
+		writeAdminError(w, http.StatusConflict, "login_canceled", "OAuth login was canceled or admin session expired")
 		return
 	}
 	attempt.Busy, attempt.Cancel = false, nil
@@ -365,7 +365,7 @@ func (a *Server) handleOAuthPoll(w http.ResponseWriter, r *http.Request, plan oa
 		return nil
 	})
 	if err != nil {
-		attempt.Status, attempt.Error, attempt.Credential = "failed", "无法安全保存 OAuth 登录，请检查配置后重新登录。", nil
+		attempt.Status, attempt.Error, attempt.Credential = "failed", "Failed to save OAuth credentials; check configuration and sign in again.", nil
 		attempt.Device.DeviceCode = ""
 	} else {
 		delete(a.oauth, key)
@@ -420,7 +420,7 @@ func (a *Server) handleOAuthDisconnect(w http.ResponseWriter, r *http.Request, p
 	})
 	if err != nil {
 		a.oauthMu.Unlock()
-		writeAdminError(w, http.StatusBadRequest, "disconnect_failed", "无法断开登录；请确保保留至少一个上游 Key、另一个 OpenCode 连接或已启用的匿名通道。")
+		writeAdminError(w, http.StatusBadRequest, "disconnect_failed", "Cannot disconnect; keep at least one upstream key, another OpenCode connection, or an enabled anonymous channel.")
 		return
 	}
 	a.cancelOAuthLocked("", plan)
@@ -435,7 +435,7 @@ func safeOAuthError(err error) string {
 	if errors.As(err, &oauthError) {
 		return oauthError.Error()
 	}
-	return "OpenCode 授权未完成或请求已取消，请重新开始。"
+	return "OpenCode authorization did not complete or was canceled; please start again."
 }
 
 func minTime(first, second time.Time) time.Time {

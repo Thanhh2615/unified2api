@@ -218,3 +218,120 @@ func TestForwardStreamResumableWithIdleTimeoutResumesSecondUpstream(t *testing.T
 		t.Fatalf("unexpected resumed stream output: %s", out)
 	}
 }
+
+func TestAnonymousBreakerProbeOwnershipTokenPreventsStaleReleaseAndPreTripNote(t *testing.T) {
+	transports, err := transportPool([]string{"http://127.0.0.1:1001"}, config.PerformanceConfig{
+		MaxIdleConns:           4,
+		MaxIdleConnsPerHost:    4,
+		IdleConnTimeoutSeconds: 30,
+		ConnectTimeoutSeconds:  2,
+		FailureCooldownSeconds: 5,
+	}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("transportPool: %v", err)
+	}
+	pool := anonymousPool(true, transports, 5*time.Second, anonymousBackoff{
+		threshold: 1,
+		base:      40 * time.Millisecond,
+		max:       200 * time.Millisecond,
+	})
+
+	// Pre-trip request acquires token=0 while breaker is closed.
+	preTripToken, ok := pool.AllowAttempt()
+	if !ok || preTripToken != 0 {
+		t.Fatalf("pre-trip AllowAttempt = (%d, %v), want (0, true)", preTripToken, ok)
+	}
+
+	// Another failure trips the breaker while pre-trip request is still in flight.
+	if _, tripped := pool.NoteFailure(0); !tripped {
+		t.Fatal("expected NoteFailure to trip breaker")
+	}
+	if _, ok := pool.AllowAttempt(); ok {
+		t.Fatal("expected AllowAttempt to reject while breaker is open")
+	}
+
+	// Wait until breaker window expires -> half-open probe opens.
+	time.Sleep(55 * time.Millisecond)
+
+	probeToken, ok := pool.AllowAttempt()
+	if !ok || probeToken == 0 {
+		t.Fatalf("half-open AllowAttempt = (%d, %v), want (non-zero, true)", probeToken, ok)
+	}
+	if _, ok := pool.AllowAttempt(); ok {
+		t.Fatal("expected concurrent second half-open AllowAttempt to fail while probe is active")
+	}
+
+	// Stale pre-trip request finishes: its ReleaseProbe / NoteSuccess / NoteNeutral / NoteFailure must NOT stomp active probe.
+	pool.ReleaseProbe(preTripToken)
+	pool.NoteSuccess(preTripToken)
+	pool.NoteNeutral(preTripToken)
+	pool.NoteFailure(preTripToken)
+
+	if _, ok := pool.AllowAttempt(); ok {
+		t.Fatal("A1: stale pre-trip caller released or closed active half-open probe")
+	}
+
+	// Now probe owner fails -> breaker re-trips with backoff and releases probe slot.
+	if pause, tripped := pool.NoteFailure(probeToken); !tripped || pause <= 40*time.Millisecond {
+		t.Fatalf("probe failure = (%v, %v), want re-trip > 40ms", pause, tripped)
+	}
+	// Stale defer ReleaseProbe(probeToken) after new probe acquires cannot release the newer probe.
+	time.Sleep(95 * time.Millisecond)
+	probeToken2, ok := pool.AllowAttempt()
+	if !ok || probeToken2 == 0 || probeToken2 == probeToken {
+		t.Fatalf("second half-open AllowAttempt = (%d, %v), want distinct token > 0", probeToken2, ok)
+	}
+	pool.ReleaseProbe(probeToken)
+	if _, ok := pool.AllowAttempt(); ok {
+		t.Fatal("stale probeToken released probeToken2's active half-open slot")
+	}
+
+	// Probe owner 2 succeeds -> closes breaker completely.
+	pool.NoteSuccess(probeToken2)
+	if pool.Open() {
+		t.Fatal("expected breaker closed after probe owner NoteSuccess")
+	}
+	if _, ok := pool.AllowAttempt(); !ok {
+		t.Fatal("expected AllowAttempt to succeed once breaker closed")
+	}
+}
+
+func TestProxyHostCachedOnTransportZeroAllocsAfterPoolInit(t *testing.T) {
+	proxies := []string{
+		"http://user:pass@10.0.0.1:1001",
+		"http://user:pass@10.0.0.1:1002",
+		"http://user:pass@10.0.0.2:2001",
+		"http://user:pass@10.0.0.3:3001#pool",
+	}
+	transports, err := transportPool(proxies, config.PerformanceConfig{
+		MaxIdleConns:           4,
+		MaxIdleConnsPerHost:    4,
+		IdleConnTimeoutSeconds: 30,
+		ConnectTimeoutSeconds:  2,
+		FailureCooldownSeconds: 5,
+	}, 5*time.Second)
+	if err != nil {
+		t.Fatalf("transportPool: %v", err)
+	}
+	if !transports.items[0].hostCached || transports.items[0].host != "10.0.0.1" {
+		t.Fatalf("cached host = (%q, %v), want (\"10.0.0.1\", true)", transports.items[0].host, transports.items[0].hostCached)
+	}
+	if !transports.items[3].hostCached || transports.items[3].host != "" {
+		t.Fatalf("pool host = (%q, %v), want (\"\", true)", transports.items[3].host, transports.items[3].hostCached)
+	}
+	// Manually constructed transport without hostCached falls back to proxyHost(name).
+	manual := &proxyTransport{name: "http://10.9.9.9:8080"}
+	if got := manual.proxyHostName(); got != "10.9.9.9" {
+		t.Fatalf("manual proxyHostName = %q, want 10.9.9.9", got)
+	}
+
+	pool := anonymousPool(true, transports, 5*time.Second, anonymousBackoff{})
+	cursor := anonymousCursor{pool: pool, start: 0, failedHosts: map[string]bool{"10.0.0.1": true}}
+	allocs := testing.AllocsPerRun(50, func() {
+		cursor.MarkHostFailed(pool.nodes[1])
+		_ = pool.nodes[2].proxy.proxyHostName()
+	})
+	if allocs > 0 {
+		t.Fatalf("expected 0 allocs with cached proxyHostName, got %.1f", allocs)
+	}
+}
