@@ -55,8 +55,11 @@ Implement any of the optional interfaces in `internal/hub/provider.go` when your
 | `MirrorProvider` | `MirrorHandler(opts MirrorOptions) (http.Handler, error)`<br>`MirrorListenAddr() string` | Exposes an isolated web mirror listener using Hub `MirrorOptions` (`ValidateCredential`, `ResolveAPIKey`, `ConsumeTicket`, `WebUIOrigins`, `LegacyAPIEnabled`, `APIHandler`). |
 | `SecretContributor` | `Secrets() []string` | Contributes provider API keys, OAuth tokens, or proxy passwords to the Hub's global log/config redactor (`Registry.AllSecrets()`). |
 | `ExtraGatewayRoutes` | `RegisterGatewayRoutes(mux *http.ServeMux)` | Mounts provider-specific non-`/v1/*` routes on the unified gateway mux. |
+| `TaskAwareProvider` | `HandlesTask(ctx context.Context, modelID, task string) bool` | Claims non-chat tasks such as `hub.GatewayTaskEmbedding` and `hub.GatewayTaskRerank`. Task routing is capability-based only: when no enabled provider claims the task, the Hub returns `503 no_provider` rather than falling back to provider #1. |
 | `UpstreamSourceProvider` | `UpstreamSources(ctx context.Context) []UpstreamInfo` | Reports per-upstream health, configuration status, and active/total counts (`UpstreamInfo`). |
 | `UpstreamRepoProvider` | `UpstreamRepo() UpstreamRepoMeta` | Registers upstream GitHub metadata (`ProviderID`, `ProviderName`, `Repo`, `RepoURL`, `ForkRepo`, `Branch`, `EmbeddedVersion`, `EmbeddedCommit`, `EmbeddedForkCommit`, `RawVersionURL`) for `/api/hub/updates`. |
+
+FreeKit-based providers opt into the same endpoints without changing the base executor contract: implement the optional `freekit.EmbeddingsExecutor` and/or `freekit.RerankExecutor` interfaces on the executor (use `freekit.PostJSONAndDecode` for JSON upstreams), and `Runtime.HandlesTask` reports the capability through `HubAdapter`. Request normalisation, input caps (`256` inputs, `1000` documents), and the `501 embeddings_not_supported` / `501 rerank_not_supported` responses live in the shared handler; a provider only maps its own upstream payload shape.
 
 ### Persistence via `hub.ConfigStore`
 

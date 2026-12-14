@@ -6,9 +6,9 @@
 ![Go](https://img.shields.io/badge/Go-1.25-00ADD8?logo=go&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
 ![Build](https://img.shields.io/badge/Binary-Single%20Static%20CGO__ENABLED%3D0-10B981)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-`unified2api` is a single static Go binary (`CGO_ENABLED=0`) that unifies **OpenCode** ([`opencode2api`](https://github.com/jasonxu114514/opencode2api)) and **Claude** ([`claude2api`](https://github.com/basketikun/claude2api)) behind one extensible API gateway, one embedded React 19 control plane, one configuration file (`config.json`), and an isolated web mirror sandbox.
+`unified2api` is a single static Go binary (`CGO_ENABLED=0`) that unifies **OpenCode** ([`opencode2api`](https://github.com/jasonxu114514/opencode2api)), **Claude** ([`claude2api`](https://github.com/basketikun/claude2api)), **Command Code** ([`peach0x33a/cmdcode2api`](https://github.com/peach0x33a/cmdcode2api)), **Gemini** ([`gemini-web2api-go`](https://github.com/zexadev/gemini-web2api-go)), **CodeBuddy** ([`codebuddy2api`](https://github.com/orangeboyChen/codebuddy2api)), and **ChatGPT** ([`basketikun/chatgpt2api`](https://github.com/basketikun/chatgpt2api), text/chat-only) behind one extensible API gateway, one embedded React 19 control plane, one configuration file (`config.json`), and isolated web mirror sandboxes.
 
 > [!WARNING]
 > **Disclaimer:**
@@ -27,16 +27,19 @@
   - Go `1.25.0` backend with React 19 + TypeScript + Vite 6 + Tailwind v4 compiled into `web/dist` and embedded via `web/embed.go` (`//go:embed all:dist`), running with zero Node.js or external database dependencies.
   - Full-viewport workspace layout with a collapsible left sidebar, `44px` top utility bar, `Ctrl+K` / `Cmd+K` Command Palette, Light/Dark/System themes, and bilingual **English / Vietnamese (`EN | VI`)** localization.
 - **Unified Multi-Provider Gateway (`:8080`):**
-  - OpenAI-compatible `POST /v1/chat/completions`, `POST /v1/responses`, `GET /v1/models`, Anthropic-compatible `POST /v1/messages`, OpenCode native `POST /v1/systemone`, and open readiness probe `GET /healthz`.
+  - OpenAI-compatible `POST /v1/chat/completions`, `POST /v1/responses`, `POST /v1/embeddings`, `POST /v1/rerank`, `GET /v1/models`, Anthropic-compatible `POST /v1/messages` and `POST /v1/messages/count_tokens`, OpenCode native `POST /v1/systemone`, Command Code web tools `POST /v1/web-search` and `POST /v1/web-fetch`, hosted web tools `GET /v1/search`, `POST /v1/fetch` and `POST /v1/mcp`, dashboard billing shims (`/v1/dashboard/billing/*`), and open readiness probe `GET /healthz`.
   - Deterministic routing precedence: explicit provider prefix (`/<id>/v1/*` or `<id>/<model>`) -> ordered `rules` globs -> `priority` order (`HandlesModel`) -> `default_provider`, with optional pre-first-byte `cross_failover` and per-provider `MaxBodyBytes` limits.
 - **Scoped Hub API Keys (`sk-u2a-...`):**
-  - Provider-level scopes (`*`, `opencode`, `claude`) with constant-time comparison and per-provider request counters.
-  - Claude v1.2.0 account and subscription-plan scoping (`provider_scopes.claude.mode`: `all` | `accounts` | `plans`) with independent per-key round-robin scheduling, non-eviction of active out-of-scope accounts, and SQLite pool/mirror filtering.
-- **OpenCode & Claude Control Planes:**
+  - Provider-level scopes (`*`, `opencode`, `claude`, `cmdcode`, `gemini`, `codebuddy`, `chatgpt`, `openrouter`, `cloudflare`, `nvidia-nim`) with constant-time comparison and per-provider request counters.
+  - Account and subscription-plan/region sub-scoping (`provider_scopes.<provider>.mode`: `all` | `accounts` | `plans`): Claude (`provider_scopes.claude`) with independent per-key round-robin scheduling, non-eviction of active out-of-scope accounts, and SQLite pool/mirror filtering; Command Code (`provider_scopes.cmdcode`), CodeBuddy (`provider_scopes.codebuddy`, accounts + regions/plans `intl`/`cn`), and ChatGPT (`provider_scopes.chatgpt`, accounts + plans `free`/`plus`/`pro`/`team`) with fail-closed scoped routing and model filtering.
+- **First-Class Provider Control Planes:**
   - **OpenCode (`opencode2api`):** Zen / Zen Go / Anonymous lanes, Go/Zen Device OAuth, proxy pool & WARP tunnel with bulk proxy copy (supporting password-verified raw credential reveal & healthy-only filtering), per-model reasoning effort & protocol overrides, `sota` / `sweet` rotation groups, request ledger, live SSE logs, and route diagnostics.
   - **Claude (`claude2api`):** batch `sessionKey` import, bulk account selection & copy (instant email list or password-verified `sessionKey` / `email|sessionKey` export), subscription plan & quota tracking (`5h` / `7d` windows), token estimation, detailed request logs, API Playground with image & thinking inspection, and a consolidated **Web Mirror & Pool** split workbench.
+  - **Command Code (`cmdcode2api`):** multi-account rotation & cooldown (`429` cooldown, `pause_below_credits` auto-pause, auth-failure lockout), OAuth (loopback `127.0.0.1:5959-5968` & redirect callback URL completion), quota tracking (`5h` / `weekly` / `monthly`) & **Boosted USD Allowance** table, model catalog with ETag/`304` refresh & plan intersection, multi-protocol `/v1/chat/completions` + `/v1/responses` + `/v1/messages`, web tools `/v1/web-search` & `/v1/web-fetch`, ZDR & sticky session affinity (`disable_session_identity`), live logs (`?after=SEQ`), Hub key account/plan sub-scoping (`provider_scopes.cmdcode`), and `-import-cmdcode` migration.
+  - **CodeBuddy (`codebuddy2api`):** native Go dual-region provider supporting International (`www.codebuddy.ai` / `www.workbuddy.ai`) and China (`copilot.tencent.com` / `www.codebuddy.cn` / `www.workbuddy.cn`), CLI OAuth + `ck_` API keys + `.info`/JSON import, `/v1/models` + `/v1/chat/completions` + `/v1/responses` + `/v1/messages`, thinking ladder, auto ephemeral `cache_control`, `11133` & coding-agent sanitization, quota & daily auto check-in, and server-side `web_search`/`web_fetch` loop backed by Hub web tools.
+  - **ChatGPT (`chatgpt2api`, text/chat-only):** embedded ChatGPT Web engine (`/backend-api/f/conversation` + `/prepare`) with Sentinel PoW/Turnstile solving, `tls-client` (`Chrome_146`), SQLite account & CPA/Sub2API import-source store (`<data_dir>/chatgpt/chatgpt.db`), PKCE OAuth (`auth.openai.com`), proxy / FlareSolverr / manual `cf_clearance`, background token auto-refresh, `/v1/models` + `/v1/chat/completions` + `/v1/responses` + `/v1/messages`, XML tool simulation, and `O200kBase` token estimation (images and audio are intentionally omitted).
 - **Fork-Aware Upstream Update Checker (`GET /api/hub/updates`, `POST /api/hub/updates/check`):**
-  - Tracks both upstream repositories (`jasonxu114514/opencode2api`, `basketikun/claude2api`) and configured fork baselines (`EmbeddedForkCommit` on `Thanhh2615/opencode2api`) cleanly without false positives.
+  - Tracks all 6 upstream repositories (`jasonxu114514/opencode2api`, `basketikun/claude2api`, `peach0x33a/cmdcode2api`, `zexadev/gemini-web2api-go`, `orangeboyChen/codebuddy2api`, `basketikun/chatgpt2api`) and configured fork baselines (`EmbeddedForkCommit` on `Thanhh2615/opencode2api`) cleanly without false positives.
 - **Isolated Claude Mirror Sandbox (`:8789`):**
   - Dedicated origin for the `claude.ai` mirror and `uc.localhost` sandbox embedded via iframe using 60-second single-use launch tickets (`/__hub_launch?ticket=...`), HTTP-only `unified2api_mirror_session` cookies, strict `frame-ancestors` CSP rules, `mergeProxyCookies` cookie stripping, and scope-checked `/pool` and optional legacy `/v1/*` endpoints.
 
@@ -51,6 +54,10 @@ flowchart TD
     Main["cmd/unified2api"] --> Hub["internal/hub<br/>(Provider interfaces, Registry, ConfigStore, Auth, Keys, Router, Updates, Importer)"]
     Main --> OpenCode["internal/providers/opencode"]
     Main --> Claude["internal/providers/claude"]
+    Main --> CommandCode["internal/providers/cmdcode"]
+    Main --> Gemini["internal/providers/gemini"]
+    Main --> CodeBuddy["internal/providers/codebuddy"]
+    Main --> ChatGPT["internal/providers/chatgpt"]
     Main --> Web["web (go:embed all:dist)"]
     Hub --> BuildInfo["internal/buildinfo"]
     Hub --> FSUtil["internal/fsutil"]
@@ -59,6 +66,14 @@ flowchart TD
     OpenCode --> Security
     Claude --> FSUtil
     Claude --> Security
+    CommandCode --> FSUtil
+    CommandCode --> Security
+    Gemini --> FSUtil
+    Gemini --> Security
+    CodeBuddy --> FSUtil
+    CodeBuddy --> Security
+    ChatGPT --> FSUtil
+    ChatGPT --> Security
 ```
 
 `internal/hub` never imports `internal/providers/*`. See [docs/adding-a-provider.md](docs/adding-a-provider.md) for the complete Go and React extension contract.
@@ -136,11 +151,17 @@ Build and start using [`Dockerfile`](Dockerfile) and [`compose.yaml`](compose.ya
 mkdir -p data
 cp config.example.json data/config.json
 # Edit data/config.json: set a strong hub.auth.password, hub.webui_enabled: true, and provider configs
+# Linux hosts: ./data must be writable by the container's non-root Alpine user (UID 100 / GID 101 in Dockerfile)
+sudo chown -R 100:101 data
+# Portable alternative (no host sudo required when Docker is available):
+# docker run --rm -v "$PWD/data:/data" alpine:3.21 chown -R 100:101 /data
 docker compose up -d --build
 docker compose logs -f
 ```
 
-`compose.yaml` binds host ports strictly to loopback (`127.0.0.1:8080`, `127.0.0.1:8081`, `127.0.0.1:8789`), passes `-gateway-listen 0.0.0.0:8080`, `-web-listen 0.0.0.0:8081`, `-mirror-listen 0.0.0.0:8789`, runs as a non-root Alpine user, mounts `./data:/data`, and monitors `http://127.0.0.1:8080/healthz`.
+`compose.yaml` binds host ports strictly to loopback (`127.0.0.1:8080`, `127.0.0.1:8081`, `127.0.0.1:8789`), passes `-gateway-listen 0.0.0.0:8080`, `-web-listen 0.0.0.0:8081`, `-mirror-listen 0.0.0.0:8789`, runs as the non-root `unified2api` Alpine user (UID `100` / GID `101`), mounts `./data:/data`, sets `stop_grace_period: 30s` to let the 15s HTTP drain finish cleanly, and monitors `http://127.0.0.1:8080/healthz`.
+
+To expose only the gateway over HTTPS — from a local machine through the built-in tunnel panel (Cloudflare Named/Quick, Tailscale Funnel, ngrok) or from a VPS through the Caddy Docker override — follow [`docs/PUBLISHING.md`](docs/PUBLISHING.md). It also lists which listeners must stay loopback-only and how to verify SSE streaming end to end.
 
 ---
 
@@ -164,16 +185,59 @@ Start from [`config.example.json`](config.example.json). Config files allow `//`
 | `-mirror-listen` | provider setting | Override Claude mirror bind address (`host:port`) |
 | `-import-opencode` | — | Import configuration & state from an `opencode2api` data directory |
 | `-import-claude` | — | Import configuration & SQLite state from a `claude2api` directory |
-| `-import` | — | Repeatable `<provider_id>=<path>` import specification |
+| `-import-cmdcode` | — | Import configuration & `usage.json` state from a `cmdcode2api` directory |
+| `-import` | — | Repeatable `<provider_id>=<path>` import specification (for example `-import cmdcode=<path>`) |
 | `-import-force` | `false` | Overwrite existing provider entries during import |
 | `-import-only` | `false` | Execute migration into `config.json` / `hub.data_dir` and exit |
+| `-release-channel` | `auto` | Override update channel (`auto`, `dev`, `production`; env `UNIFIED2API_CHANNEL`) |
+| `-release-repo` | `Thanhh2615/unified2api` | Override GitHub release repository `owner/repo` (env `UNIFIED2API_RELEASE_REPO`) |
 | `-version` | `false` | Print embedded version string and exit |
+
+### Local Run & Operations
+
+The bundled [`unified2api.cmd`](unified2api.cmd) wrapper runs the binary with the right config automatically: it uses `data\config.json` when present (as in `ecosystem.config.js`), otherwise falls back to `config.json`, and forwards any extra flags.
+
+```powershell
+.\unified2api.cmd                 # start with the resolved config
+.\unified2api.cmd -version        # print version and exit
+.\unified2api.cmd -gateway-listen 127.0.0.1:18080
+```
+
+Add the repository folder to `PATH` if you want to run it as just `unified2api`.
+
+PM2 (uses `ecosystem.config.js`, app name `Unified2API`):
+
+```powershell
+pm2 start .\ecosystem.config.js
+pm2 restart Unified2API
+pm2 stop Unified2API
+pm2 logs Unified2API --lines 100
+pm2 save
+```
+
+Direct foreground run (stop the PM2 app first, otherwise the ports are already bound):
+
+```powershell
+pm2 stop Unified2API
+.\unified2api.exe -config .\data\config.json
+```
+
+Health check, WebUI, and port check:
+
+```powershell
+Invoke-WebRequest http://127.0.0.1:8080/healthz -UseBasicParsing
+Start-Process http://127.0.0.1:8081        # WebUI & control plane
+netstat -ano | findstr ":8080 :8081 :8789" # expected listeners
+```
+
+> [!NOTE]
+> The default ports are `8080` (gateway `/v1/*`), `8081` (WebUI), and `8789` (Claude mirror). Keep both listeners bound to `127.0.0.1` for local use.
 
 ---
 
 ## Gateway API Reference & Client Integration
 
-All `/v1/*` and `/<provider>/v1/*` inference routes require an enabled Hub API key (`sk-u2a-...`) supplied via `Authorization: Bearer ...` or `x-api-key`. Prefixing any model as `<provider>/<model>` (for example `claude/claude-sonnet-4-6` or `opencode/gpt-5`) forces routing to that provider when `expose_prefixed_models` is enabled.
+All `/v1/*`, `/<provider>/v1/*`, and provider web-tool routes require an enabled Hub API key (`sk-u2a-...`) supplied via `Authorization: Bearer ...` or `x-api-key`. Prefixing any model as `<provider>/<model>` (for example `claude/claude-sonnet-4-6`, `opencode/gpt-5`, or `cmdcode/deepseek/deepseek-v4-flash`) forces routing to that provider when `expose_prefixed_models` is enabled (stripping only the leading `<provider>/` prefix once).
 
 | Method | Path | Behavior |
 | --- | --- | --- |
@@ -182,8 +246,19 @@ All `/v1/*` and `/<provider>/v1/*` inference routes require an enabled Hub API k
 | `POST` | `/v1/responses` | OpenAI Responses API (JSON & SSE) |
 | `POST` | `/v1/messages` | Anthropic Messages API (JSON & SSE) |
 | `POST` | `/v1/systemone` | OpenCode native System One pass-through |
-| `*` | `/<provider>/v1/*` | Explicit provider-targeted routes (`/opencode/v1/...`, `/claude/v1/...`) |
+| `POST` | `/v1/messages/count_tokens` | Local token estimate for Anthropic clients (`{"input_tokens": N}`, `cl100k_base` approximation) |
+| `POST` | `/v1/embeddings` | OpenAI-compatible embeddings on FreeKit providers (NVIDIA NIM, Cloudflare Workers AI); other providers return `501 embeddings_not_supported` |
+| `POST` | `/v1/rerank` | Cohere-style rerank (`query`, `documents`, `top_n`) on NVIDIA NIM and Cloudflare Workers AI; other providers return `501 rerank_not_supported` |
+| `GET` | `/v1/search` | Hosted web search (`q`, `max_results`, `allow_domain`, `block_domain`, `freshness`) over `hub.search.order` (`gemini`, `brave`, `exa`, `tavily`); `503 search_disabled` / `search_unavailable` |
+| `POST` | `/v1/fetch` | SSRF-guarded page fetch (`{"url":"..."}`; loopback, private, link-local, CGNAT and ULA targets blocked, 2 MiB body cap) |
+| `POST` | `/v1/mcp` | MCP JSON-RPC endpoint (`initialize`, `tools/list`, `tools/call`) exposing `web_search` and `web_fetch` |
+| `GET` | `/v1/dashboard/billing/subscription`, `/v1/dashboard/billing/usage` | Dashboard shims so OpenAI-compatible clients render an unlimited local plan |
+| `POST` | `/v1/web-search` | Command Code web search bridge (`ExtraGatewayRoutes`, requires `cmdcode` scope) |
+| `POST` | `/v1/web-fetch` | Command Code web page fetch bridge (`ExtraGatewayRoutes`, requires `cmdcode` scope) |
+| `*` | `/<provider>/v1/*` | Explicit provider-targeted routes (`/opencode/v1/...`, `/claude/v1/...`, `/cmdcode/v1/...`, `/gemini/v1/...`, `/codebuddy/v1/...`, `/chatgpt/v1/...`) |
 | `GET` | `/healthz` | Unauthenticated readiness probe returning provider & gateway health |
+
+Hosted web tools are optional and share one config block (`hub.search`): `enabled`, `order` (array of `gemini`, `brave`, `exa`, `tavily`), `brave_key`, `exa_key`, `tavily_key`, and `timeout_sec` (clamped to `3`-`120`, default `20`). The `gemini` backend reuses the Gemini cookie pool and is skipped while that pool is empty; `brave`, `exa`, and `tavily` each require their own API key. Keys are treated as secrets: `security.Redactor` scrubs them from logs, and `GET /api/hub/settings` only reports `enabled`, `order`, `timeout_sec`, and `has_brave_key` / `has_exa_key` / `has_tavily_key`.
 
 <details>
 <summary><code>GET /v1/models</code> and <code>POST /v1/chat/completions</code> examples</summary>
@@ -234,9 +309,10 @@ curl http://127.0.0.1:8080/v1/messages \
 
 ## Safe Live Migration & Side-by-Side Verification
 
-You can import configuration and database state from running `opencode2api` and `claude2api` directories into an isolated directory (`.\data-test\`) without stopping or mutating live production processes:
+You can import configuration and state from running `opencode2api`, `claude2api`, and `cmdcode2api` directories into an isolated directory (`.\data-test\`) without stopping or mutating live production processes:
 
 - **Online WAL SQLite Safety:** Importing Claude's `app.db` executes SQLite `VACUUM INTO` followed by `PRAGMA integrity_check`, cleanly snapshotting active WAL transactions without locking live writers.
+- **Command Code YAML & Usage Migration:** Importing `cmdcode2api` (`-import-cmdcode <path>` or `-import cmdcode=<path>`) reads `config.yaml` without mutating the source directory and atomically copies `usage.json` to `<data_dir>\cmdcode\usage.json`.
 - **Port Collision Guard:** `scripts\run-test-instance.ps1` refuses to bind production ports (`8080`, `8081`, `8789`) and starts an isolated instance on `127.0.0.1:18080`, `127.0.0.1:18081`, and `127.0.0.1:18789`.
 
 ```powershell
@@ -244,6 +320,7 @@ You can import configuration and database state from running `opencode2api` and 
 .\unified2api.exe -config .\data-test\config.json `
   -import-opencode C:\path\to\opencode2api-data `
   -import-claude C:\path\to\claude2api-data `
+  -import-cmdcode C:\path\to\cmdcode2api-data `
   -import-only
 
 # 2. Smoke-test side by side without affecting running services
@@ -251,6 +328,20 @@ powershell -ExecutionPolicy Bypass -File .\scripts\run-test-instance.ps1 -Config
 ```
 
 For production PM2 cutover after side-by-side verification and stopping legacy services, see [`ecosystem.config.example.js`](ecosystem.config.example.js).
+
+---
+
+## Update Channels & Release Workflow
+
+`unified2api` separates maintainer development updates from end-user production releases:
+
+- **Channel resolution precedence:** `-release-channel` / `UNIFIED2API_CHANNEL` > `hub.updates.channel` > link-time build stamp (`buildinfo.Channel`) with automatic maintainer workstation downgrade (`gh api user` matching the `release_repo` owner) > `dev`.
+- **Dev channel (`channel=dev`):** keeps the 6-provider upstream repository comparison (`GET /api/hub/updates`, `POST /api/hub/updates/check`). Self-update apply is disabled (`403`).
+- **Production channel (`channel=production`):** queries the latest official GitHub Release of `Thanhh2615/unified2api`, renders a dedicated release modal in the WebUI, and supports SHA-256 verified Windows self-update via `POST /api/hub/updates/apply` (HTTPS + `https://github.com/<repo>/releases/download/` initial URL prefix + `objects.githubusercontent.com` / `release-assets.githubusercontent.com` redirect allowlist, 200 MiB cap, atomic binary swap with `.old` rollback, automatic graceful shutdown + same-origin `GET /api/hub/healthz` polling under PM2/systemd/`UNIFIED2API_SUPERVISED=1`, or a manual-restart notice on standalone Windows runs). Docker and non-Windows runtimes receive manual update guidance.
+- **Stamped release builds:**
+  - Local Windows build: `powershell -File .\scripts\build.ps1 -Version v1.1.0 -Channel production`
+  - Docker image: `docker build --build-arg VERSION=v1.1.0 --build-arg CHANNEL=production .`
+  - Automated GitHub Releases: pushing a semver `vX.Y.Z` tag (or prerelease `vX.Y.Z-alpha.N` / `-beta.N` / `-rc.N`, automatically marked as a GitHub prerelease and excluded from `latest`) triggers [`.github/workflows/release.yml`](.github/workflows/release.yml), which verifies frontend/Go tests in a read-only build job, builds `unified2api-windows-amd64.exe` + `SHA256SUMS.txt`, and publishes the GitHub Release in an isolated publish job. **Pre-release blocker:** do not push public release tags / distribute public binaries until `internal/providers/cmdcode` (`cmdcode2api`) upstream licensing is resolved — see [`docs/PUBLISHING.md`](docs/PUBLISHING.md#8-publishing-a-new-release) and [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
 
 ---
 
@@ -264,5 +355,6 @@ For production PM2 cutover after side-by-side verification and stopping legacy s
 
 ## Licensing & Attributions
 
-- `unified2api` is published under the **MIT License** — see [`LICENSE`](LICENSE).
-- Third-party components and full upstream provenance — including **`opencode2api` (upstream GPL-3.0, modified & adapted 2026-12-08)**, **`claude2api` (MIT)**, and **`ai-route` (MIT)** — are documented transparently in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
+- `unified2api` (as a combined work incorporating adapted `opencode2api`) is licensed under the **GNU General Public License v3.0 (GPL-3.0)** — see [`LICENSE`](LICENSE). Separable original components and MIT-licensed upstream subcomponents (`claude2api`, `ai-route`, `gemini-web2api-go`, `codebuddy2api`, `chatgpt2api`) retain their compatible MIT notices where separable; combined distributions are governed by GPL-3.0.
+- **Exclusion & Pre-Release Blocker (`cmdcode2api`):** `internal/providers/cmdcode` is adapted from [`peach0x33a/cmdcode2api`](https://github.com/peach0x33a/cmdcode2api) (`v0.4.1`, commit `da1ed1d0e3afcf6b41ddd9e1bc0d1f245d304d02`), which has **no `LICENSE` file or declared SPDX license** (all rights reserved upstream). `internal/providers/cmdcode` is **explicitly excluded from the root GPL-3.0 license grant** and remains functional in source for private study only; **public binary redistribution is blocked** until explicit upstream permission is obtained or `internal/providers/cmdcode` is removed/reimplemented.
+- Full third-party notices and upstream provenance — including **`opencode2api` (GPL-3.0, modified & adapted 2026-12-08)**, **`claude2api` (MIT)**, **`ai-route` (MIT)**, **`cmdcode2api` (unlicensed / all rights reserved upstream, excluded from root GPL-3.0 grant)**, **`gemini-web2api-go` (MIT)**, **`codebuddy2api` ([`orangeboyChen/codebuddy2api`](https://github.com/orangeboyChen/codebuddy2api) & [`maiphucgiang/codebuddy2api`](https://github.com/maiphucgiang/codebuddy2api), MIT)**, and **`chatgpt2api` ([`basketikun/chatgpt2api`](https://github.com/basketikun/chatgpt2api), commit `4b99d6435bcad15217e8a4dc5e5764b9aa30b3d7`, MIT, text-only port)** — are documented transparently in [`THIRD_PARTY_LICENSES.md`](THIRD_PARTY_LICENSES.md).
