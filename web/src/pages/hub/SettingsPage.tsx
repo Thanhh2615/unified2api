@@ -1,20 +1,25 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
-import { FolderOpen, Plus, RefreshCw, Save, ShieldCheck, Trash2 } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
+import { FolderOpen, Plus, RefreshCw, RotateCw, Save, ShieldCheck, Trash2 } from "lucide-react";
 import { apiRequest } from "../../lib/api";
 import { formatDateTime } from "../../lib/format";
 import { useI18n } from "../../i18n";
 import { useToast } from "../../components/Toast";
 import { Badge } from "../../components/Badge";
+import { TunnelPublishPanel } from "../../components/TunnelPublishPanel";
 import type { HubSettingsView, RoutingRule, SessionInfo } from "../../types/hub";
 
 export function HubSettingsPage({
   session,
   onAccountUpdated,
+  onRequestRestart,
 }: {
   session: SessionInfo;
   onAccountUpdated: () => void;
+  onRequestRestart?: (reason?: string) => void;
 }) {
   const { t, locale } = useI18n();
+  const tRef = useRef(t);
+  tRef.current = t;
   const { pushToast } = useToast();
   const [settings, setSettings] = useState<HubSettingsView | null>(null);
   const [gatewayListen, setGatewayListen] = useState("");
@@ -26,6 +31,12 @@ export function HubSettingsPage({
   const [exposePrefixed, setExposePrefixed] = useState(false);
   const [rules, setRules] = useState<RoutingRule[]>([]);
   const [saving, setSaving] = useState(false);
+  const [searchEnabled, setSearchEnabled] = useState(false);
+  const [searchOrderText, setSearchOrderText] = useState("gemini, brave, exa, tavily");
+  const [searchTimeout, setSearchTimeout] = useState(20);
+  const [braveKey, setBraveKey] = useState("");
+  const [exaKey, setExaKey] = useState("");
+  const [tavilyKey, setTavilyKey] = useState("");
 
   const [currentPassword, setCurrentPassword] = useState("");
   const [newUsername, setNewUsername] = useState("");
@@ -42,6 +53,12 @@ export function HubSettingsPage({
     setCrossFailover(res.routing.cross_failover);
     setExposePrefixed(res.routing.expose_prefixed_models);
     setRules(res.routing.rules ?? []);
+    setSearchEnabled(res.search?.enabled ?? false);
+    setSearchOrderText((res.search?.order?.length ? res.search.order : ["gemini", "brave", "exa", "tavily"]).join(", "));
+    setSearchTimeout(res.search?.timeout_sec ?? 20);
+    setBraveKey("");
+    setExaKey("");
+    setTavilyKey("");
   };
 
   const load = useCallback(async () => {
@@ -50,9 +67,9 @@ export function HubSettingsPage({
       syncFromView(res);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
-      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+      pushToast(err instanceof Error ? err.message : tRef.current("status.error"), "bad");
     }
-  }, [pushToast, t]);
+  }, [pushToast]);
 
   useEffect(() => {
     void load();
@@ -79,6 +96,17 @@ export function HubSettingsPage({
             cross_failover: crossFailover,
             expose_prefixed_models: exposePrefixed,
           },
+          search: {
+            enabled: searchEnabled,
+            order: searchOrderText
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean),
+            timeout_sec: searchTimeout,
+            ...(braveKey.trim() ? { brave_key: braveKey.trim() } : {}),
+            ...(exaKey.trim() ? { exa_key: exaKey.trim() } : {}),
+            ...(tavilyKey.trim() ? { tavily_key: tavilyKey.trim() } : {}),
+          },
         }),
       });
       syncFromView(res);
@@ -98,6 +126,20 @@ export function HubSettingsPage({
       });
       syncFromView(res);
       pushToast(t("hub.settings.saved"), "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    }
+  };
+
+  const clearSearchKey = async (vendor: "brave" | "exa" | "tavily") => {
+    try {
+      const body = { search: { [`${vendor}_key`]: "" } };
+      const res = await apiRequest<HubSettingsView>("/api/hub/settings", {
+        method: "PUT",
+        body: JSON.stringify(body),
+      });
+      syncFromView(res);
+      pushToast(t("hub.settings.searchKeyCleared"), "ok");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
     }
@@ -136,16 +178,43 @@ export function HubSettingsPage({
 
   const mirrorEntries = Object.entries(settings?.effective?.mirrors ?? {}).filter(([, addr]) => Boolean(addr));
 
+  const hasUnsavedChanges = useMemo(() => {
+    if (!settings) return false;
+    return (
+      gatewayListen !== settings.gateway_listen ||
+      webuiListen !== settings.webui_listen ||
+      webuiEnabled !== settings.webui_enabled ||
+      defaultProvider !== settings.routing.default_provider ||
+      priorityText !== (settings.routing.priority ?? []).join(", ") ||
+      crossFailover !== settings.routing.cross_failover ||
+      exposePrefixed !== settings.routing.expose_prefixed_models ||
+      JSON.stringify(rules) !== JSON.stringify(settings.routing.rules ?? [])
+    );
+  }, [
+    crossFailover,
+    defaultProvider,
+    exposePrefixed,
+    gatewayListen,
+    priorityText,
+    rules,
+    settings,
+    webuiEnabled,
+    webuiListen,
+  ]);
+
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2.5">
       <form id="hub-settings-form" onSubmit={handleSave} className="hidden" />
 
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-          <h1 className="text-base font-semibold text-[var(--text-1)]">{t("hub.settings.title")}</h1>
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] leading-tight text-[var(--text-1)]">
+            {t("hub.settings.title")}
+          </h1>
           <p className="text-xs text-[var(--text-2)]">{t("hub.settings.subtitle")}</p>
         </div>
         <div className="flex items-center gap-2">
+          {hasUnsavedChanges && <Badge tone="warn">{t("common.unsaved")}</Badge>}
           <button
             type="button"
             onClick={() => void handleReload()}
@@ -167,8 +236,20 @@ export function HubSettingsPage({
       </div>
 
       {settings?.restart_required && (
-        <div className="shrink-0 rounded-[var(--r-md)] border border-[var(--warn)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn)]">
-          {t("hub.settings.restartNotice", settings.restart_fields.join(", "))}
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--warn-border)] bg-[var(--warn-bg)] px-3 py-2 text-xs text-[var(--warn)]">
+          <span>{t("hub.settings.restartNotice", settings.restart_fields.join(", "))}</span>
+          {onRequestRestart && (
+            <button
+              type="button"
+              onClick={() =>
+                onRequestRestart(t("hub.settings.restartNotice", settings.restart_fields.join(", ")))
+              }
+              className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--warn-border)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            >
+              <RotateCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>{t("hub.restart.btnShort")}</span>
+            </button>
+          )}
         </div>
       )}
 
@@ -247,6 +328,78 @@ export function HubSettingsPage({
                 )}
               </div>
             </div>
+          </section>
+
+          <TunnelPublishPanel
+            gatewayListen={settings?.effective?.gateway_listen ?? session.listeners.gateway_listen}
+            publicGatewayUrl={settings?.public_gateway_url ?? session.listeners.public_gateway_url ?? ""}
+            onPublicGatewayUrlSaved={(next) =>
+              setSettings((prev) => (prev ? { ...prev, public_gateway_url: next } : prev))
+            }
+          />
+
+          <section className="panel-surface p-3 space-y-2.5">
+            <h2 className="text-sm font-semibold text-[var(--text-1)]">{t("hub.settings.search")}</h2>
+            <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
+              <input
+                type="checkbox"
+                form="hub-settings-form"
+                className="u-checkbox"
+                checked={searchEnabled}
+                onChange={(e) => setSearchEnabled(e.target.checked)}
+              />
+              <span>{t("hub.settings.searchEnabled")}</span>
+            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+              <label className="space-y-1">
+                <span className="block text-xs text-[var(--text-2)]">{t("hub.settings.searchOrder")}</span>
+                <input
+                  type="text"
+                  form="hub-settings-form"
+                  value={searchOrderText}
+                  onChange={(e) => setSearchOrderText(e.target.value)}
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs"
+                />
+              </label>
+              <label className="space-y-1">
+                <span className="block text-xs text-[var(--text-2)]">{t("hub.settings.searchTimeout")}</span>
+                <input
+                  type="number"
+                  min={3}
+                  max={120}
+                  form="hub-settings-form"
+                  value={searchTimeout}
+                  onChange={(e) => setSearchTimeout(Number(e.target.value) || 0)}
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs tabular-nums"
+                />
+              </label>
+            </div>
+            {[
+              { vendor: "brave" as const, label: "Brave", value: braveKey, setValue: setBraveKey, stored: settings?.search?.has_brave_key },
+              { vendor: "exa" as const, label: "Exa", value: exaKey, setValue: setExaKey, stored: settings?.search?.has_exa_key },
+              { vendor: "tavily" as const, label: "Tavily", value: tavilyKey, setValue: setTavilyKey, stored: settings?.search?.has_tavily_key },
+            ].map((entry) => (
+              <div key={entry.vendor} className="flex items-center gap-1.5">
+                <input
+                  type="password"
+                  form="hub-settings-form"
+                  value={entry.value}
+                  onChange={(e) => entry.setValue(e.target.value)}
+                  placeholder={entry.stored ? t("hub.settings.searchKeyStored") : t("hub.settings.searchKeyEmpty")}
+                  aria-label={entry.label}
+                  className="flex-1 min-w-0 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs"
+                />
+                {entry.stored && (
+                  <button
+                    type="button"
+                    onClick={() => void clearSearchKey(entry.vendor)}
+                    className="rounded-[var(--r-md)] border border-[var(--border-2)] px-2 py-1 text-[11px] text-[var(--text-2)]"
+                  >
+                    {t("common.delete")}
+                  </button>
+                )}
+              </div>
+            ))}
           </section>
 
           <section className="panel-surface p-3 space-y-2.5">
@@ -332,7 +485,7 @@ export function HubSettingsPage({
                   form="hub-settings-form"
                   value={priorityText}
                   onChange={(e) => setPriorityText(e.target.value)}
-                  placeholder="claude, opencode"
+                  placeholder="claude, cmdcode, opencode"
                   className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs"
                 />
               </label>

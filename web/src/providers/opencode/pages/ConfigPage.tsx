@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { AlertTriangle, Copy, Eye, Info, RefreshCw, Save } from "lucide-react";
 import { opencodeApi } from "../api";
 import type {
@@ -6,30 +6,35 @@ import type {
   OpenCodeConfigView,
   OpenCodeRevealResponse,
   OpenCodeSecretInput,
+  OpenCodeSecretView,
 } from "../types";
 import {
   buildAnonymousBackoffPayload,
   isEmbeddedConfig,
   normalizePromptEnvironmentPayload,
+  persistSavedSecretRemoval,
+  toSecretInputs,
 } from "../helpers";
 import { OAuthPanel } from "../components/OAuthPanel";
 import type { WarpFormState } from "../components/ProxiesPanel";
 import { ConfigKeysProxiesSection, type KeyBucket } from "./ConfigKeysProxiesSection";
 import { ConfigRuntimeTabs } from "./ConfigRuntimeTabs";
 import { useI18n } from "../../../i18n";
+import { Badge } from "../../../components/Badge";
 import { CodeBlock } from "../../../components/CodeBlock";
-import { PromptModal } from "../../../components/ConfirmModal";
+import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
 import { Modal } from "../../../components/Modal";
 import { useToast } from "../../../components/Toast";
 import { copyText } from "../../../lib/format";
 
-type ConfigTab = "service" | "keys" | "proxies" | "upstream" | "performance";
+type ConfigTab = "service" | "connection" | "performance";
 
 export function OpenCodeConfigPage() {
   const { t } = useI18n();
   const { pushToast } = useToast();
 
   const [tab, setTab] = useState<ConfigTab>("service");
+  const pendingInvalidFieldRef = useRef<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null>(null);
   const [config, setConfig] = useState<OpenCodeConfigView | null>(null);
   const [loading, setLoading] = useState(true);
   const [mutating, setMutating] = useState(false);
@@ -49,11 +54,6 @@ export function OpenCodeConfigPage() {
   const [sessionTtl, setSessionTtl] = useState(1440);
 
   // Secret keys chips + drafts
-  const [removedKeys, setRemovedKeys] = useState<Record<KeyBucket, Set<string>>>({
-    server_keys: new Set(),
-    zen_keys: new Set(),
-    go_keys: new Set(),
-  });
   const [expandedKeys, setExpandedKeys] = useState<Record<KeyBucket, boolean>>({
     server_keys: false,
     zen_keys: false,
@@ -64,8 +64,14 @@ export function OpenCodeConfigPage() {
     zen_keys: "",
     go_keys: "",
   });
+  const [pendingKeyRemoval, setPendingKeyRemoval] = useState<{
+    bucket: KeyBucket;
+    item: OpenCodeSecretView;
+  } | null>(null);
 
   // Proxies & WARP
+  const [configResetNonce, setConfigResetNonce] = useState(0);
+  const [hasProxyDrafts, setHasProxyDrafts] = useState(false);
   const [proxyInputs, setProxyInputs] = useState<OpenCodeSecretInput[]>([]);
   const [proxyfile, setProxyfile] = useState("");
   const [proxyBindingsText, setProxyBindingsText] = useState("{}");
@@ -129,12 +135,9 @@ export function OpenCodeConfigPage() {
     setWebListen(cfg.webui?.listen ?? "");
     setSessionTtl(cfg.webui?.session_ttl_minutes ?? 1440);
 
-    setRemovedKeys({
-      server_keys: new Set(),
-      zen_keys: new Set(),
-      go_keys: new Set(),
-    });
     setNewKeysText({ server_keys: "", zen_keys: "", go_keys: "" });
+    setHasProxyDrafts(false);
+    setConfigResetNonce((n) => n + 1);
 
     setProxyfile(cfg.proxyfile ?? "");
     setProxyBindingsText(JSON.stringify(cfg.proxy_bindings ?? {}, null, 2));
@@ -206,10 +209,17 @@ export function OpenCodeConfigPage() {
     void loadConfig();
   }, [loadConfig]);
 
+  useEffect(() => {
+    if (tab !== "connection") return;
+    const field = pendingInvalidFieldRef.current;
+    if (!field) return;
+    pendingInvalidFieldRef.current = null;
+    field.focus();
+    field.reportValidity();
+  }, [tab]);
+
   const buildSecretInputs = (bucket: KeyBucket): OpenCodeSecretInput[] => {
-    const kept: OpenCodeSecretInput[] = (config?.[bucket] ?? [])
-      .filter((item) => !removedKeys[bucket].has(item.id))
-      .map((item) => ({ id: item.id }));
+    const kept = toSecretInputs(config?.[bucket]);
     const added: OpenCodeSecretInput[] = newKeysText[bucket]
       .split(/\r?\n/)
       .map((v) => v.trim())
@@ -402,27 +412,223 @@ export function OpenCodeConfigPage() {
     );
   };
 
-  const handleRemoveKeyChip = (bucket: KeyBucket, id: string) => {
-    setRemovedKeys((prev) => {
-      const next = new Set(prev[bucket]);
-      next.add(id);
-      return { ...prev, [bucket]: next };
-    });
+  const keyBucketLabel = (bucket: KeyBucket): string => {
+    if (bucket === "zen_keys") return t("oc.cfg.zenKeys");
+    if (bucket === "go_keys") return t("oc.cfg.goKeys");
+    return t("oc.cfg.serverKeys");
   };
+
+  const handleDeleteSavedProxies = useCallback(
+    async (ids: string[]): Promise<boolean> => {
+      if (ids.length === 0 || mutating) return false;
+      setMutating(true);
+      try {
+        const res = await persistSavedSecretRemoval({
+          bucket: "proxies",
+          removeIds: ids,
+          getConfig: () => opencodeApi.getConfig(),
+          putConfig: (payload) => opencodeApi.putConfig(payload),
+        });
+        if (!res) return false;
+        setConfig(res.config);
+        void opencodeApi.getDebugModels().catch(() => undefined);
+        if (res.result?.restart_required && res.result.restart_fields?.length) {
+          pushToast(
+            t("oc.cfg.savedRestart", res.result.restart_fields.join(", ")),
+            "info",
+          );
+        } else {
+          pushToast(t("oc.proxy.removed", ids.length), "ok");
+        }
+        return true;
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : String(err), "bad");
+        return false;
+      } finally {
+        setMutating(false);
+      }
+    },
+    [mutating, pushToast, t],
+  );
+
+  const handleConfirmRemoveKeyChip = async () => {
+    if (!pendingKeyRemoval || mutating) return;
+    const { bucket, item } = pendingKeyRemoval;
+    setMutating(true);
+    try {
+      const res = await persistSavedSecretRemoval({
+        bucket,
+        removeIds: [item.id],
+        getConfig: () => opencodeApi.getConfig(),
+        putConfig: (payload) => opencodeApi.putConfig(payload),
+      });
+      setPendingKeyRemoval(null);
+      if (!res) return;
+      setConfig(res.config);
+      void opencodeApi.getDebugModels().catch(() => undefined);
+      if (res.result?.restart_required && res.result.restart_fields?.length) {
+        pushToast(
+          t("oc.cfg.savedRestart", res.result.restart_fields.join(", ")),
+          "info",
+        );
+      } else {
+        pushToast(t("oc.cfg.keyRemoved", keyBucketLabel(bucket)), "ok");
+      }
+    } catch (err) {
+      setPendingKeyRemoval(null);
+      pushToast(err instanceof Error ? err.message : String(err), "bad");
+    } finally {
+      setMutating(false);
+    }
+  };
+
+  const hasUnsavedChanges = useMemo(() => {
+    if (!config) return false;
+    if (
+      hasProxyDrafts ||
+      newKeysText.server_keys.trim() !== "" ||
+      newKeysText.zen_keys.trim() !== "" ||
+      newKeysText.go_keys.trim() !== ""
+    ) {
+      return true;
+    }
+
+    const envObj = normalizePromptEnvironmentPayload(config.upstream?.prompt_environment);
+    const baselinePromptEnv = envObj ? JSON.stringify(envObj, null, 2) : "";
+    const backoff = config.models?.anonymous_backoff;
+
+    return (
+      (!embeddedMode &&
+        (listen !== (config.listen ?? "") ||
+          webEnabled !== Boolean(config.webui?.enabled) ||
+          webListen !== (config.webui?.listen ?? "") ||
+          sessionTtl !== (config.webui?.session_ttl_minutes ?? 1440))) ||
+      prefer !== (config.prefer ?? "go") ||
+      anonymous !== Boolean(config.anonymous) ||
+      keysDirect !== Boolean(config.keys_direct) ||
+      proxyfile !== (config.proxyfile ?? "") ||
+      proxyBindingsText !== JSON.stringify(config.proxy_bindings ?? {}, null, 2) ||
+      warp.enabled !== Boolean(config.warp?.enabled) ||
+      warp.proxy_fallback !== Boolean(config.warp?.proxy_fallback) ||
+      warp.pool_size !== (config.warp?.pool_size || 2) ||
+      warp.stack !== (config.warp?.stack || "ipv6") ||
+      warp.source_ipv6 !== (config.warp?.source_ipv6 ?? "") ||
+      upZen !== (config.upstream?.zen ?? "") ||
+      upGo !== (config.upstream?.go ?? "") ||
+      upAnon !== (config.upstream?.anonymous ?? "") ||
+      promptEnvText !== baselinePromptEnv ||
+      refreshSeconds !== (config.models?.refresh_seconds ?? 300) ||
+      stripFreeSuffix !== Boolean(config.models?.strip_free_suffix) ||
+      freeOnly !== Boolean(config.models?.free_only) ||
+      activeProbes !== Boolean(config.models?.active_probes) ||
+      backoffThreshold !== (backoff?.threshold ? String(backoff.threshold) : "") ||
+      backoffBaseHours !== (backoff?.base_hours ? String(backoff.base_hours) : "") ||
+      backoffMaxHours !== (backoff?.max_hours ? String(backoff.max_hours) : "") ||
+      protocolsText !== JSON.stringify(config.models?.protocols ?? {}, null, 2) ||
+      aliasesText !== JSON.stringify(config.models?.aliases ?? {}, null, 2) ||
+      retryMaxAttempts !== (config.retry?.max_attempts ?? 3) ||
+      retryTimeoutSeconds !== (config.retry?.timeout_seconds ?? 60) ||
+      streamResumeEnabled !== Boolean(config.retry?.stream_resume_enabled) ||
+      streamResumeMaxAttempts !== (config.retry?.stream_resume_max_attempts ?? 1) ||
+      streamResumeTimeout !== (config.retry?.stream_resume_timeout ?? 60) ||
+      maxIdleConns !== (config.performance?.max_idle_conns ?? 100) ||
+      maxIdleConnsPerHost !== (config.performance?.max_idle_conns_per_host ?? 20) ||
+      maxConnsPerHost !== (config.performance?.max_conns_per_host ?? 0) ||
+      idleConnTimeout !== (config.performance?.idle_conn_timeout_seconds ?? 90) ||
+      connectTimeout !== (config.performance?.connect_timeout_seconds ?? 15) ||
+      failureCooldown !== (config.performance?.failure_cooldown_seconds ?? 60) ||
+      attemptTimeout !== (config.performance?.attempt_timeout_seconds ?? 60) ||
+      firstEventTimeout !== (config.performance?.first_event_timeout_seconds ?? 0) ||
+      streamIdleTimeout !== (config.performance?.stream_idle_timeout_seconds ?? 0) ||
+      maxAnonymousExits !== (config.performance?.max_anonymous_exits ?? 0) ||
+      freeTierBlockSeconds !== (config.performance?.free_tier_block_seconds ?? 0) ||
+      reasoningEffort !== (config.reasoning?.effort ?? "") ||
+      reasoningByModelText !== JSON.stringify(config.reasoning?.effort_by_model ?? {}, null, 2) ||
+      logLevel !== (config.logging?.level ?? "info") ||
+      logRingSize !== (config.logging?.ring_size ?? 2000) ||
+      logFilePath !== (config.logging?.file_path ?? "") ||
+      dumpBodies !== Boolean(config.logging?.dump_request_bodies)
+    );
+  }, [
+    aliasesText,
+    anonymous,
+    attemptTimeout,
+    backoffBaseHours,
+    backoffMaxHours,
+    backoffThreshold,
+    config,
+    connectTimeout,
+    dumpBodies,
+    embeddedMode,
+    failureCooldown,
+    firstEventTimeout,
+    freeOnly,
+    freeTierBlockSeconds,
+    hasProxyDrafts,
+    idleConnTimeout,
+    keysDirect,
+    listen,
+    logFilePath,
+    logLevel,
+    logRingSize,
+    maxAnonymousExits,
+    maxConnsPerHost,
+    maxIdleConns,
+    maxIdleConnsPerHost,
+    newKeysText,
+    activeProbes,
+    prefer,
+    promptEnvText,
+    protocolsText,
+    proxyBindingsText,
+    proxyfile,
+    reasoningByModelText,
+    reasoningEffort,
+    refreshSeconds,
+    retryMaxAttempts,
+    retryTimeoutSeconds,
+    sessionTtl,
+    streamIdleTimeout,
+    streamResumeEnabled,
+    streamResumeMaxAttempts,
+    streamResumeTimeout,
+    stripFreeSuffix,
+    upAnon,
+    upGo,
+    upZen,
+    warp,
+    webEnabled,
+    webListen,
+  ]);
 
   const restartFields = config?.restart_required_fields ?? [];
   const configTabs: ReadonlyArray<{ id: ConfigTab; label: string }> = [
     { id: "service", label: t("oc.cfg.tab.service") },
-    { id: "keys", label: t("oc.cfg.tab.keys") },
-    { id: "proxies", label: t("oc.cfg.tab.proxies") },
-    { id: "upstream", label: t("oc.cfg.tab.upstream") },
-    { id: "performance", label: t("oc.cfg.tab.perfLog") },
+    { id: "connection", label: t("oc.cfg.tab.connection") },
+    { id: "performance", label: t("oc.cfg.tab.performance") },
   ];
 
   return (
     <>
       <form
         onSubmit={(e) => void handleSave(e)}
+        onInvalidCapture={(e) => {
+          const field = e.target;
+          if (
+            tab === "connection" ||
+            !(
+              field instanceof HTMLInputElement ||
+              field instanceof HTMLSelectElement ||
+              field instanceof HTMLTextAreaElement
+            ) ||
+            !field.closest("#oc-config-proxies")
+          ) {
+            return;
+          }
+          e.preventDefault();
+          pendingInvalidFieldRef.current = field;
+          setTab("connection");
+        }}
         className="lg:h-full lg:min-h-0 flex-1 flex flex-col gap-2.5"
       >
       {/* Restart Required Banner */}
@@ -443,13 +649,15 @@ export function OpenCodeConfigPage() {
         </div>
       )}
 
-      {/* Sub-tabs (MUST remain first .inline-flex inside form; index 2 = proxies) + Actions */}
+      {/* Configuration groups and shared actions */}
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
         <div className="inline-flex flex-wrap rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5">
           {configTabs.map((item) => (
             <button
               key={item.id}
+              id={`oc-config-${item.id}`}
               type="button"
+              aria-pressed={tab === item.id}
               onClick={() => setTab(item.id)}
               className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
                 tab === item.id
@@ -486,6 +694,8 @@ export function OpenCodeConfigPage() {
             <span>{t("oc.cfg.revealBtn")}</span>
           </button>
 
+          {hasUnsavedChanges && <Badge tone="warn">{t("oc.cfg.unsaved")}</Badge>}
+
           <button
             type="submit"
             disabled={mutating || loading || !config}
@@ -497,9 +707,9 @@ export function OpenCodeConfigPage() {
         </div>
       </div>
 
-      {/* Tab 1: Service & OAuth */}
+      <div className="flex-1 min-h-0 lg:overflow-y-auto flex flex-col gap-2.5 pr-0.5">
       {tab === "service" && (
-        <div className="flex-1 min-h-0 lg:overflow-y-auto pr-0.5 flex flex-col gap-2.5">
+        <div className="flex shrink-0 flex-col gap-2.5">
           {embeddedMode && (
             <div className="panel-subtle shrink-0 flex items-center gap-2 px-3 py-2 text-xs text-[var(--text-2)]">
               <Info className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" strokeWidth={1.75} />
@@ -631,15 +841,15 @@ export function OpenCodeConfigPage() {
       )}
 
       <ConfigKeysProxiesSection
-        showKeys={tab === "keys"}
-        showProxies={tab === "proxies"}
+        showKeys={tab === "service"}
+        showProxies={tab === "connection"}
         embeddedMode={embeddedMode}
         mutating={mutating}
         config={config}
-        removedKeys={removedKeys}
+        resetNonce={configResetNonce}
         expandedKeys={expandedKeys}
         newKeysText={newKeysText}
-        onRemoveKeyChip={handleRemoveKeyChip}
+        onRequestRemoveKeyChip={(bucket, item) => setPendingKeyRemoval({ bucket, item })}
         onToggleExpand={(bucket) =>
           setExpandedKeys((p) => ({ ...p, [bucket]: !p[bucket] }))
         }
@@ -653,11 +863,13 @@ export function OpenCodeConfigPage() {
         onProxyBindingsChange={setProxyBindingsText}
         onWarpChange={setWarp}
         onProxyInputsChange={setProxyInputs}
+        onDeleteSavedProxies={handleDeleteSavedProxies}
+        onProxyDraftDirtyChange={setHasProxyDrafts}
       />
 
-      {(tab === "upstream" || tab === "performance") && (
+      {tab !== "service" && (
         <ConfigRuntimeTabs
-          tab={tab}
+          tab={tab === "connection" ? "upstream" : "performance"}
           mutating={mutating}
           upZen={upZen}
           setUpZen={setUpZen}
@@ -731,6 +943,7 @@ export function OpenCodeConfigPage() {
           setDumpBodies={setDumpBodies}
         />
       )}
+      </div>
     </form>
 
       {/* Reveal Password PromptModal */}
@@ -806,6 +1019,26 @@ export function OpenCodeConfigPage() {
           />
         </div>
       </Modal>
+
+      <ConfirmModal
+        open={pendingKeyRemoval !== null}
+        title={t("oc.cfg.removeKeyTitle")}
+        message={
+          pendingKeyRemoval
+            ? t(
+                "oc.cfg.removeKeyConfirm",
+                pendingKeyRemoval.item.display,
+                keyBucketLabel(pendingKeyRemoval.bucket),
+              )
+            : ""
+        }
+        confirmLabel={t("oc.common.remove")}
+        cancelLabel={t("oc.common.cancel")}
+        danger
+        busy={mutating}
+        onCancel={() => setPendingKeyRemoval(null)}
+        onConfirm={() => void handleConfirmRemoveKeyChip()}
+      />
     </>
   );
 }

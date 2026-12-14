@@ -7,7 +7,13 @@ import { Badge } from "../../components/Badge";
 import { CodeBlock } from "../../components/CodeBlock";
 import { MarkdownView } from "../../components/MarkdownView";
 import type { PlaygroundResponse, ProviderSummary } from "../../types/hub";
-import { isPlaygroundEndpoint, ThinkingPanel, type PlaygroundEndpoint } from "./PlaygroundChatPanel";
+import type { PlaygroundToolCall } from "../../lib/api";
+import {
+  isPlaygroundEndpoint,
+  ThinkingPanel,
+  ToolCallsPanel,
+  type PlaygroundEndpoint,
+} from "./PlaygroundChatPanel";
 
 function buildCurlCommand({
   origin,
@@ -125,7 +131,7 @@ export function PlaygroundSinglePanel({
   singleStreamText: string;
   singleStreamReasoning: string;
   singleRawEvents: readonly unknown[];
-  singleExtracted: { text: string; reasoning: string };
+  singleExtracted: { text: string; reasoning: string; toolCalls?: PlaygroundToolCall[] };
   showRaw: boolean;
   onToggleShowRaw: () => void;
   copiedId: string;
@@ -152,8 +158,11 @@ export function PlaygroundSinglePanel({
   );
 
   return (
-    <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-      <form onSubmit={onRunSingle} className="panel-surface p-3 flex flex-col gap-2.5 lg:overflow-y-auto">
+    <div className="flex-1 min-h-0 min-w-0 grid grid-cols-1 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] gap-2.5">
+      <form
+        onSubmit={onRunSingle}
+        className="panel-surface min-w-0 min-h-0 p-3 flex flex-col gap-2.5 lg:overflow-y-auto"
+      >
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
           <label className="space-y-1">
             <span className="block text-xs font-medium text-[var(--text-2)]">{t("hub.play.provider")}</span>
@@ -190,11 +199,13 @@ export function PlaygroundSinglePanel({
         <div className="space-y-1">
           <span className="block text-xs font-medium text-[var(--text-2)]">{t("hub.play.model")}</span>
           <SearchableSelect
+            variant="model"
             value={model}
             options={modelOptions}
             onChange={onModelChange}
             placeholder={t("hub.play.model")}
             searchPlaceholder={t("common.search")}
+            ariaLabel={t("hub.play.model")}
           />
         </div>
 
@@ -219,8 +230,8 @@ export function PlaygroundSinglePanel({
           />
         </label>
 
-        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-end">
-          <label className="space-y-1">
+        <div className="grid grid-cols-1 sm:grid-cols-[1fr_1fr_auto] gap-2.5 items-end">
+          <label className="space-y-1 min-w-0">
             <span className="block text-xs font-medium text-[var(--text-2)]">{t("hub.play.temperature")}</span>
             <input
               type="number"
@@ -230,11 +241,11 @@ export function PlaygroundSinglePanel({
               value={temperatureText}
               placeholder={t("hub.play.temperaturePlaceholder")}
               onChange={(e) => onTemperatureChange(e.target.value)}
-              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs tabular-nums"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs tabular-nums"
             />
           </label>
 
-          <label className="space-y-1">
+          <label className="space-y-1 min-w-0">
             <span className="block text-xs font-medium text-[var(--text-2)]">{t("hub.play.maxTokens")}</span>
             <input
               type="number"
@@ -242,11 +253,11 @@ export function PlaygroundSinglePanel({
               max={32768}
               value={maxTokens}
               onChange={(e) => onMaxTokensChange(Number(e.target.value) || 1024)}
-              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs tabular-nums"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs tabular-nums"
             />
           </label>
 
-          <label className="inline-flex h-8 items-center gap-2 text-xs text-[var(--text-1)] cursor-pointer">
+          <label className="inline-flex h-8 items-center gap-2 whitespace-nowrap px-1 text-xs text-[var(--text-1)] cursor-pointer">
             <input
               type="checkbox"
               className="u-checkbox"
@@ -257,7 +268,7 @@ export function PlaygroundSinglePanel({
           </label>
         </div>
 
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-[var(--border-1)]">
+        <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[var(--border-1)]">
           <button
             type="button"
             onClick={() => onCopyValue("single-curl", singleCurl)}
@@ -294,39 +305,48 @@ export function PlaygroundSinglePanel({
         </div>
       </form>
 
-      <div className="panel-surface p-3 flex flex-col gap-2 min-h-0 overflow-hidden">
-        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] pb-2">
-          <span className="text-sm font-semibold text-[var(--text-1)]">{t("hub.play.response")}</span>
-          <div className="flex flex-wrap items-center gap-2">
-            {singleResult && (
-              <>
-                <Badge tone={singleResult.ok ? "ok" : "bad"}>
-                  {t("hub.play.httpStatus")}: {singleResult.http_status}
-                </Badge>
-                <Badge tone="accent">
-                  {t("hub.play.routedTo")}: {singleResult.routed_provider || "—"}
-                </Badge>
-                {singleResult.request_id && (
-                  <span className="font-mono text-xs text-[var(--text-3)]">
-                    {singleResult.request_id}
-                  </span>
-                )}
-                <span className="font-mono text-xs text-[var(--text-2)] tabular-nums">
-                  {formatDurationMs(singleResult.duration_ms)}
-                </span>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={onToggleShowRaw}
-              className="rounded-[var(--r-sm)] border border-[var(--border-1)] px-2.5 py-1 text-xs font-medium text-[var(--text-2)] hover:text-[var(--text-1)]"
-            >
-              {showRaw ? t("hub.play.renderedView") : t("hub.play.rawJson")}
-            </button>
-          </div>
+      <div className="panel-surface min-w-0 p-3 flex flex-col gap-2 min-h-0 overflow-hidden">
+        <div className="shrink-0 flex items-center justify-between gap-2 border-b border-[var(--border-1)] pb-2 min-w-0">
+          <span className="text-sm font-semibold text-[var(--text-1)] truncate">{t("hub.play.response")}</span>
+          <button
+            type="button"
+            onClick={onToggleShowRaw}
+            className={`shrink-0 rounded-[var(--r-sm)] border px-2.5 py-1 text-xs font-medium transition-colors ${
+              showRaw
+                ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                : "border-[var(--border-1)] text-[var(--text-2)] hover:text-[var(--text-1)]"
+            }`}
+          >
+            {showRaw ? t("hub.play.renderedView") : t("hub.play.rawJson")}
+          </button>
         </div>
 
-        {!singleResult && singleStreamText === "" && singleStreamReasoning === "" ? (
+        {singleResult && (
+          <div className="shrink-0 flex flex-wrap items-center gap-x-2 gap-y-1 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] px-2.5 py-1.5 min-w-0">
+            <Badge tone={singleResult.ok ? "ok" : "bad"}>
+              {t("hub.play.httpStatus")}: {singleResult.http_status}
+            </Badge>
+            <Badge tone="accent">
+              {t("hub.play.routedTo")}: {singleResult.routed_provider || "—"}
+            </Badge>
+            <span className="font-mono text-xs text-[var(--text-2)] tabular-nums shrink-0">
+              {formatDurationMs(singleResult.duration_ms)}
+            </span>
+            {singleResult.request_id && (
+              <span
+                title={singleResult.request_id}
+                className="min-w-0 max-w-[220px] truncate font-mono text-[11px] text-[var(--text-3)]"
+              >
+                {singleResult.request_id}
+              </span>
+            )}
+          </div>
+        )}
+
+        {!singleResult &&
+        singleStreamText === "" &&
+        singleStreamReasoning === "" &&
+        !(singleExtracted.toolCalls?.length) ? (
           <div className="flex-1 flex items-center justify-center py-8 text-xs text-[var(--text-3)]">
             {t("common.noData")}
           </div>
@@ -345,9 +365,12 @@ export function PlaygroundSinglePanel({
                 defaultOpen={runningSingle && singleExtracted.text === ""}
               />
             )}
+            {(singleExtracted.toolCalls?.length ?? 0) > 0 && (
+              <ToolCallsPanel toolCalls={singleExtracted.toolCalls} />
+            )}
             {singleExtracted.text ? (
               <MarkdownView content={singleExtracted.text} />
-            ) : !singleExtracted.reasoning ? (
+            ) : !singleExtracted.reasoning && !(singleExtracted.toolCalls?.length) ? (
               <span className="text-xs text-[var(--text-3)]">{t("common.noData")}</span>
             ) : null}
           </div>

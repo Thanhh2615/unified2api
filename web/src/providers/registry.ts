@@ -1,17 +1,22 @@
 import type { ComponentType, LazyExoticComponent } from "react";
 import type { ProviderSummary } from "../types/hub";
 
+export interface ProviderTabProps {
+  onRequestRestart?: (reason?: string) => void;
+  embedded?: boolean;
+}
+
 export interface ProviderTabDef {
   readonly id: string;
   readonly labelKey: string;
-  readonly icon: ComponentType<{ className?: string }>;
-  readonly component: LazyExoticComponent<ComponentType> | ComponentType;
+  readonly icon: ComponentType<{ className?: string; strokeWidth?: number | string }>;
+  readonly component: LazyExoticComponent<ComponentType<ProviderTabProps>> | ComponentType<ProviderTabProps>;
 }
 
 export interface ProviderModule {
   readonly id: string;
   readonly name: string;
-  readonly icon: ComponentType<{ className?: string }>;
+  readonly icon: ComponentType<{ className?: string; strokeWidth?: number | string }>;
   readonly defaultTab: string;
   readonly tabs: readonly ProviderTabDef[];
   readonly i18n: {
@@ -19,6 +24,12 @@ export interface ProviderModule {
     readonly en: Record<string, string>;
   };
   readonly OverviewCard?: ComponentType<{ status: ProviderSummary; onNavigate: (tab: string) => void }>;
+  readonly group?: "free_mirror";
+  readonly defaultCollapsed?: boolean;
+  readonly shortCode?: string;
+  readonly getKeyUrl?: string;
+  readonly docsUrl?: string;
+  readonly rateLimitSummary?: string;
 }
 
 const modules: ProviderModule[] = [];

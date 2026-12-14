@@ -1,0 +1,1831 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  AlertTriangle,
+  Check,
+  Copy,
+  Download,
+  ExternalLink,
+  KeyRound,
+  Link2,
+  Plug,
+  Plus,
+  RefreshCw,
+  ScanSearch,
+  Search,
+  Shield,
+  Trash2,
+  Unlink,
+  Upload,
+} from "lucide-react";
+import { Badge } from "../../../components/Badge";
+import { StatusBar } from "../../../components/StatusIndicator";
+import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
+import { Modal } from "../../../components/Modal";
+import { useToast } from "../../../components/Toast";
+import { copyText, formatNumber, formatPercent, isMaskedProxyUrl, normalizeProxyMatchUrl } from "../../../lib/format";
+import { isFreeMirrorProviderId } from "../../../lib/routing";
+import { claudeApi } from "../../claude/api";
+import type { ClaudeAccount } from "../../claude/types";
+import {
+  checkGeminiCookie,
+  deleteGeminiCookie,
+  listGeminiCookies,
+  listGeminiProxies,
+  rotateGeminiCookie,
+  updateGeminiCookie,
+} from "../../gemini/api";
+import type { GeminiCookieAccount, GeminiProxyItem } from "../../gemini/types";
+import { codebuddyApi } from "../../codebuddy/api";
+import type { CodeBuddyAccount, CodeBuddyRegion } from "../../codebuddy/types";
+import { summarizeCodeBuddyQuota } from "../../codebuddy/helpers";
+import { CodeBuddyAccountModals } from "../../codebuddy/components/CodeBuddyAccountModals";
+import { chatgptApi } from "../../chatgpt/api";
+import type { ChatGPTAccount } from "../../chatgpt/types";
+import { formatChatGPTPlanLabel } from "../../chatgpt/helpers";
+import { ChatGPTAccountModals } from "../../chatgpt/components/ChatGPTAccountModals";
+import { createFreeKitApi, hubBridgeApi, hubPoolApi } from "./api";
+import { BrowserBridgeModal, type BridgeModalTab } from "./BrowserBridgeModal";
+import { BulkActionBar } from "./BulkActionBar";
+import { CloudflareDetectModal } from "./CloudflareDetectModal";
+import { GeminiAccountImportModal } from "./GeminiAccountImportModal";
+import {
+  FREE_PROVIDER_IDS,
+  formatCooldownCountdown,
+  formatPortalHost,
+  getFreeProviderMeta,
+  isFreeProviderId,
+  isPerAccountProxyProviderId,
+  navigateFreeRoute,
+  useActiveFreeProvider,
+} from "./helpers";
+import { useFreeKitI18n } from "./i18n";
+import { ImportKeysModal } from "./ImportKeysModal";
+import { KeyDetailPane, type GeminiAccountPatch, type UnifiedKeyItem } from "./KeyDetailPane";
+import { OAuthPKCEModal } from "./OAuthPKCEModal";
+import { ProxyAssignModal, accountSelectionKey } from "./ProxyAssignModal";
+import type { ProxyAssignAccountItem } from "./proxyAssign";
+import {
+  freekitStatusTone,
+  getFreeKitStatusKey,
+  getProviderMark,
+  ProviderTabBar,
+  type ProviderTabSelection,
+} from "./ProviderTabBar";
+import type {
+  FreeKitKeyPatch,
+  FreeKitKeyTestResult,
+  FreeKitKeyView,
+  FreeMirrorProviderId,
+  FreeProviderId,
+  ProxyAssignMode,
+  SharedProxyProfile,
+} from "./types";
+
+function formatFreeKeyUsage(k: FreeKitKeyView, locale: string): string {
+  if (k.daily_used !== undefined && k.daily_limit !== undefined && k.daily_limit > 0) {
+    return `${formatNumber(k.daily_used, locale)} / ${formatNumber(k.daily_limit, locale)}`;
+  }
+  if (k.rpm_used !== undefined && k.rpm_limit !== undefined && k.rpm_limit > 0) {
+    return `${formatNumber(k.rpm_used, locale)} / ${formatNumber(k.rpm_limit, locale)} RPM`;
+  }
+  if (k.active_slots !== undefined && k.max_concurrency !== undefined && k.max_concurrency > 0) {
+    return `${formatNumber(k.active_slots, locale)} / ${formatNumber(k.max_concurrency, locale)} slots`;
+  }
+  if (k.tier_info) return k.tier_info;
+  return `${formatNumber(k.requests ?? 0, locale)} req`;
+}
+
+function buildClaudeKeyItem(
+  acc: ClaudeAccount,
+  locale: string,
+  t: (k: string, ...args: Array<string | number>) => string,
+): UnifiedKeyItem {
+  const w5h = acc.usage?.windows?.["5h"];
+  const w7d = acc.usage?.windows?.["7d"];
+  const usageText =
+    w5h || w7d
+      ? `5h ${w5h ? formatPercent(w5h.utilization) : "—"} · 7d ${w7d ? formatPercent(w7d.utilization) : "—"}`
+      : t("claude.accounts.modelsCount", formatNumber((acc.models ?? []).length, locale));
+  const resetTs = w5h?.resets_at ? new Date(w5h.resets_at * 1000).toISOString() : undefined;
+  return {
+    uid: `claude:${acc.email}`,
+    providerId: "claude",
+    id: acc.email,
+    name: acc.email,
+    masked: acc.org_uuid ? `${acc.org_uuid.slice(0, 12)}…` : "sessionKey",
+    group: acc.subscription_plan || "claude",
+    status: acc.status === "active" ? "ok" : acc.status === "expired" ? "invalid" : acc.status || "unknown",
+    usageText,
+    cooldownUntil: resetTs,
+    claudeAccount: acc,
+  };
+}
+
+function buildGeminiKeyItem(acc: GeminiCookieAccount, locale: string): UnifiedKeyItem {
+  return {
+    uid: `gemini:${acc.id}`,
+    providerId: "gemini",
+    id: String(acc.id),
+    name: acc.label,
+    masked: acc.sapisid_tail ? `…${acc.sapisid_tail}` : "web session",
+    group: acc.proxy_name || "gemini",
+    status:
+      acc.status === "disabled"
+        ? "disabled"
+        : acc.health === "ok"
+          ? "ok"
+          : acc.health === "dead"
+            ? "error"
+            : "pending",
+    usageText: `${formatNumber(acc.cookie_count, locale)} cookies`,
+    geminiAccount: acc,
+  };
+}
+
+function buildCodeBuddyKeyItem(acc: CodeBuddyAccount, locale: string): UnifiedKeyItem {
+  const quota = summarizeCodeBuddyQuota(acc.quota);
+  const usageText = quota.hasData
+    ? quota.total > 0
+      ? `${formatNumber(quota.remaining, locale)}/${formatNumber(quota.total, locale)}`
+      : `${quota.pct}%`
+    : `${formatNumber(acc.total_requests, locale)} req`;
+  return {
+    uid: `codebuddy:${acc.id}`,
+    providerId: "codebuddy",
+    id: acc.id,
+    name: acc.name || acc.email || acc.id,
+    masked: acc.credential_masked,
+    group: `${acc.region === "cn" ? "CN" : "INTL"}${acc.quota?.plan ? ` · ${acc.quota.plan}` : ""}`,
+    status: !acc.enabled ? "disabled" : acc.status === "active" ? "ok" : acc.status || "unknown",
+    usageText,
+    cooldownUntil: acc.cooldown_until,
+    codebuddyAccount: acc,
+  };
+}
+
+function buildChatGPTKeyItem(acc: ChatGPTAccount, locale: string): UnifiedKeyItem {
+  const st = acc.status.toLowerCase();
+  return {
+    uid: `chatgpt:${acc.id}`,
+    providerId: "chatgpt",
+    id: acc.id,
+    name: acc.email || acc.name || acc.id,
+    masked: acc.token_masked,
+    group: formatChatGPTPlanLabel(acc.plan),
+    status: !acc.enabled ? "disabled" : st === "active" ? "ok" : st,
+    usageText: `${formatNumber(acc.total_requests, locale)} req`,
+    chatgptAccount: acc,
+  };
+}
+
+function buildFreeKeyItem(providerId: FreeMirrorProviderId, k: FreeKitKeyView, locale: string): UnifiedKeyItem {
+  return {
+    uid: `${providerId}:${k.id}`,
+    providerId,
+    id: k.id,
+    name: k.name || k.id,
+    masked: k.masked_key,
+    group: k.quota_group || k.account_id || `key:${k.name || k.id}`,
+    status: !k.enabled ? "disabled" : k.status || "ok",
+    usageText: formatFreeKeyUsage(k, locale),
+    cooldownUntil: k.cooldown_until,
+    cooldownSec: k.cooldown_remaining_sec,
+    freeKey: k,
+  };
+}
+
+export function UnifiedKeysPage({
+  initialProvider,
+  onNavigate,
+}: {
+  initialProvider?: string;
+  onNavigate?: (section: string, tab: string, query?: Record<string, string | undefined>) => void;
+}) {
+  const { t, locale } = useFreeKitI18n();
+  const { pushToast } = useToast();
+
+  const [activeProvider, setActiveProvider] = useActiveFreeProvider(initialProvider);
+  const [tabSelection, setTabSelection] = useState<ProviderTabSelection>(() =>
+    initialProvider && isFreeMirrorProviderId(initialProvider)
+      ? (initialProvider as FreeMirrorProviderId)
+      : "all",
+  );
+
+  useEffect(() => {
+    if (initialProvider && isFreeMirrorProviderId(initialProvider)) {
+      const pid = initialProvider as FreeMirrorProviderId;
+      setTabSelection(pid);
+      setActiveProvider(pid);
+    }
+    if (typeof window !== "undefined") {
+      const hashQuery = window.location.hash.split("?")[1] ?? "";
+      const params = new URLSearchParams(hashQuery);
+      if (params.get("oauth") === "1" && (initialProvider === "openrouter" || params.get("provider") === "openrouter")) {
+        setTabSelection("openrouter");
+        setActiveProvider("openrouter");
+        setOauthOpen(true);
+      }
+    }
+  }, [initialProvider, setActiveProvider]);
+
+  const [keysByProvider, setKeysByProvider] = useState<Partial<Record<string, FreeKitKeyView[]>>>({});
+  const [claudeAccounts, setClaudeAccounts] = useState<ClaudeAccount[]>([]);
+  const [geminiAccounts, setGeminiAccounts] = useState<GeminiCookieAccount[]>([]);
+  const [geminiProxies, setGeminiProxies] = useState<GeminiProxyItem[]>([]);
+  const [codebuddyAccounts, setCodebuddyAccounts] = useState<CodeBuddyAccount[]>([]);
+  const [chatgptAccounts, setChatgptAccounts] = useState<ChatGPTAccount[]>([]);
+  const [proxies, setProxies] = useState<SharedProxyProfile[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [search, setSearch] = useState("");
+  const [selectedUid, setSelectedUid] = useState("");
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const [busyAction, setBusyAction] = useState("");
+  const [testingAll, setTestingAll] = useState(false);
+  const [testResults, setTestResults] = useState<Record<string, FreeKitKeyTestResult>>({});
+
+  const [importOpen, setImportOpen] = useState(false);
+  const [geminiImportOpen, setGeminiImportOpen] = useState(false);
+  const [oauthOpen, setOauthOpen] = useState(false);
+  const [cfDetectOpen, setCfDetectOpen] = useState(false);
+  const [cbOauthOpen, setCbOauthOpen] = useState(false);
+  const [cbAddOpen, setCbAddOpen] = useState(false);
+  const [cbImportOpen, setCbImportOpen] = useState(false);
+  const [cgOauthOpen, setCgOauthOpen] = useState(false);
+  const [cgImportOpen, setCgImportOpen] = useState(false);
+  const [cgSourcesOpen, setCgSourcesOpen] = useState(false);
+  const [bridgePaired, setBridgePaired] = useState(false);
+  const [bridgeModal, setBridgeModal] = useState<{ open: boolean; tab: BridgeModalTab }>({
+    open: false,
+    tab: "extension",
+  });
+  const [revealTarget, setRevealTarget] = useState<UnifiedKeyItem | null>(null);
+  const [revealing, setRevealing] = useState(false);
+  const [revealedSecret, setRevealedSecret] = useState<{ label: string; secret: string } | null>(null);
+  const [exportOpen, setExportOpen] = useState(false);
+  const [exporting, setExporting] = useState(false);
+  const [deleteTarget, setDeleteTarget] = useState<UnifiedKeyItem | null>(null);
+  const [deleteInvalidOpen, setDeleteInvalidOpen] = useState(false);
+  const [selection, setSelection] = useState<{ tab: ProviderTabSelection; uids: string[] }>({
+    tab: tabSelection,
+    uids: [],
+  });
+  const checkedUids = selection.tab === tabSelection ? selection.uids : [];
+  const setCheckedUids = (update: string[] | ((previous: string[]) => string[])) => {
+    setSelection((previous) => {
+      const current = previous.tab === tabSelection ? previous.uids : [];
+      return { tab: tabSelection, uids: typeof update === "function" ? update(current) : update };
+    });
+  };
+  const [bulkAssignModal, setBulkAssignModal] = useState<{
+    open: boolean;
+    initialMode: ProxyAssignMode;
+  }>({ open: false, initialMode: "one_to_one" });
+
+  const load = useCallback(
+    async (signal?: AbortSignal) => {
+      setLoading(true);
+      setLoadError("");
+      try {
+        const results = await Promise.allSettled([
+          claudeApi.listAccounts(),
+          listGeminiCookies(),
+          listGeminiProxies(),
+          codebuddyApi.listAccounts(signal),
+          chatgptApi.listAccounts(),
+          hubPoolApi.getProxies(signal),
+          hubBridgeApi.getStatus(signal),
+          ...FREE_PROVIDER_IDS.map((pid) => createFreeKitApi(pid).listKeys(signal)),
+        ]);
+
+        if (signal?.aborted) return;
+
+        const [
+          claudeRes,
+          geminiRes,
+          geminiProxiesRes,
+          codebuddyRes,
+          chatgptRes,
+          proxiesRes,
+          bridgeRes,
+          ...freeResults
+        ] = results;
+        const sources = [
+          "Claude", "Gemini", "Gemini proxies", "CodeBuddy", "ChatGPT", "Proxies", "Bridge", ...FREE_PROVIDER_IDS,
+        ];
+        const errors = results.flatMap((result, index) => {
+          if (result.status === "fulfilled") return [];
+          const reason: unknown = result.reason;
+          return [`${sources[index] ?? t("status.error")}: ${reason instanceof Error ? reason.message : t("status.error")}`];
+        });
+        if (errors.length) setLoadError(errors.join("; "));
+
+        if (claudeRes.status === "fulfilled") {
+          setClaudeAccounts(claudeRes.value.accounts ?? []);
+        }
+        if (geminiRes.status === "fulfilled") {
+          setGeminiAccounts(geminiRes.value.items ?? []);
+        }
+        if (geminiProxiesRes.status === "fulfilled") {
+          setGeminiProxies(geminiProxiesRes.value.items ?? []);
+        }
+        if (codebuddyRes.status === "fulfilled") {
+          setCodebuddyAccounts(codebuddyRes.value.accounts ?? []);
+        }
+        if (chatgptRes.status === "fulfilled") {
+          setChatgptAccounts(chatgptRes.value.accounts ?? []);
+        }
+        if (proxiesRes.status === "fulfilled") {
+          setProxies(proxiesRes.value);
+        }
+        if (bridgeRes.status === "fulfilled") {
+          setBridgePaired(Boolean(bridgeRes.value.paired));
+        }
+
+        const nextKeys: Partial<Record<string, FreeKitKeyView[]>> = {};
+        FREE_PROVIDER_IDS.forEach((pid, idx) => {
+          const item = freeResults[idx];
+          if (item && item.status === "fulfilled") {
+            nextKeys[pid] = item.value;
+          }
+        });
+        setKeysByProvider((previous) => ({ ...previous, ...nextKeys }));
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        const msg = err instanceof Error ? err.message : t("status.error");
+        setLoadError(msg);
+        pushToast(msg, "bad");
+      } finally {
+        if (!signal?.aborted) setLoading(false);
+      }
+    },
+    [pushToast, t],
+  );
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void load(controller.signal);
+    return () => controller.abort();
+  }, [load]);
+
+  // Refresh key list when returning from the Extension Popup or a portal tab.
+  useEffect(() => {
+    let lastFocusRefresh = Date.now();
+    const onFocus = () => {
+      if (Date.now() - lastFocusRefresh < 3000) return;
+      lastFocusRefresh = Date.now();
+      void load();
+    };
+    window.addEventListener("focus", onFocus);
+    return () => window.removeEventListener("focus", onFocus);
+  }, [load]);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      if (!document.hidden) setNowMs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const allItems = useMemo<UnifiedKeyItem[]>(() => {
+    const list: UnifiedKeyItem[] = [];
+    for (const acc of claudeAccounts) {
+      list.push(buildClaudeKeyItem(acc, locale, t));
+    }
+    for (const acc of geminiAccounts) {
+      list.push(buildGeminiKeyItem(acc, locale));
+    }
+    for (const acc of codebuddyAccounts) {
+      list.push(buildCodeBuddyKeyItem(acc, locale));
+    }
+    for (const acc of chatgptAccounts) {
+      list.push(buildChatGPTKeyItem(acc, locale));
+    }
+    for (const pid of FREE_PROVIDER_IDS) {
+      for (const k of keysByProvider[pid] ?? []) {
+        list.push(buildFreeKeyItem(pid, k, locale));
+      }
+    }
+    return list;
+  }, [chatgptAccounts, claudeAccounts, codebuddyAccounts, geminiAccounts, keysByProvider, locale, t]);
+
+  const counts = useMemo<Partial<Record<ProviderTabSelection, number>>>(() => {
+    const out: Partial<Record<ProviderTabSelection, number>> = {
+      all: allItems.length,
+      claude: claudeAccounts.length,
+      gemini: geminiAccounts.length,
+      codebuddy: codebuddyAccounts.length,
+      chatgpt: chatgptAccounts.length,
+    };
+    for (const pid of FREE_PROVIDER_IDS) {
+      out[pid] = (keysByProvider[pid] ?? []).length;
+    }
+    return out;
+  }, [
+    allItems.length,
+    chatgptAccounts.length,
+    claudeAccounts.length,
+    codebuddyAccounts.length,
+    geminiAccounts.length,
+    keysByProvider,
+  ]);
+
+  const statuses = useMemo<Partial<Record<FreeMirrorProviderId, string>>>(() => {
+    const derive = (items: readonly UnifiedKeyItem[]): string => {
+      if (items.length === 0) return "disabled";
+      if (items.every((i) => freekitStatusTone(i.status) === "neutral")) return "disabled";
+      if (items.some((i) => freekitStatusTone(i.status) === "ok")) return "ok";
+      if (items.some((i) => freekitStatusTone(i.status) === "warn")) return "warn";
+      return "bad";
+    };
+    return {
+      claude: derive(allItems.filter((i) => i.providerId === "claude")),
+      gemini: derive(allItems.filter((i) => i.providerId === "gemini")),
+      codebuddy: derive(allItems.filter((i) => i.providerId === "codebuddy")),
+      chatgpt: derive(allItems.filter((i) => i.providerId === "chatgpt")),
+      openrouter: derive(allItems.filter((i) => i.providerId === "openrouter")),
+      cloudflare: derive(allItems.filter((i) => i.providerId === "cloudflare")),
+      "nvidia-nim": derive(allItems.filter((i) => i.providerId === "nvidia-nim")),
+    };
+  }, [allItems]);
+
+  const filteredItems = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return allItems.filter((item) => {
+      if (tabSelection !== "all" && item.providerId !== tabSelection) return false;
+      if (!q) return true;
+      return (
+        item.name.toLowerCase().includes(q) ||
+        item.masked.toLowerCase().includes(q) ||
+        item.group.toLowerCase().includes(q) ||
+        item.providerId.toLowerCase().includes(q)
+      );
+    });
+  }, [allItems, search, tabSelection]);
+
+  const selectedItem = useMemo(() => {
+    if (filteredItems.length === 0) return null;
+    return filteredItems.find((i) => i.uid === selectedUid) ?? filteredItems[0] ?? null;
+  }, [filteredItems, selectedUid]);
+
+  const checkedUidSet = useMemo(() => new Set(checkedUids), [checkedUids]);
+  const allFilteredChecked =
+    filteredItems.length > 0 && filteredItems.every((item) => checkedUidSet.has(item.uid));
+
+  const toggleRowCheck = (uid: string) => {
+    setCheckedUids((prev) =>
+      prev.includes(uid) ? prev.filter((id) => id !== uid) : [...prev, uid],
+    );
+  };
+
+  const toggleCheckAllFiltered = () => {
+    if (allFilteredChecked) {
+      const visible = new Set(filteredItems.map((i) => i.uid));
+      setCheckedUids((prev) => prev.filter((id) => !visible.has(id)));
+    } else {
+      const next = new Set(checkedUids);
+      for (const item of filteredItems) {
+        next.add(item.uid);
+      }
+      setCheckedUids(Array.from(next));
+    }
+  };
+
+  const assignableAccounts = useMemo<ProxyAssignAccountItem[]>(() => {
+    const proxyNameById = new Map<string, string>();
+    const proxyByUrl = new Map<string, SharedProxyProfile>();
+    for (const px of proxies) {
+      proxyNameById.set(px.id, px.name || px.masked_url || px.url);
+      for (const candidate of [px.masked_url, px.url]) {
+        const norm = candidate ? normalizeProxyMatchUrl(candidate) : "";
+        if (norm && !proxyByUrl.has(norm)) {
+          proxyByUrl.set(norm, px);
+        }
+      }
+    }
+    const geminiProxyById = new Map<number, GeminiProxyItem>();
+    for (const gp of geminiProxies) {
+      geminiProxyById.set(gp.id, gp);
+    }
+
+    return allItems
+      .filter((item) => isPerAccountProxyProviderId(item.providerId))
+      .map((item) => {
+        if (item.providerId === "claude" && item.claudeAccount) {
+          const pid = (item.claudeAccount.proxy_id ?? "").trim();
+          return {
+            providerId: "claude",
+            accountId: item.id,
+            accountName: item.name,
+            currentProxyId: pid,
+            currentProxyName: pid ? (proxyNameById.get(pid) ?? pid) : "",
+          };
+        }
+        if (item.providerId === "gemini" && item.geminiAccount) {
+          let curId = "";
+          let curName = "";
+          const gpid = item.geminiAccount.proxy_id ?? 0;
+          if (gpid > 0) {
+            const gp = geminiProxyById.get(gpid);
+            const matched = gp ? proxyByUrl.get(normalizeProxyMatchUrl(gp.url)) : undefined;
+            if (matched) {
+              curId = matched.id;
+              curName = matched.name || matched.masked_url || matched.url;
+            } else {
+              curId = "gemini-local";
+              curName = item.geminiAccount.proxy_name || gp?.name || `#${gpid}`;
+            }
+          }
+          return {
+            providerId: "gemini",
+            accountId: item.id,
+            accountName: item.name,
+            currentProxyId: curId,
+            currentProxyName: curName,
+          };
+        }
+        if (item.providerId === "chatgpt" && item.chatgptAccount) {
+          let curId = "";
+          let curName = "";
+          const rawProxy = (item.chatgptAccount.proxy ?? "").trim();
+          if (rawProxy) {
+            const matched = proxyByUrl.get(normalizeProxyMatchUrl(rawProxy));
+            if (matched) {
+              curId = matched.id;
+              curName = matched.name || matched.masked_url || matched.url;
+            } else {
+              curId = "chatgpt-local";
+              curName = rawProxy;
+            }
+          }
+          return {
+            providerId: "chatgpt",
+            accountId: item.id,
+            accountName: item.name,
+            currentProxyId: curId,
+            currentProxyName: curName,
+          };
+        }
+        if (item.providerId === "codebuddy" && item.codebuddyAccount) {
+          let curId = "";
+          let curName = "";
+          const rawProxy = (item.codebuddyAccount.proxy ?? "").trim();
+          if (rawProxy) {
+            const matched = proxyByUrl.get(normalizeProxyMatchUrl(rawProxy));
+            if (matched) {
+              curId = matched.id;
+              curName = matched.name || matched.masked_url || matched.url;
+            } else {
+              curId = "codebuddy-local";
+              curName = rawProxy;
+            }
+          }
+          return {
+            providerId: "codebuddy",
+            accountId: item.id,
+            accountName: item.name,
+            currentProxyId: curId,
+            currentProxyName: curName,
+          };
+        }
+        const pid = (item.freeKey?.proxy_id ?? "").trim();
+        return {
+          providerId: item.providerId,
+          accountId: item.id,
+          accountName: item.name,
+          currentProxyId: pid,
+          currentProxyName: pid ? (proxyNameById.get(pid) ?? pid) : "",
+        };
+      });
+  }, [allItems, proxies, geminiProxies]);
+
+  const checkedAccountKeys = useMemo(
+    () =>
+      allItems
+        .filter((item) => checkedUidSet.has(item.uid) && isPerAccountProxyProviderId(item.providerId))
+        .map((item) => accountSelectionKey(item.providerId, item.id)),
+    [allItems, checkedUidSet],
+  );
+
+  const handleTabChange = (next: ProviderTabSelection) => {
+    if (next !== tabSelection) setSelection({ tab: next, uids: [] });
+    setTabSelection(next);
+    if (next !== "all") {
+      setActiveProvider(next);
+    }
+  };
+
+  const focusProvider: FreeMirrorProviderId =
+    tabSelection === "all" ? activeProvider : tabSelection;
+  const focusMeta = getFreeProviderMeta(focusProvider);
+
+  const handleTestAll = async () => {
+    setTestingAll(true);
+    try {
+      const tasks: Array<Promise<{ total: number; healthy: number }>> = [];
+      const targetPids: FreeProviderId[] =
+        tabSelection === "all"
+          ? [...FREE_PROVIDER_IDS]
+          : isFreeProviderId(tabSelection)
+            ? [tabSelection]
+            : [];
+      for (const pid of targetPids) {
+        tasks.push(createFreeKitApi(pid).testAllKeys());
+      }
+      if (tabSelection === "chatgpt" || (tabSelection === "all" && chatgptAccounts.length > 0)) {
+        tasks.push(chatgptApi.testAllAccounts());
+      }
+      if (tabSelection === "codebuddy" || (tabSelection === "all" && codebuddyAccounts.length > 0)) {
+        tasks.push(codebuddyApi.testAllAccounts());
+      }
+
+      let totalTested = 0;
+      let totalHealthy = 0;
+      const results = await Promise.allSettled(tasks);
+      for (const r of results) {
+        if (r.status === "fulfilled") {
+          totalTested += r.value.total ?? 0;
+          totalHealthy += r.value.healthy ?? 0;
+        }
+      }
+      await load();
+      const failure = results.find((result) => result.status === "rejected");
+      if (failure?.status === "rejected") throw failure.reason;
+      pushToast(t("freekit.keys.testAllDone", totalTested, totalHealthy), "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setTestingAll(false);
+    }
+  };
+
+  const handleDeleteInvalidConfirm = async () => {
+    setBusyAction("delete-invalid");
+    try {
+      if (tabSelection === "claude") {
+        const res = await claudeApi.deleteExpired();
+        pushToast(t("freekit.keys.claudeDeleteExpiredDone", res.removed), "ok");
+      } else if (tabSelection === "chatgpt") {
+        const res = await chatgptApi.deleteInvalidAccounts();
+        pushToast(t("chatgpt.accounts.deleteInvalidDone", res.removed), "ok");
+      } else if (tabSelection === "codebuddy") {
+        const res = await codebuddyApi.deleteInvalidAccounts();
+        pushToast(t("codebuddy.accounts.deleteInvalidDone", res.removed), "ok");
+      } else {
+        const tasks: Array<Promise<{ removed: number }>> = [];
+        const targetPids: FreeProviderId[] =
+          tabSelection === "all"
+            ? [...FREE_PROVIDER_IDS]
+            : isFreeProviderId(tabSelection)
+              ? [tabSelection]
+              : [];
+        for (const pid of targetPids) {
+          tasks.push(createFreeKitApi(pid).deleteInvalidKeys());
+        }
+        if (tabSelection === "all") {
+          if (chatgptAccounts.length > 0) tasks.push(chatgptApi.deleteInvalidAccounts());
+          if (codebuddyAccounts.length > 0) tasks.push(codebuddyApi.deleteInvalidAccounts());
+        }
+        let removed = 0;
+        const results = await Promise.allSettled(tasks);
+        for (const r of results) {
+          if (r.status === "fulfilled") removed += r.value.removed ?? 0;
+        }
+        const failure = results.find((result) => result.status === "rejected");
+        if (failure?.status === "rejected") {
+          await load();
+          throw failure.reason;
+        }
+        pushToast(t("freekit.keys.deleteInvalidDone", removed), "ok");
+      }
+      setDeleteInvalidOpen(false);
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleExportSubmit = async (password: string) => {
+    setExporting(true);
+    try {
+      if (tabSelection === "chatgpt") {
+        const res = await chatgptApi.exportAccounts(password);
+        const list = res.accounts ?? [];
+        setExportOpen(false);
+        const ok = await copyText(JSON.stringify(list, null, 2));
+        pushToast(
+          ok ? t("freekit.keys.exportCopied", list.length) : t("common.copyFailed"),
+          ok ? "ok" : "bad",
+        );
+        return;
+      }
+      if (tabSelection === "codebuddy") {
+        const res = await codebuddyApi.exportAccounts(password);
+        const list = res.accounts ?? [];
+        setExportOpen(false);
+        const ok = await copyText(JSON.stringify(list, null, 2));
+        pushToast(
+          ok ? t("freekit.keys.exportCopied", list.length) : t("common.copyFailed"),
+          ok ? "ok" : "bad",
+        );
+        return;
+      }
+
+      const lines: string[] = [];
+      if (tabSelection === "claude" || tabSelection === "all") {
+        if (claudeAccounts.length > 0) {
+          const clRes = await claudeApi.exportAccounts(password);
+          for (const acc of clRes.accounts ?? []) {
+            if (acc.session_key) lines.push(`${acc.email}|${acc.session_key}`);
+          }
+        }
+      }
+      if (tabSelection === "all" && chatgptAccounts.length > 0) {
+        const cgRes = await chatgptApi.exportAccounts(password);
+        for (const acc of cgRes.accounts ?? []) {
+          lines.push(JSON.stringify(acc));
+        }
+      }
+      if (tabSelection === "all" && codebuddyAccounts.length > 0) {
+        const cbRes = await codebuddyApi.exportAccounts(password);
+        for (const acc of cbRes.accounts ?? []) {
+          lines.push(JSON.stringify(acc));
+        }
+      }
+      const targetPids: FreeProviderId[] =
+        tabSelection === "all"
+          ? [...FREE_PROVIDER_IDS]
+          : isFreeProviderId(tabSelection)
+            ? [tabSelection]
+            : [];
+      for (const pid of targetPids) {
+        if ((keysByProvider[pid] ?? []).length === 0) continue;
+        const res = await createFreeKitApi(pid).exportKeys(password);
+        for (const item of res.keys ?? []) {
+          if (!item.api_key) continue;
+          const parts = [item.name || pid];
+          if (item.account_id) parts.push(item.account_id);
+          parts.push(item.api_key);
+          if (item.note) parts.push(item.note);
+          lines.push(parts.join("|"));
+        }
+      }
+      setExportOpen(false);
+      const ok = await copyText(lines.join("\n"));
+      pushToast(
+        ok ? t("freekit.keys.exportCopied", lines.length) : t("common.copyFailed"),
+        ok ? "ok" : "bad",
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const handleSavePatch = async (
+    providerId: FreeMirrorProviderId,
+    keyId: string,
+    patch: FreeKitKeyPatch,
+  ) => {
+    if (!isFreeProviderId(providerId)) return;
+    setBusyAction("save");
+    try {
+      const updated = await createFreeKitApi(providerId).updateKey(keyId, patch);
+      setKeysByProvider((prev) => ({
+        ...prev,
+        [providerId]: (prev[providerId] ?? []).map((k) => (k.id === keyId ? updated : k)),
+      }));
+      pushToast(t("freekit.keys.detail.updated"), "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleRevealSubmit = async (password: string) => {
+    if (!revealTarget) return;
+    setRevealing(true);
+    try {
+      if (revealTarget.providerId === "codebuddy") {
+        const res = await codebuddyApi.revealAccountSecret(revealTarget.id, password);
+        const secret = res.api_key || res.access_token || res.refresh_token || "";
+        setRevealTarget(null);
+        setRevealedSecret({ label: revealTarget.name, secret });
+        return;
+      }
+      if (revealTarget.providerId === "chatgpt") {
+        const res = await chatgptApi.revealAccountSecret(revealTarget.id, password);
+        const secret = res.access_token || res.refresh_token || "";
+        setRevealTarget(null);
+        setRevealedSecret({ label: revealTarget.name, secret });
+        return;
+      }
+      if (!isFreeProviderId(revealTarget.providerId)) return;
+      const res = await createFreeKitApi(revealTarget.providerId).revealKey(
+        revealTarget.id,
+        password,
+      );
+      const secret = res.api_key ?? res.key ?? res.secret ?? "";
+      setRevealTarget(null);
+      setRevealedSecret({ label: revealTarget.name, secret });
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setRevealing(false);
+    }
+  };
+
+  const handleTestKey = async (item: UnifiedKeyItem) => {
+    setBusyAction("test");
+    try {
+      if (item.providerId === "codebuddy") {
+        const res = await codebuddyApi.testAccount(item.id);
+        setTestResults((prev) => ({ ...prev, [item.uid]: { ok: res.ok, latency_ms: res.latency_ms ?? 0, error: res.error } }));
+        pushToast(
+          res.ok
+            ? t("codebuddy.accounts.testOk", res.models ?? 0)
+            : t("codebuddy.accounts.testFail", res.error || t("status.error")),
+          res.ok ? "ok" : "bad",
+        );
+        await load();
+        return;
+      }
+      if (item.providerId === "chatgpt") {
+        const res = await chatgptApi.testAccount(item.id);
+        setTestResults((prev) => ({ ...prev, [item.uid]: { ok: res.ok, latency_ms: 0, error: res.error } }));
+        pushToast(
+          res.ok
+            ? t("chatgpt.accounts.testOk", res.email || item.name)
+            : t("chatgpt.accounts.testFail", res.error || t("status.error")),
+          res.ok ? "ok" : "bad",
+        );
+        await load();
+        return;
+      }
+      if (!isFreeProviderId(item.providerId)) return;
+      const result = await createFreeKitApi(item.providerId).testKey(item.id);
+      setTestResults((prev) => ({ ...prev, [item.uid]: result }));
+      await load();
+    } catch (err) {
+      if (isFreeProviderId(item.providerId)) {
+        setTestResults((prev) => ({
+          ...prev,
+          [item.uid]: {
+            ok: false,
+            latency_ms: 0,
+            error: err instanceof Error ? err.message : t("status.error"),
+          },
+        }));
+      } else {
+        pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+      }
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleClearCooldown = async (item: UnifiedKeyItem) => {
+    if (!isFreeProviderId(item.providerId)) return;
+    setBusyAction("clear");
+    try {
+      await createFreeKitApi(item.providerId).clearCooldowns({ key_id: item.id });
+      pushToast(t("freekit.keys.detail.cooldownCleared"), "ok");
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleDeleteConfirm = async () => {
+    if (!deleteTarget) return;
+    setBusyAction("delete");
+    try {
+      if (deleteTarget.providerId === "claude") {
+        await claudeApi.deleteAccount(deleteTarget.id);
+      } else if (deleteTarget.providerId === "gemini") {
+        await deleteGeminiCookie(Number(deleteTarget.id));
+      } else if (deleteTarget.providerId === "codebuddy") {
+        await codebuddyApi.deleteAccount(deleteTarget.id);
+      } else if (deleteTarget.providerId === "chatgpt") {
+        await chatgptApi.deleteAccount(deleteTarget.id);
+      } else if (isFreeProviderId(deleteTarget.providerId)) {
+        await createFreeKitApi(deleteTarget.providerId).deleteKey(deleteTarget.id);
+      }
+      setDeleteTarget(null);
+      pushToast(t("freekit.keys.detail.deleted"), "ok");
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleSaveGemini = async (id: number, patch: GeminiAccountPatch) => {
+    setBusyAction("save");
+    try {
+      await updateGeminiCookie(id, patch);
+      pushToast(t("freekit.keys.detail.updated"), "ok");
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleCheckGemini = async (acc: GeminiCookieAccount) => {
+    setBusyAction("gemini-check");
+    try {
+      const res = await checkGeminiCookie(acc.id);
+      if (res.ok) {
+        pushToast(t("gemini.accounts.checkDoneOk", acc.label, res.took_ms), "ok");
+      } else {
+        pushToast(t("gemini.accounts.checkDoneFail", acc.label, res.detail || "error"), "bad");
+      }
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleRotateGemini = async (acc: GeminiCookieAccount) => {
+    setBusyAction("gemini-rotate");
+    try {
+      const res = await rotateGeminiCookie(acc.id);
+      if (res.ok) {
+        pushToast(t("gemini.accounts.rotateDoneOk", acc.label), "ok");
+      } else {
+        pushToast(t("gemini.accounts.rotateDoneFail", acc.label, res.detail || "error"), "bad");
+      }
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleRefreshClaude = async (email: string) => {
+    setBusyAction("refresh");
+    try {
+      await claudeApi.refreshAccount(email);
+      pushToast(t("claude.accounts.refreshDone", email), "ok");
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleSaveClaudeProxy = async (email: string, proxyId: string) => {
+    setBusyAction("save");
+    try {
+      const res = await claudeApi.updateAccountProxy(email, proxyId);
+      setClaudeAccounts((prev) =>
+        prev.map((acc) => (acc.email === email ? { ...acc, proxy_id: res.account.proxy_id ?? "" } : acc)),
+      );
+      pushToast(t("freekit.keys.claudeProxyUpdated"), "ok");
+      const refreshedProxies = await hubPoolApi.getProxies();
+      setProxies(refreshedProxies);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleSaveCodeBuddy = async (
+    id: string,
+    patch: { name?: string; region?: CodeBuddyRegion; enabled?: boolean; proxy?: string; proxyPoolId?: string },
+  ) => {
+    setBusyAction("save");
+    try {
+      const { proxyPoolId, ...rest } = patch;
+      if (rest.proxy && isMaskedProxyUrl(rest.proxy)) throw new Error(t("freekit.keys.maskedProxyInvalid"));
+      if (Object.keys(rest).length > 0) {
+        await codebuddyApi.updateAccount(id, rest);
+      }
+      if (proxyPoolId === "__unassign__") {
+        const result = await hubPoolApi.assignProxies({
+          mode: "unassign",
+          targets: [{ provider_id: "codebuddy", account_id: id }],
+          only_unassigned: false,
+          skip_unhealthy: false,
+          dry_run: false,
+        });
+        if (result.applied_count !== 1) throw new Error(result.items[0]?.reason || "Proxy assignment was not applied");
+      } else if (proxyPoolId) {
+        const result = await hubPoolApi.assignProxies({
+          mode: "single",
+          target_proxy_id: proxyPoolId,
+          targets: [{ provider_id: "codebuddy", account_id: id }],
+          only_unassigned: false,
+          skip_unhealthy: false,
+          dry_run: false,
+        });
+        if (result.applied_count !== 1) throw new Error(result.items[0]?.reason || "Proxy assignment was not applied");
+      }
+      pushToast(t("freekit.keys.detail.updated"), "ok");
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleRefreshCodeBuddy = async (id: string) => {
+    setBusyAction("refresh");
+    try {
+      await codebuddyApi.refreshAccountToken(id);
+      pushToast(t("freekit.keys.detail.updated"), "ok");
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleRefreshQuotaCodeBuddy = async (id: string) => {
+    setBusyAction("quota");
+    try {
+      const accName = codebuddyAccounts.find((a) => a.id === id)?.name || id;
+      await codebuddyApi.refreshAccountQuota(id);
+      pushToast(t("freekit.keys.codebuddyQuotaRefreshed", accName), "ok");
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleCheckinCodeBuddy = async (id: string) => {
+    setBusyAction("checkin");
+    try {
+      const accName = codebuddyAccounts.find((a) => a.id === id)?.name || id;
+      await codebuddyApi.checkinAccount(id);
+      pushToast(t("freekit.keys.codebuddyCheckedIn", accName), "ok");
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleSaveChatGPT = async (
+    id: string,
+    patch: { name?: string; proxy?: string; proxyPoolId?: string; enabled?: boolean },
+  ) => {
+    setBusyAction("save");
+    try {
+      const { proxyPoolId, ...rest } = patch;
+      if (rest.proxy && isMaskedProxyUrl(rest.proxy)) throw new Error(t("freekit.keys.maskedProxyInvalid"));
+      if (Object.keys(rest).length > 0) {
+        await chatgptApi.patchAccount(id, rest);
+      }
+      if (proxyPoolId === "__unassign__") {
+        const result = await hubPoolApi.assignProxies({
+          mode: "unassign",
+          targets: [{ provider_id: "chatgpt", account_id: id }],
+          only_unassigned: false,
+          skip_unhealthy: false,
+          dry_run: false,
+        });
+        if (result.applied_count !== 1) throw new Error(result.items[0]?.reason || "Proxy assignment was not applied");
+      } else if (proxyPoolId) {
+        const result = await hubPoolApi.assignProxies({
+          mode: "single",
+          target_proxy_id: proxyPoolId,
+          targets: [{ provider_id: "chatgpt", account_id: id }],
+          only_unassigned: false,
+          skip_unhealthy: false,
+          dry_run: false,
+        });
+        if (result.applied_count !== 1) throw new Error(result.items[0]?.reason || "Proxy assignment was not applied");
+      }
+      pushToast(t("freekit.keys.detail.updated"), "ok");
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleRefreshChatGPT = async (id: string) => {
+    setBusyAction("refresh");
+    try {
+      const res = await chatgptApi.refreshAccount(id);
+      const existing = chatgptAccounts.find((a) => a.id === id);
+      const label = res.account?.email || res.account?.name || existing?.email || existing?.name || id;
+      pushToast(
+        res.ok
+          ? t("chatgpt.accounts.refreshOk", label)
+          : t("chatgpt.accounts.refreshFail", res.error || t("status.error")),
+        res.ok ? "ok" : "bad",
+      );
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const jumpWorkspace = (section: "codebuddy" | "chatgpt", tab = "accounts") => {
+    navigateFreeRoute(section, tab, undefined, onNavigate);
+  };
+
+  const jumpMirror = (pid: FreeMirrorProviderId, email?: string) => {
+    navigateFreeRoute(
+      "free",
+      "mirror",
+      { provider: pid, ...(email ? { email } : {}) },
+      onNavigate,
+    );
+  };
+
+  const jumpLogs = (pid: FreeMirrorProviderId) => {
+    navigateFreeRoute("free", "logs", { provider: pid }, onNavigate);
+  };
+
+  return (
+    <div className="flex-1 min-h-0 flex flex-col gap-2.5">
+      <ProviderTabBar
+        value={tabSelection}
+        onChange={handleTabChange}
+        includeAll
+        counts={counts}
+        statuses={statuses}
+        trailing={
+          <>
+            <button
+              type="button"
+              onClick={() => setBridgeModal({ open: true, tab: "extension" })}
+              className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+            >
+              <StatusBar tone={bridgePaired ? "ok" : "neutral"} size="xs" />
+              <Plug className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
+              <span className="hidden md:inline">
+                {bridgePaired ? t("freekit.bridge.btnPaired") : t("freekit.bridge.btn")}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setBridgeModal({ open: true, tab: "scan" })}
+              title={t("freekit.bridge.scanBtn")}
+              className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+            >
+              <ScanSearch className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
+              <span className="hidden lg:inline">{t("freekit.bridge.scanBtn")}</span>
+            </button>
+
+            {tabSelection === "openrouter" && (
+              <button
+                type="button"
+                onClick={() => setOauthOpen(true)}
+                className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+              >
+                <Shield className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
+                <span>{t("freekit.keys.oauthBtn")}</span>
+              </button>
+            )}
+
+            {tabSelection === "cloudflare" && (
+              <button
+                type="button"
+                onClick={() => setCfDetectOpen(true)}
+                className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+              >
+                <Search className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
+                <span>{t("freekit.keys.cfDetectBtn")}</span>
+              </button>
+            )}
+
+            {tabSelection !== "all" && (
+              <a
+                href={focusMeta.portalUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                title={focusMeta.portalUrl}
+                className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+              >
+                <ExternalLink className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
+                <span className="hidden md:inline">{formatPortalHost(focusMeta.portalUrl)}</span>
+              </a>
+            )}
+
+            <button
+              type="button"
+              disabled={loading}
+              onClick={() => void load()}
+              aria-label={t("common.refresh")}
+              title={t("common.refresh")}
+              className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50 transition-colors"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.5} />
+            </button>
+
+            {tabSelection === "gemini" ? (
+              <button
+                type="button"
+                onClick={() => setGeminiImportOpen(true)}
+                className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
+              >
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>{t("freekit.keys.geminiAddAccount")}</span>
+              </button>
+            ) : tabSelection === "codebuddy" ? (
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCbImportOpen(true)}
+                  className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                >
+                  <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{t("codebuddy.accounts.importButton")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCbAddOpen(true)}
+                  className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                >
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{t("codebuddy.accounts.addManual")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCbOauthOpen(true)}
+                  className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
+                >
+                  <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{t("codebuddy.accounts.oauthTitle")}</span>
+                </button>
+              </div>
+            ) : tabSelection === "chatgpt" ? (
+              <div className="inline-flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={() => setCgSourcesOpen(true)}
+                  className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                >
+                  <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{t("chatgpt.sources.title")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCgImportOpen(true)}
+                  className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                >
+                  <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{t("chatgpt.accounts.addManual")}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCgOauthOpen(true)}
+                  className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
+                >
+                  <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{t("chatgpt.accounts.oauthTitle")}</span>
+                </button>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setImportOpen(true)}
+                className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
+              >
+                <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>{t("freekit.keys.importBtn")}</span>
+              </button>
+            )}
+          </>
+        }
+      />
+
+      {loadError && (
+        <div
+          role="alert"
+          className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]"
+        >
+          <span className="inline-flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+            <span className="truncate" title={loadError}>{loadError}</span>
+          </span>
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="inline-flex h-7 shrink-0 items-center rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+          >
+            {t("freekit.common.retry")}
+          </button>
+        </div>
+      )}
+
+      <div
+        className={`flex-1 min-h-0 overflow-y-auto xl:overflow-hidden ${
+          selectedItem
+            ? "grid grid-cols-1 xl:grid-cols-[minmax(0,1.45fr)_minmax(340px,0.95fr)] gap-3"
+            : "flex flex-col"
+        }`}
+      >
+        <section className="panel-surface flex-1 flex min-h-[320px] flex-col overflow-hidden">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
+            <h2 className="text-sm font-semibold text-[var(--text-1)] tabular-nums">
+              {t("freekit.keys.listTitle", formatNumber(filteredItems.length, locale))}
+            </h2>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-3)]"
+                  strokeWidth={1.5}
+                />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder={t("freekit.keys.searchPlaceholder")}
+                  aria-label={t("freekit.keys.searchPlaceholder")}
+                  className="h-7 w-44 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] pl-8 pr-2 text-xs text-[var(--text-1)]"
+                />
+              </div>
+
+              {tabSelection !== "claude" && tabSelection !== "gemini" && (
+                <button
+                  type="button"
+                  disabled={testingAll || loading || filteredItems.length === 0}
+                  onClick={() => void handleTestAll()}
+                  className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                >
+                  <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{testingAll ? t("freekit.keys.testingAll") : t("freekit.keys.testAll")}</span>
+                </button>
+              )}
+
+              {tabSelection === "gemini" ? null : (
+                <button
+                  type="button"
+                  disabled={busyAction !== "" || filteredItems.length === 0}
+                  onClick={() => setDeleteInvalidOpen(true)}
+                  className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                >
+                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>
+                    {tabSelection === "claude"
+                      ? t("freekit.keys.claudeDeleteExpired")
+                      : t("freekit.keys.deleteInvalid")}
+                  </span>
+                </button>
+              )}
+
+              <button
+                type="button"
+                disabled={filteredItems.length === 0 || tabSelection === "gemini"}
+                onClick={() => setExportOpen(true)}
+                className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-transparent px-2 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+              >
+                <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <span>{t("freekit.keys.export")}</span>
+              </button>
+            </div>
+          </div>
+
+          <BulkActionBar
+            selectedCount={checkedAccountKeys.length}
+            onClear={() => setCheckedUids([])}
+          >
+            <button
+              type="button"
+              onClick={() => setBulkAssignModal({ open: true, initialMode: "one_to_one" })}
+              className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
+            >
+              <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>{t("freekit.bulk.assignProxy")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setBulkAssignModal({ open: true, initialMode: "unassign" })}
+              className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            >
+              <Unlink className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <span>{t("freekit.bulk.unassignProxy")}</span>
+            </button>
+          </BulkActionBar>
+
+          <div className="flex-1 min-h-0 overflow-auto">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead className="sticky top-0 z-10 bg-[var(--surface-2)]">
+                <tr className="border-b border-[var(--border-1)] text-[11px] font-medium text-[var(--text-3)]">
+                  <th className="w-9 pl-3.5 pr-1 py-2">
+                    <input
+                      type="checkbox"
+                      className="u-checkbox"
+                      aria-label={t("freekit.bulk.selectAll")}
+                      disabled={filteredItems.length === 0}
+                      checked={allFilteredChecked}
+                      onChange={toggleCheckAllFiltered}
+                    />
+                  </th>
+                  <th className="px-2.5 py-2">{t("freekit.keys.colName")}</th>
+                  <th className="px-2.5 py-2">{t("freekit.keys.colGroup")}</th>
+                  <th className="px-2.5 py-2">{t("freekit.keys.colStatus")}</th>
+                  <th className="px-2.5 py-2 text-right">{t("freekit.keys.colUsage")}</th>
+                  <th className="px-3.5 py-2 text-right">{t("freekit.keys.colReset")}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-1)]">
+                {loading && filteredItems.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-8 text-center text-xs text-[var(--text-3)]">
+                      {t("common.loading")}
+                    </td>
+                  </tr>
+                ) : filteredItems.length === 0 ? (
+                  <tr>
+                    <td colSpan={6} className="px-6 py-10 text-center">
+                      <div className="mx-auto flex max-w-md flex-col items-center gap-3">
+                        <div className="space-y-1">
+                          <div className="text-sm font-semibold text-[var(--text-1)]">
+                            {t("freekit.keys.emptyTitle")}
+                          </div>
+                          <p className="text-xs text-[var(--text-2)] leading-relaxed">
+                            {t("freekit.keys.emptySub")}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-center gap-2">
+                          {tabSelection === "gemini" ? (
+                            <button
+                              type="button"
+                              onClick={() => setGeminiImportOpen(true)}
+                              className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+                            >
+                              <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              <span>{t("freekit.keys.geminiAddAccount")}</span>
+                            </button>
+                          ) : tabSelection === "codebuddy" ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setCbOauthOpen(true)}
+                                className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+                              >
+                                <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                <span>{t("codebuddy.accounts.oauthTitle")}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setCbAddOpen(true)}
+                                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+                              >
+                                <Plus className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.75} />
+                                <span>{t("codebuddy.accounts.addManual")}</span>
+                              </button>
+                            </>
+                          ) : tabSelection === "chatgpt" ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => setCgOauthOpen(true)}
+                                className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+                              >
+                                <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                <span>{t("chatgpt.accounts.oauthTitle")}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setCgImportOpen(true)}
+                                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+                              >
+                                <Upload className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.75} />
+                                <span>{t("chatgpt.accounts.addManual")}</span>
+                              </button>
+                            </>
+                          ) : tabSelection === "openrouter" ? (
+                            <button
+                              type="button"
+                              onClick={() => setOauthOpen(true)}
+                              className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+                            >
+                              <Shield className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              <span>{t("freekit.keys.oauthBtn")}</span>
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => setBridgeModal({ open: true, tab: "extension" })}
+                              className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+                            >
+                              <Plug className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              <span>{t("freekit.bridge.tabExtension")}</span>
+                            </button>
+                          )}
+                          {tabSelection === "gemini" || tabSelection === "codebuddy" || tabSelection === "chatgpt" ? null : (
+                            <button
+                              type="button"
+                              onClick={() => setImportOpen(true)}
+                              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+                            >
+                              <Plus className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.75} />
+                              <span>{t("freekit.keys.addManual")}</span>
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    </td>
+                  </tr>
+                ) : (
+                  filteredItems.map((row) => {
+                    const Mark = getProviderMark(row.providerId);
+                    const isSelected = selectedItem?.uid === row.uid;
+                    const isChecked = checkedUidSet.has(row.uid);
+                    const resetLabel = formatCooldownCountdown(
+                      row.cooldownUntil ?? row.cooldownSec,
+                      nowMs,
+                    );
+                    return (
+                      <tr
+                        key={row.uid}
+                        onClick={() => setSelectedUid(row.uid)}
+                        className={`cursor-pointer transition-colors ${
+                          isSelected
+                            ? "bg-[var(--accent-soft)]"
+                            : isChecked
+                              ? "bg-[var(--accent-soft)]/40"
+                              : "hover:bg-[var(--surface-2)]"
+                        }`}
+                      >
+                        <td
+                          className="w-9 pl-3.5 pr-1 py-2"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="checkbox"
+                            className="u-checkbox"
+                            aria-label={row.name}
+                            checked={isChecked}
+                            onChange={() => toggleRowCheck(row.uid)}
+                          />
+                        </td>
+                        <td className="px-2.5 py-2">
+                          <div className="font-medium text-[var(--text-1)] truncate max-w-[200px]">
+                            {row.name}
+                          </div>
+                          <div className="font-mono text-[11px] text-[var(--text-3)] truncate max-w-[200px]">
+                            {row.masked}
+                          </div>
+                        </td>
+                        <td className="px-2.5 py-2">
+                          <div className="flex items-center gap-1.5">
+                            <Mark
+                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-2)]"
+                              strokeWidth={1.5}
+                            />
+                            <span className="font-mono text-xs text-[var(--text-2)] truncate max-w-[160px]">
+                              {row.group}
+                            </span>
+                          </div>
+                        </td>
+                        <td className="px-2.5 py-2">
+                          <Badge tone={freekitStatusTone(row.status)}>
+                            {t(getFreeKitStatusKey(row.status))}
+                          </Badge>
+                        </td>
+                        <td className="px-2.5 py-2 text-right font-mono tabular-nums text-[var(--text-1)]">
+                          {row.usageText}
+                        </td>
+                        <td className="px-3.5 py-2 text-right font-mono tabular-nums text-[var(--text-2)]">
+                          {resetLabel}
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="shrink-0 flex items-center gap-2 border-t border-[var(--border-1)] bg-[var(--surface-2)] px-3.5 py-1.5 text-[11px] text-[var(--text-2)]">
+            <Shield className="h-3.5 w-3.5 shrink-0 text-[var(--text-3)]" strokeWidth={1.5} />
+            <span>
+              {tabSelection === "all"
+                ? t("freekit.keys.quotaFootAll")
+                : t(getFreeProviderMeta(tabSelection).quotaNoteKey)}
+            </span>
+          </div>
+        </section>
+
+        {selectedItem && (
+          <div className="min-h-[320px] xl:min-h-0 flex flex-col">
+            <KeyDetailPane
+              item={selectedItem}
+              proxies={proxies}
+              geminiProxies={geminiProxies}
+              nowMs={nowMs}
+              busyAction={busyAction}
+              lastTestResult={testResults[selectedItem.uid]}
+              onSavePatch={handleSavePatch}
+              onSaveGemini={handleSaveGemini}
+              onCheckGemini={handleCheckGemini}
+              onRotateGemini={handleRotateGemini}
+              onRevealSecret={(item) => setRevealTarget(item)}
+              onTestKey={handleTestKey}
+              onClearCooldown={handleClearCooldown}
+              onDeleteKey={(item) => setDeleteTarget(item)}
+              onRefreshClaude={handleRefreshClaude}
+              onSaveClaudeProxy={handleSaveClaudeProxy}
+              onSaveCodeBuddy={handleSaveCodeBuddy}
+              onRefreshCodeBuddy={handleRefreshCodeBuddy}
+              onRefreshQuotaCodeBuddy={handleRefreshQuotaCodeBuddy}
+              onCheckinCodeBuddy={handleCheckinCodeBuddy}
+              onSaveChatGPT={handleSaveChatGPT}
+              onRefreshChatGPT={handleRefreshChatGPT}
+              onOpenDetectCloudflare={() => setCfDetectOpen(true)}
+              onJumpMirror={jumpMirror}
+              onJumpLogs={jumpLogs}
+              onJumpWorkspace={jumpWorkspace}
+            />
+          </div>
+        )}
+      </div>
+
+      <ImportKeysModal
+        open={importOpen}
+        defaultProvider={tabSelection}
+        onClose={() => setImportOpen(false)}
+        onImported={() => void load()}
+      />
+
+      <GeminiAccountImportModal
+        open={geminiImportOpen}
+        onClose={() => setGeminiImportOpen(false)}
+        onImported={() => void load()}
+      />
+
+      <OAuthPKCEModal
+        open={oauthOpen}
+        onClose={() => setOauthOpen(false)}
+        onSuccess={() => void load()}
+      />
+
+      <CloudflareDetectModal
+        open={cfDetectOpen}
+        onClose={() => setCfDetectOpen(false)}
+        onSavedKey={() => void load()}
+      />
+
+      <BrowserBridgeModal
+        open={bridgeModal.open}
+        initialTab={bridgeModal.tab}
+        onClose={() => setBridgeModal((prev) => ({ ...prev, open: false }))}
+        onSynced={() => void load()}
+      />
+
+      <PromptModal
+        open={revealTarget !== null}
+        title={t("freekit.keys.detail.revealTitle")}
+        label={revealTarget ? t("freekit.keys.detail.revealLabel", revealTarget.name) : ""}
+        inputType="password"
+        confirmLabel={t("freekit.keys.detail.reveal")}
+        cancelLabel={t("common.cancel")}
+        busy={revealing}
+        onSubmit={(pw) => void handleRevealSubmit(pw)}
+        onCancel={() => setRevealTarget(null)}
+      />
+
+      <Modal
+        open={revealedSecret !== null}
+        title={t("freekit.keys.detail.revealedTitle")}
+        subtitle={revealedSecret?.label}
+        onClose={() => setRevealedSecret(null)}
+        maxWidth="max-w-md"
+        footer={
+          <>
+            <button
+              type="button"
+              onClick={() => {
+                if (revealedSecret) {
+                  void copyText(revealedSecret.secret).then((ok) =>
+                    pushToast(
+                      ok ? t("freekit.common.copied") : t("common.copyFailed"),
+                      ok ? "ok" : "bad",
+                    ),
+                  );
+                }
+              }}
+              className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+            >
+              <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>{t("freekit.common.copy")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setRevealedSecret(null)}
+              className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            >
+              {t("common.close")}
+            </button>
+          </>
+        }
+      >
+        <div className="rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-3 font-mono text-xs text-[var(--text-1)] break-all select-all">
+          {revealedSecret?.secret}
+        </div>
+      </Modal>
+
+      <PromptModal
+        open={exportOpen}
+        title={t("freekit.keys.exportTitle")}
+        label={t("freekit.keys.exportLabel", tabSelection === "all" ? "Pools Account" : focusMeta.name)}
+        inputType="password"
+        confirmLabel={t("freekit.keys.export")}
+        cancelLabel={t("common.cancel")}
+        busy={exporting}
+        onSubmit={(pw) => void handleExportSubmit(pw)}
+        onCancel={() => setExportOpen(false)}
+      />
+
+      <ConfirmModal
+        open={deleteTarget !== null}
+        title={t("freekit.keys.detail.deleteTitle")}
+        message={deleteTarget ? t("freekit.keys.detail.deleteConfirm", deleteTarget.name) : ""}
+        confirmLabel={t("freekit.keys.detail.delete")}
+        cancelLabel={t("common.cancel")}
+        danger
+        busy={busyAction === "delete"}
+        onConfirm={() => void handleDeleteConfirm()}
+        onCancel={() => setDeleteTarget(null)}
+      />
+
+      <ConfirmModal
+        open={deleteInvalidOpen}
+        title={t("freekit.keys.deleteInvalidTitle")}
+        message={t(
+          "freekit.keys.deleteInvalidConfirm",
+          tabSelection === "all" ? t("nav.freeMirror") : focusMeta.name,
+        )}
+        confirmLabel={t("freekit.keys.deleteInvalid")}
+        cancelLabel={t("common.cancel")}
+        danger
+        busy={busyAction === "delete-invalid"}
+        onConfirm={() => void handleDeleteInvalidConfirm()}
+        onCancel={() => setDeleteInvalidOpen(false)}
+      />
+
+      <ProxyAssignModal
+        open={bulkAssignModal.open}
+        entryPoint="account-first"
+        proxies={proxies}
+        initialMode={bulkAssignModal.initialMode}
+        accounts={assignableAccounts}
+        initialSelectedAccountKeys={checkedAccountKeys}
+        geminiPoolHasProxies={geminiProxies.length > 0}
+        onClose={() => setBulkAssignModal((prev) => ({ ...prev, open: false }))}
+        onAssigned={async (resp) => {
+          setProxies(resp.proxies);
+          setCheckedUids([]);
+          await load();
+        }}
+      />
+
+      <CodeBuddyAccountModals
+        oauthOpen={cbOauthOpen}
+        onCloseOAuth={() => setCbOauthOpen(false)}
+        addOpen={cbAddOpen}
+        onCloseAdd={() => setCbAddOpen(false)}
+        importOpen={cbImportOpen}
+        onCloseImport={() => setCbImportOpen(false)}
+        onChanged={async () => {
+          await load();
+        }}
+      />
+
+      <ChatGPTAccountModals
+        oauthOpen={cgOauthOpen}
+        onCloseOAuth={() => setCgOauthOpen(false)}
+        importOpen={cgImportOpen}
+        onCloseImport={() => setCgImportOpen(false)}
+        sourcesOpen={cgSourcesOpen}
+        onCloseSources={() => setCgSourcesOpen(false)}
+        onChanged={async () => {
+          await load();
+        }}
+      />
+    </div>
+  );
+}

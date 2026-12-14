@@ -74,6 +74,7 @@ export interface PromptModalProps {
   placeholder?: string;
   inputType?: "text" | "number" | "password";
   min?: number;
+  step?: string | number;
   confirmLabel: string;
   cancelLabel: string;
   busy?: boolean;
@@ -89,6 +90,7 @@ export function PromptModal({
   placeholder,
   inputType = "text",
   min,
+  step,
   confirmLabel,
   cancelLabel,
   busy = false,
@@ -149,6 +151,7 @@ export function PromptModal({
           <input
             type={inputType}
             min={inputType === "number" ? min : undefined}
+            step={inputType === "number" ? step : undefined}
             autoFocus
             value={value}
             placeholder={placeholder}

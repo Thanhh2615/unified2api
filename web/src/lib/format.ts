@@ -145,7 +145,37 @@ export function shortCommit(sha: string | undefined, len = 7): string {
 }
 
 export function formatProxyDisplay(raw: string): string {
-  return raw.replace(/:\/\/%2a%2a%2a@/gi, "://***@");
+  return raw
+    .replace(/:\/\/%2a%2a%2a@/gi, "://***@")
+    .replace(/:\/\/\[redacted\]@/gi, "://***@");
+}
+
+export function isMaskedProxyUrl(raw: string): boolean {
+  const trimmed = raw.trim();
+  if (!trimmed) return false;
+  return /:\/\/(?:\*\*\*|%2a%2a%2a|\[redacted\])(?:@|:)/i.test(trimmed);
+}
+
+export function normalizeProxyMatchUrl(raw: string): string {
+  let clean = raw.trim();
+  if (!clean) return "";
+  if (clean.toLowerCase().startsWith("pool+")) {
+    clean = clean.slice(5).trim();
+  }
+  if (clean.toLowerCase().endsWith("#pool")) {
+    clean = clean.slice(0, -5).trim();
+  }
+  clean = formatProxyDisplay(clean).replace(/^(https?|socks5h?|socks):\/\//i, (m) => m.toLowerCase());
+  return clean;
+}
+
+export function findUniqueProxyMatch<T extends { url: string; masked_url?: string }>(raw: string, proxies: readonly T[]): T | undefined {
+  const normalized = normalizeProxyMatchUrl(raw);
+  if (!normalized) return undefined;
+  const matches = proxies.filter((proxy) =>
+    [proxy.url, proxy.masked_url ?? ""].some((value) => normalizeProxyMatchUrl(value) === normalized),
+  );
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 export function copyText(text: string): Promise<boolean> {

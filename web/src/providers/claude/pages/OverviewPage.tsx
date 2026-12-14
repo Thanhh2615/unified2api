@@ -488,9 +488,11 @@ export function ClaudeOverviewPage() {
                       className="panel-subtle px-2 py-1.5 flex items-center justify-between gap-2 text-xs"
                     >
                       <div className="flex items-center gap-2 min-w-0">
-                        <svg className="h-2.5 w-2.5 shrink-0" viewBox="0 0 10 10" aria-hidden="true">
-                          <circle cx="5" cy="5" r="5" fill={color} />
-                        </svg>
+                        <span
+                          className="h-2.5 w-2.5 shrink-0 rounded-[var(--r-cell)]"
+                          style={{ backgroundColor: color }}
+                          aria-hidden="true"
+                        />
                         <div className="min-w-0">
                           <div className="font-medium text-[var(--text-1)] truncate leading-tight">
                             {key ? t(key) : ep.name}

@@ -1,3 +1,5 @@
+import type { HubSettingsView, TunnelStatus } from "../types/hub";
+
 export class ApiError extends Error {
   readonly status: number;
   readonly code: string;
@@ -187,12 +189,92 @@ export async function streamSSEPost(
   }
 }
 
+export interface PlaygroundToolCall {
+  id?: string;
+  index?: number;
+  name: string;
+  arguments?: string;
+  status?: "pending" | "ok" | "error";
+  summary?: string;
+}
+
 export interface PlaygroundSSEDelta {
   text?: string;
   reasoning?: string;
+  toolCalls?: PlaygroundToolCall[];
   error?: string;
   requestId?: string;
   done?: boolean;
+}
+
+export function sanitizePlaygroundReasoning(raw: string): string {
+  if (raw.trim().toLowerCase() === "[redacted thinking]") {
+    return "";
+  }
+  return raw;
+}
+
+export function mergePlaygroundToolCalls(
+  existing: PlaygroundToolCall[] | undefined,
+  incoming: PlaygroundToolCall[] | undefined,
+): PlaygroundToolCall[] | undefined {
+  if (!incoming || incoming.length === 0) return existing;
+  const next = existing ? existing.map((item) => ({ ...item })) : [];
+  for (const inc of incoming) {
+    const matchIdx = next.findIndex(
+      (item) =>
+        (inc.id && item.id === inc.id) ||
+        (inc.index !== undefined && item.index === inc.index),
+    );
+    if (matchIdx >= 0) {
+      const cur = next[matchIdx]!;
+      next[matchIdx] = {
+        ...cur,
+        id: inc.id ?? cur.id,
+        index: inc.index ?? cur.index,
+        name: inc.name || cur.name,
+        arguments:
+          inc.status && inc.status !== "pending"
+            ? (inc.arguments ?? cur.arguments)
+            : inc.arguments !== undefined
+              ? `${cur.arguments ?? ""}${inc.arguments}`
+              : cur.arguments,
+        status: inc.status && inc.status !== "pending" ? inc.status : (cur.status ?? inc.status),
+        summary: inc.summary ?? cur.summary,
+      };
+    } else {
+      next.push({ ...inc });
+    }
+  }
+  return next.length > 0 ? next : undefined;
+}
+
+function parseToolCallsArray(raw: unknown): PlaygroundToolCall[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: PlaygroundToolCall[] = [];
+  for (const item of raw) {
+    if (!isRecord(item)) continue;
+    const index = typeof item["index"] === "number" ? item["index"] : undefined;
+    const id = typeof item["id"] === "string" && item["id"] ? item["id"] : undefined;
+    const fn = isRecord(item["function"]) ? item["function"] : item;
+    const name = typeof fn["name"] === "string" ? fn["name"] : "";
+    const argsRaw =
+      typeof fn["arguments"] === "string"
+        ? fn["arguments"]
+        : isRecord(item["input"])
+          ? JSON.stringify(item["input"])
+          : undefined;
+    if (name || argsRaw || id || index !== undefined) {
+      out.push({
+        ...(id ? { id } : {}),
+        ...(index !== undefined ? { index } : {}),
+        name,
+        ...(argsRaw !== undefined ? { arguments: argsRaw } : {}),
+        status: "pending",
+      });
+    }
+  }
+  return out.length > 0 ? out : undefined;
 }
 
 export function extractPlaygroundSSEDelta(
@@ -206,6 +288,25 @@ export function extractPlaygroundSSEDelta(
     return {};
   }
   const requestId = typeof data["id"] === "string" ? data["id"] : undefined;
+
+  if (eventName === "playground_tool") {
+    const name = typeof data["name"] === "string" ? data["name"] : "";
+    if (!name) return { requestId };
+    const statusRaw = data["status"];
+    const status: PlaygroundToolCall["status"] =
+      statusRaw === "ok" ? "ok" : statusRaw === "error" ? "error" : "pending";
+    return {
+      toolCalls: [
+        {
+          ...(typeof data["id"] === "string" && data["id"] ? { id: data["id"] } : {}),
+          name,
+          ...(typeof data["arguments"] === "string" ? { arguments: data["arguments"] } : {}),
+          status,
+          ...(typeof data["summary"] === "string" ? { summary: data["summary"] } : {}),
+        },
+      ],
+    };
+  }
 
   if (
     eventName === "error" ||
@@ -223,32 +324,44 @@ export function extractPlaygroundSSEDelta(
     const delta = choices[0]["delta"];
     if (isRecord(delta)) {
       const text = typeof delta["content"] === "string" && delta["content"].length > 0 ? delta["content"] : undefined;
-      const reasoning =
+      const rawReasoning =
         typeof delta["reasoning_content"] === "string" && delta["reasoning_content"].length > 0
           ? delta["reasoning_content"]
           : typeof delta["reasoning"] === "string" && delta["reasoning"].length > 0
             ? delta["reasoning"]
             : undefined;
-      if (text !== undefined || reasoning !== undefined) {
+      const reasoning =
+        rawReasoning !== undefined && sanitizePlaygroundReasoning(rawReasoning) !== ""
+          ? rawReasoning
+          : undefined;
+      const toolCalls = parseToolCallsArray(delta["tool_calls"]);
+      if (text !== undefined || reasoning !== undefined || toolCalls !== undefined) {
         const result: PlaygroundSSEDelta = { requestId };
         if (text !== undefined) result.text = text;
         if (reasoning !== undefined) result.reasoning = reasoning;
+        if (toolCalls !== undefined) result.toolCalls = toolCalls;
         return result;
       }
     }
     const msg = choices[0]["message"];
     if (isRecord(msg)) {
       const text = typeof msg["content"] === "string" && msg["content"].length > 0 ? msg["content"] : undefined;
-      const reasoning =
+      const rawReasoning =
         typeof msg["reasoning_content"] === "string" && msg["reasoning_content"].length > 0
           ? msg["reasoning_content"]
           : typeof msg["reasoning"] === "string" && msg["reasoning"].length > 0
             ? msg["reasoning"]
             : undefined;
-      if (text !== undefined || reasoning !== undefined) {
+      const reasoning =
+        rawReasoning !== undefined && sanitizePlaygroundReasoning(rawReasoning) !== ""
+          ? rawReasoning
+          : undefined;
+      const toolCalls = parseToolCallsArray(msg["tool_calls"]);
+      if (text !== undefined || reasoning !== undefined || toolCalls !== undefined) {
         const result: PlaygroundSSEDelta = { requestId };
         if (text !== undefined) result.text = text;
         if (reasoning !== undefined) result.reasoning = reasoning;
+        if (toolCalls !== undefined) result.toolCalls = toolCalls;
         return result;
       }
     }
@@ -260,16 +373,68 @@ export function extractPlaygroundSSEDelta(
     return { text: data["delta"], requestId };
   }
 
+  if (eventType === "response.output_item.added" && isRecord(data["item"])) {
+    const item = data["item"];
+    if (item["type"] === "function_call" && typeof item["name"] === "string") {
+      const id =
+        typeof item["call_id"] === "string"
+          ? item["call_id"]
+          : typeof item["id"] === "string"
+            ? item["id"]
+            : undefined;
+      return {
+        requestId,
+        toolCalls: [
+          {
+            ...(id ? { id } : {}),
+            name: item["name"],
+            ...(typeof item["arguments"] === "string" ? { arguments: item["arguments"] } : {}),
+            status: "pending",
+          },
+        ],
+      };
+    }
+  }
+
+  if (eventType === "response.function_call_arguments.delta" && typeof data["delta"] === "string") {
+    const itemId = typeof data["item_id"] === "string" ? data["item_id"] : undefined;
+    return {
+      requestId,
+      toolCalls: [{ ...(itemId ? { id: itemId } : {}), name: "", arguments: data["delta"], status: "pending" }],
+    };
+  }
+
   if (
     eventType === "response.reasoning_summary_text.delta" ||
     eventType === "response.reasoning_text.delta" ||
     eventType === "response.reasoning.delta"
   ) {
-    if (typeof data["delta"] === "string" && data["delta"].length > 0) {
-      return { reasoning: data["delta"], requestId };
+    const rawDelta =
+      typeof data["delta"] === "string" && data["delta"].length > 0
+        ? data["delta"]
+        : isRecord(data["delta"]) && typeof data["delta"]["text"] === "string" && data["delta"]["text"].length > 0
+          ? data["delta"]["text"]
+          : undefined;
+    if (rawDelta !== undefined && sanitizePlaygroundReasoning(rawDelta) !== "") {
+      return { reasoning: rawDelta, requestId };
     }
-    if (isRecord(data["delta"]) && typeof data["delta"]["text"] === "string" && data["delta"]["text"].length > 0) {
-      return { reasoning: data["delta"]["text"], requestId };
+  }
+
+  if (eventType === "content_block_start" && isRecord(data["content_block"])) {
+    const cb = data["content_block"];
+    const index = typeof data["index"] === "number" ? data["index"] : undefined;
+    if (cb["type"] === "tool_use" && typeof cb["name"] === "string") {
+      return {
+        requestId,
+        toolCalls: [
+          {
+            ...(typeof cb["id"] === "string" ? { id: cb["id"] } : {}),
+            ...(index !== undefined ? { index } : {}),
+            name: cb["name"],
+            status: "pending",
+          },
+        ],
+      };
     }
   }
 
@@ -278,6 +443,20 @@ export function extractPlaygroundSSEDelta(
     if (d["type"] === "text_delta" && typeof d["text"] === "string") {
       return { text: d["text"], requestId };
     }
+    if (d["type"] === "input_json_delta" && typeof d["partial_json"] === "string") {
+      const index = typeof data["index"] === "number" ? data["index"] : undefined;
+      return {
+        requestId,
+        toolCalls: [
+          {
+            ...(index !== undefined ? { index } : {}),
+            name: "",
+            arguments: d["partial_json"],
+            status: "pending",
+          },
+        ],
+      };
+    }
     if (d["type"] === "thinking_delta") {
       const thinking =
         typeof d["thinking"] === "string"
@@ -285,7 +464,7 @@ export function extractPlaygroundSSEDelta(
           : typeof d["text"] === "string"
             ? d["text"]
             : undefined;
-      if (thinking !== undefined && thinking.length > 0) {
+      if (thinking !== undefined && sanitizePlaygroundReasoning(thinking) !== "") {
         return { reasoning: thinking, requestId };
       }
     }
@@ -294,7 +473,11 @@ export function extractPlaygroundSSEDelta(
   return { requestId };
 }
 
-export function extractPlaygroundResponse(payload: unknown): { text: string; reasoning: string } {
+export function extractPlaygroundResponse(payload: unknown): {
+  text: string;
+  reasoning: string;
+  toolCalls?: PlaygroundToolCall[];
+} {
   if (payload === undefined || payload === null) return { text: "", reasoning: "" };
   if (typeof payload === "string") return { text: payload, reasoning: "" };
   if (!isRecord(payload)) return { text: JSON.stringify(payload, null, 2), reasoning: "" };
@@ -303,23 +486,25 @@ export function extractPlaygroundResponse(payload: unknown): { text: string; rea
   if (Array.isArray(choices) && isRecord(choices[0])) {
     const msg = choices[0]["message"];
     if (isRecord(msg)) {
-      const reasoning =
+      const rawReasoning =
         typeof msg["reasoning_content"] === "string"
           ? msg["reasoning_content"]
           : typeof msg["reasoning"] === "string"
             ? msg["reasoning"]
             : "";
+      const reasoning = sanitizePlaygroundReasoning(rawReasoning);
+      const toolCalls = parseToolCallsArray(msg["tool_calls"]);
       if (typeof msg["content"] === "string") {
-        return { text: msg["content"], reasoning };
+        return { text: msg["content"], reasoning, ...(toolCalls ? { toolCalls } : {}) };
       }
       if (Array.isArray(msg["content"])) {
         const textParts = msg["content"]
           .filter((b): b is Record<string, unknown> => isRecord(b) && typeof b["text"] === "string")
           .map((b) => String(b["text"] ?? ""));
-        return { text: textParts.join("\n"), reasoning };
+        return { text: textParts.join("\n"), reasoning, ...(toolCalls ? { toolCalls } : {}) };
       }
-      if (reasoning !== "") {
-        return { text: "", reasoning };
+      if (reasoning !== "" || toolCalls !== undefined) {
+        return { text: "", reasoning, ...(toolCalls ? { toolCalls } : {}) };
       }
     }
   }
@@ -328,16 +513,29 @@ export function extractPlaygroundResponse(payload: unknown): { text: string; rea
   if (Array.isArray(content)) {
     const thinkingParts: string[] = [];
     const textParts: string[] = [];
+    const toolCalls: PlaygroundToolCall[] = [];
     for (const block of content) {
       if (!isRecord(block)) continue;
       if (block["type"] === "thinking" && typeof block["thinking"] === "string") {
-        thinkingParts.push(block["thinking"]);
+        const clean = sanitizePlaygroundReasoning(block["thinking"]);
+        if (clean) thinkingParts.push(clean);
       } else if (block["type"] === "text" && typeof block["text"] === "string") {
         textParts.push(block["text"]);
+      } else if (block["type"] === "tool_use" && typeof block["name"] === "string") {
+        toolCalls.push({
+          ...(typeof block["id"] === "string" ? { id: block["id"] } : {}),
+          name: block["name"],
+          ...(isRecord(block["input"]) ? { arguments: JSON.stringify(block["input"]) } : {}),
+          status: "pending",
+        });
       }
     }
-    if (textParts.length > 0 || thinkingParts.length > 0) {
-      return { text: textParts.join("\n"), reasoning: thinkingParts.join("\n\n") };
+    if (textParts.length > 0 || thinkingParts.length > 0 || toolCalls.length > 0) {
+      return {
+        text: textParts.join("\n"),
+        reasoning: thinkingParts.join("\n\n"),
+        ...(toolCalls.length > 0 ? { toolCalls } : {}),
+      };
     }
   }
 
@@ -345,19 +543,41 @@ export function extractPlaygroundResponse(payload: unknown): { text: string; rea
   if (Array.isArray(output)) {
     const reasoningParts: string[] = [];
     const textParts: string[] = [];
+    const toolCalls: PlaygroundToolCall[] = [];
     for (const item of output) {
       if (!isRecord(item)) continue;
       if (item["type"] === "reasoning") {
         if (Array.isArray(item["summary"])) {
           for (const s of item["summary"]) {
-            if (isRecord(s) && typeof s["text"] === "string") reasoningParts.push(s["text"]);
+            if (isRecord(s) && typeof s["text"] === "string") {
+              const clean = sanitizePlaygroundReasoning(s["text"]);
+              if (clean) reasoningParts.push(clean);
+            }
           }
         }
         if (Array.isArray(item["content"])) {
           for (const c of item["content"]) {
-            if (isRecord(c) && typeof c["text"] === "string") reasoningParts.push(c["text"]);
+            if (isRecord(c) && typeof c["text"] === "string") {
+              const clean = sanitizePlaygroundReasoning(c["text"]);
+              if (clean) reasoningParts.push(clean);
+            }
           }
         }
+        continue;
+      }
+      if (item["type"] === "function_call" && typeof item["name"] === "string") {
+        const id =
+          typeof item["call_id"] === "string"
+            ? item["call_id"]
+            : typeof item["id"] === "string"
+              ? item["id"]
+              : undefined;
+        toolCalls.push({
+          ...(id ? { id } : {}),
+          name: item["name"],
+          ...(typeof item["arguments"] === "string" ? { arguments: item["arguments"] } : {}),
+          status: "pending",
+        });
         continue;
       }
       if (Array.isArray(item["content"])) {
@@ -374,8 +594,12 @@ export function extractPlaygroundResponse(payload: unknown): { text: string; rea
         : typeof payload["output_text"] === "string"
           ? payload["output_text"]
           : "";
-    if (fallbackText !== "" || reasoningParts.length > 0) {
-      return { text: fallbackText, reasoning: reasoningParts.join("\n\n") };
+    if (fallbackText !== "" || reasoningParts.length > 0 || toolCalls.length > 0) {
+      return {
+        text: fallbackText,
+        reasoning: reasoningParts.join("\n\n"),
+        ...(toolCalls.length > 0 ? { toolCalls } : {}),
+      };
     }
   }
 
@@ -392,4 +616,48 @@ export function derivedGatewayOrigin(gatewayListen: string): string {
   const idx = gatewayListen.lastIndexOf(":");
   const port = idx >= 0 ? gatewayListen.slice(idx + 1) : "8080";
   return `${proto}//${host}:${port}`;
+}
+
+function normalizeGatewayOrigin(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (trimmed === "") return "";
+  return /^[a-z][a-z0-9+.-]*:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+}
+
+/**
+ * Resolves the origin clients must call: a live tunnel wins over the configured
+ * public gateway URL, which wins over the loopback listener derived at runtime.
+ */
+export function resolveGatewayOrigin(
+  gatewayListen: string,
+  publicGatewayUrl?: string,
+  activeTunnelUrl?: string,
+): string {
+  const tunnelOrigin = normalizeGatewayOrigin(activeTunnelUrl ?? "");
+  if (tunnelOrigin !== "") return tunnelOrigin;
+  const publicOrigin = normalizeGatewayOrigin(publicGatewayUrl ?? "");
+  if (publicOrigin !== "") return publicOrigin;
+  return derivedGatewayOrigin(gatewayListen);
+}
+
+export interface GatewayPublishContext {
+  gatewayListen: string;
+  publicGatewayUrl?: string;
+  activeTunnelUrl?: string;
+}
+
+/**
+ * Reads the publish-facing gateway addresses. Both endpoints are optional at
+ * runtime (older servers, restarting hub), so failures degrade to loopback.
+ */
+export async function fetchGatewayPublishContext(): Promise<GatewayPublishContext> {
+  const [settings, tunnel] = await Promise.all([
+    apiRequest<HubSettingsView>("/api/hub/settings").catch(() => null),
+    apiRequest<TunnelStatus>("/api/hub/tunnel").catch(() => null),
+  ]);
+  return {
+    gatewayListen: settings?.effective?.gateway_listen ?? ":8080",
+    publicGatewayUrl: settings?.public_gateway_url,
+    activeTunnelUrl: tunnel?.running ? tunnel.public_url : undefined,
+  };
 }

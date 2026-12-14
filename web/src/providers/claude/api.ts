@@ -59,6 +59,11 @@ export const claudeApi = {
       method: "POST",
       body: JSON.stringify({ email }),
     }),
+  updateAccountProxy: (email: string, proxyId: string) =>
+    apiRequest<{ account: ClaudeAccount }>(`${BASE}/accounts/proxy`, {
+      method: "PATCH",
+      body: JSON.stringify({ email, proxy_id: proxyId }),
+    }),
   deleteAccount: (email: string) =>
     apiRequest<{ removed: number }>(`${BASE}/accounts/delete`, {
       method: "POST",

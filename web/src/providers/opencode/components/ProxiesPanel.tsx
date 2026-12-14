@@ -1,21 +1,39 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ChevronDown, Copy, Lock, Search, Square, Trash2 } from "lucide-react";
+import { Activity, ChevronDown, Copy, Lock, RefreshCw, Search, ShieldOff, Square, Trash2 } from "lucide-react";
 import { opencodeApi } from "../api";
-import type { OpenCodeSecretInput, OpenCodeSecretView, ProxyRowState } from "../types";
+import type {
+  OpenCodeProxyBlacklistEntry,
+  OpenCodeProxyBlacklistSnapshot,
+  OpenCodeProxyStatus,
+  OpenCodeSecretInput,
+  OpenCodeSecretView,
+  ProxyRowState,
+} from "../types";
 import {
   classifyProxyCheckResponse,
   formatDraftProxyDisplay,
   localizeProxyReason,
+  matchesProxyPoolFilter,
+  normalizeProxyLookupKey,
   resolveBulkProxyCopyLines,
+  resolveProxyOperationalInfo,
   runConcurrentQueue,
+  summarizeProxyPoolCounts,
   type ClassifiedProxyCheck,
+  type ProxyOperationalInfo,
+  type ProxyPoolFilter,
 } from "../helpers";
+import {
+  ProxyExclusionBadge,
+  ProxyPoolFilterTabs,
+  ProxyPoolSummaryBadges,
+} from "./ProxyStatusBadges";
 import { useI18n } from "../../../i18n";
 import { Badge, type BadgeTone } from "../../../components/Badge";
 import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
 import { Pagination } from "../../../components/Pagination";
 import { useToast } from "../../../components/Toast";
-import { copyText, formatProxyDisplay } from "../../../lib/format";
+import { copyText, formatNumber, formatProxyDisplay } from "../../../lib/format";
 
 const PAGE_SIZE = 50;
 
@@ -37,6 +55,7 @@ export interface WarpFormState {
 
 export function ProxiesPanel({
   savedProxies,
+  resetNonce,
   locked,
   proxyfile,
   proxyBindingsText,
@@ -45,8 +64,11 @@ export function ProxiesPanel({
   onProxyBindingsChange,
   onWarpChange,
   onInputsChange,
+  onDeleteSavedProxies,
+  onDraftDirtyChange,
 }: {
   savedProxies: readonly OpenCodeSecretView[];
+  resetNonce: number;
   locked: boolean;
   proxyfile: string;
   proxyBindingsText: string;
@@ -55,29 +77,41 @@ export function ProxiesPanel({
   onProxyBindingsChange: (next: string) => void;
   onWarpChange: (next: WarpFormState) => void;
   onInputsChange: (inputs: OpenCodeSecretInput[]) => void;
+  onDeleteSavedProxies: (ids: string[]) => Promise<boolean>;
+  onDraftDirtyChange?: (dirty: boolean) => void;
 }) {
-  const { t } = useI18n();
+  const { t, locale } = useI18n();
   const { pushToast } = useToast();
 
   const [savedRows, setSavedRows] = useState<ProxyManagedRow[]>([]);
   const [draftText, setDraftText] = useState("");
   const [draftRows, setDraftRows] = useState<ProxyManagedRow[]>([]);
-  const [removedIds, setRemovedIds] = useState<Set<string>>(() => new Set());
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
   const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<ProxyPoolFilter>("all");
   const [page, setPage] = useState(1);
+
+  const [blacklistSnapshot, setBlacklistSnapshot] = useState<OpenCodeProxyBlacklistSnapshot | null>(null);
+  const [runtimeProxies, setRuntimeProxies] = useState<OpenCodeProxyStatus[]>([]);
+  const [statusNowMs, setStatusNowMs] = useState(() => Date.now());
+  const [refreshingPool, setRefreshingPool] = useState(false);
+  const [clearingBlacklist, setClearingBlacklist] = useState(false);
+  const [confirmClearBlacklist, setConfirmClearBlacklist] = useState(false);
 
   const [checkRun, setCheckRun] = useState<{ completed: number; total: number } | null>(null);
   const [pendingCheckTargets, setPendingCheckTargets] = useState<ProxyManagedRow[] | null>(null);
   const [pendingRemoveTargets, setPendingRemoveTargets] = useState<ProxyManagedRow[] | null>(null);
+  const [deletingProxies, setDeletingProxies] = useState(false);
   const [copyMenuOpen, setCopyMenuOpen] = useState(false);
   const [pendingCopyTargets, setPendingCopyTargets] = useState<ProxyManagedRow[] | null>(null);
   const [revealingCopy, setRevealingCopy] = useState(false);
 
   const abortRef = useRef<AbortController | null>(null);
   const inFlightKeysRef = useRef<Set<string>>(new Set());
+  const poolLoadSeqRef = useRef(0);
   const selectPageRef = useRef<HTMLInputElement | null>(null);
   const copyPopoverRef = useRef<HTMLDivElement | null>(null);
+  const lastResetNonceRef = useRef(resetNonce);
 
   useEffect(() => {
     if (!copyMenuOpen) return;
@@ -119,13 +153,9 @@ export function ProxiesPanel({
     setCheckRun(null);
   }, []);
 
-  // Sync savedProxies from server config
+  // Sync savedProxies from server config without clearing unsaved drafts or check results on surviving rows
   useEffect(() => {
-    stopChecks();
-    setRemovedIds(new Set());
-    setSelectedKeys(new Set());
-    setDraftText("");
-    setDraftRows([]);
+    const validSavedKeys = new Set(savedProxies.map((item) => `id:${item.id}`));
     setSavedRows((prev) => {
       const prevMap = new Map(prev.map((r) => [r.key, r]));
       return savedProxies.map((item) => {
@@ -137,11 +167,71 @@ export function ProxiesPanel({
           : { key, input: { id: item.id }, display, state: "unchecked", result: null };
       });
     });
-  }, [savedProxies, stopChecks]);
+    setSelectedKeys((prev) => {
+      let changed = false;
+      const next = new Set<string>();
+      for (const k of prev) {
+        if (!k.startsWith("id:") || validSavedKeys.has(k)) {
+          next.add(k);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [savedProxies]);
+
+  // Reset drafts, selection, and check state only on explicit config reload/save cycles
+  useEffect(() => {
+    if (lastResetNonceRef.current === resetNonce) return;
+    lastResetNonceRef.current = resetNonce;
+    stopChecks();
+    setSelectedKeys(new Set());
+    setDraftText("");
+    setDraftRows([]);
+  }, [resetNonce, stopChecks]);
+
+  useEffect(() => {
+    onDraftDirtyChange?.(draftText.trim().length > 0);
+  }, [draftText, onDraftDirtyChange]);
 
   useEffect(() => {
     if (locked) stopChecks();
   }, [locked, stopChecks]);
+
+  const loadRuntimePoolStatus = useCallback(async (signal?: AbortSignal) => {
+    const seq = ++poolLoadSeqRef.current;
+    setRefreshingPool(true);
+    try {
+      const [blRes, monRes] = await Promise.allSettled([
+        opencodeApi.getProxyBlacklist(signal),
+        opencodeApi.getMonitor(signal),
+      ]);
+      if (signal?.aborted || seq !== poolLoadSeqRef.current) return;
+      if (blRes.status === "fulfilled") {
+        setBlacklistSnapshot(blRes.value);
+      }
+      if (monRes.status === "fulfilled") {
+        setRuntimeProxies(monRes.value.resources?.proxies ?? []);
+      }
+      setStatusNowMs(Date.now());
+    } finally {
+      if (!signal?.aborted && seq === poolLoadSeqRef.current) setRefreshingPool(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    void loadRuntimePoolStatus(controller.signal);
+    return () => controller.abort();
+  }, [loadRuntimePoolStatus, resetNonce]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (!document.hidden) setStatusNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   useEffect(() => () => stopChecks(), [stopChecks]);
 
@@ -175,22 +265,83 @@ export function ProxiesPanel({
   };
 
   const allRows = useMemo(
-    () =>
-      savedRows
-        .filter((r) => !r.input.id || !removedIds.has(r.input.id))
-        .concat(draftRows),
-    [savedRows, removedIds, draftRows],
+    () => savedRows.concat(draftRows),
+    [savedRows, draftRows],
   );
 
   useEffect(() => {
     onInputsChange(allRows.map((row) => ({ ...row.input })));
   }, [allRows, onInputsChange]);
 
+  const { blacklistById, blacklistByProxy } = useMemo(() => {
+    const byId = new Map<string, OpenCodeProxyBlacklistEntry>();
+    const byProxy = new Map<string, OpenCodeProxyBlacklistEntry>();
+    for (const entry of blacklistSnapshot?.entries ?? []) {
+      if (entry.id) byId.set(entry.id, entry);
+      if (entry.proxy) {
+        const display = formatProxyDisplay(entry.proxy);
+        byProxy.set(display, entry);
+        byProxy.set(normalizeProxyLookupKey(display), entry);
+      }
+    }
+    return { blacklistById: byId, blacklistByProxy: byProxy };
+  }, [blacklistSnapshot]);
+
+  const { runtimeById, runtimeByAddress } = useMemo(() => {
+    const byId = new Map<string, OpenCodeProxyStatus>();
+    const byAddress = new Map<string, OpenCodeProxyStatus>();
+    for (const item of runtimeProxies) {
+      if (item.id) byId.set(item.id, item);
+      if (item.address) {
+        const display = formatProxyDisplay(item.address);
+        byAddress.set(display, item);
+        byAddress.set(normalizeProxyLookupKey(display), item);
+      }
+    }
+    return { runtimeById: byId, runtimeByAddress: byAddress };
+  }, [runtimeProxies]);
+
+  const enrichedRows = useMemo(
+    () =>
+      allRows.map((row): ProxyManagedRow & { info: ProxyOperationalInfo } => {
+        const id = row.input.id ?? "";
+        const lookupKey = normalizeProxyLookupKey(row.display);
+        const blacklistEntry =
+          (id ? blacklistById.get(id) : undefined) ??
+          blacklistByProxy.get(row.display) ??
+          blacklistByProxy.get(lookupKey) ??
+          null;
+        const runtimeStatus =
+          (id ? runtimeById.get(id) : undefined) ??
+          runtimeByAddress.get(row.display) ??
+          runtimeByAddress.get(lookupKey) ??
+          null;
+        return {
+          ...row,
+          info: resolveProxyOperationalInfo({
+            checkState: row.state,
+            runtimeStatus,
+            blacklistEntry,
+            nowMs: statusNowMs,
+          }),
+        };
+      }),
+    [allRows, blacklistById, blacklistByProxy, runtimeByAddress, runtimeById, statusNowMs],
+  );
+
+  const poolCounts = useMemo(
+    () => summarizeProxyPoolCounts(enrichedRows.map((row) => row.info)),
+    [enrichedRows],
+  );
+
   const filteredRows = useMemo(() => {
     const q = search.trim().toLowerCase();
-    if (!q) return allRows;
-    return allRows.filter((row) => row.display.toLowerCase().includes(q));
-  }, [allRows, search]);
+    return enrichedRows.filter((row) => {
+      if (!matchesProxyPoolFilter(row.info, statusFilter)) return false;
+      if (q && !row.display.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [enrichedRows, search, statusFilter]);
 
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -199,17 +350,28 @@ export function ProxiesPanel({
     [filteredRows, safePage],
   );
 
+  const availableRows = useMemo(
+    () => enrichedRows.filter((r) => r.state === "available" && r.info.exclusionKind === null),
+    [enrichedRows],
+  );
+
   const counts = useMemo(() => {
     let checked = 0;
-    let available = 0;
-    let unavailable = 0;
-    for (const row of allRows) {
+    for (const row of enrichedRows) {
       if (row.state !== "unchecked" && row.state !== "checking") checked++;
-      if (row.state === "available") available++;
-      if (row.state === "unavailable") unavailable++;
     }
-    return { checked, available, unavailable };
-  }, [allRows]);
+    return { checked, available: availableRows.length, unavailable: poolCounts.dead };
+  }, [availableRows.length, enrichedRows, poolCounts.dead]);
+
+  const clearableRowCount = useMemo(
+    () => enrichedRows.filter((row) => row.info.canClearBlacklist).length,
+    [enrichedRows],
+  );
+
+  const activeBlacklistTotal = Math.max(
+    clearableRowCount,
+    (blacklistSnapshot?.blacklisted_429 ?? 0) + (blacklistSnapshot?.short_cooldown_429 ?? 0),
+  );
 
   const activeSelectedKeys = useMemo(() => {
     const valid = new Set(allRows.map((r) => r.key));
@@ -222,11 +384,6 @@ export function ProxiesPanel({
         ? allRows.filter((r) => activeSelectedKeys.has(r.key))
         : filteredRows,
     [activeSelectedKeys, allRows, filteredRows],
-  );
-
-  const availableRows = useMemo(
-    () => allRows.filter((r) => r.state === "available"),
-    [allRows],
   );
 
   const copyPreview = useMemo(
@@ -310,22 +467,81 @@ export function ProxiesPanel({
         abortRef.current = null;
         setCheckRun(null);
       }
+      if (!controller.signal.aborted) {
+        void loadRuntimePoolStatus();
+      }
     },
-    [locked, stopChecks, updateRowState],
+    [loadRuntimePoolStatus, locked, stopChecks, updateRowState],
   );
 
-  const executeRemove = (targets: ProxyManagedRow[]) => {
-    const targetKeys = new Set(targets.map((r) => r.key));
-    setRemovedIds((prev) => {
-      const next = new Set(prev);
-      for (const r of targets) {
-        if (r.input.id) next.add(r.input.id);
+  const executeClearBlacklist = async (target?: { id?: string; proxy?: string }) => {
+    if (clearingBlacklist) return;
+    setClearingBlacklist(true);
+    try {
+      const res = await opencodeApi.clearProxyBlacklist(target);
+      const seq = ++poolLoadSeqRef.current;
+      setBlacklistSnapshot(res.snapshot);
+      setStatusNowMs(Date.now());
+      setConfirmClearBlacklist(false);
+      pushToast(
+        res.cleared > 0
+          ? t("oc.proxy.clearedBlacklist", formatNumber(res.cleared, locale))
+          : t("oc.proxy.clearBlacklistNone"),
+        res.cleared > 0 ? "ok" : "info",
+      );
+      void opencodeApi
+        .getMonitor()
+        .then((mon) => {
+          if (seq === poolLoadSeqRef.current) {
+            setRuntimeProxies(mon.resources?.proxies ?? []);
+            setStatusNowMs(Date.now());
+          }
+        })
+        .catch(() => undefined);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "bad");
+    } finally {
+      setClearingBlacklist(false);
+    }
+  };
+
+  const executeRemove = async (targets: ProxyManagedRow[]) => {
+    const savedIds: string[] = [];
+    const draftKeys = new Set<string>();
+    const targetKeys = new Set<string>();
+
+    for (const row of targets) {
+      targetKeys.add(row.key);
+      if (row.input.id) {
+        savedIds.push(row.input.id);
+      } else {
+        draftKeys.add(row.key);
       }
-      return next;
-    });
-    const nextDrafts = draftRows.filter((r) => !targetKeys.has(r.key));
-    setDraftRows(nextDrafts);
-    setDraftText(nextDrafts.map((r) => r.input.value ?? "").join("\n"));
+    }
+
+    if (savedIds.length > 0) {
+      setDeletingProxies(true);
+      let ok = false;
+      try {
+        ok = await onDeleteSavedProxies(savedIds);
+      } finally {
+        setDeletingProxies(false);
+        setPendingRemoveTargets(null);
+      }
+      if (!ok) return;
+    } else {
+      setPendingRemoveTargets(null);
+    }
+
+    if (draftKeys.size > 0) {
+      const nextDrafts = draftRows.filter((r) => !draftKeys.has(r.key));
+      setDraftRows(nextDrafts);
+      setDraftText(nextDrafts.map((r) => r.input.value ?? "").join("\n"));
+      if (savedIds.length === 0) {
+        pushToast(t("oc.proxy.draftRemoved", draftKeys.size), "info");
+      }
+    }
+
     setSelectedKeys((prev) => {
       const next = new Set(prev);
       for (const k of targetKeys) next.delete(k);
@@ -394,8 +610,8 @@ export function ProxiesPanel({
       {/* Left: Inline Proxies Card (Full-Viewport Height) */}
       <div className="xl:col-span-8 panel-surface flex flex-col min-h-0 gap-2 p-3">
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-            <h3 className="text-xs font-semibold text-[var(--text-1)]">{t("oc.proxy.title")}</h3>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <h3 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.proxy.title")}</h3>
             <p className="text-[11px] text-[var(--text-2)] tabular-nums">
               {t(
                 "oc.proxy.summary",
@@ -406,25 +622,70 @@ export function ProxiesPanel({
                 counts.unavailable,
               )}
             </p>
-          </div>
-
-          <div className="relative w-full sm:w-52">
-            <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-[var(--text-3)]" />
-            <input
-              type="text"
-              value={search}
-              disabled={locked}
-              onChange={(e) => {
-                setSearch(e.target.value);
+            <ProxyPoolSummaryBadges
+              counts={poolCounts}
+              onSelectFilter={(next) => {
+                setStatusFilter(next);
                 setPage(1);
               }}
-              onKeyDown={(e) => {
-                if (e.key === "Enter") e.preventDefault();
-              }}
-              placeholder={t("oc.proxy.search")}
-              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)]"
             />
           </div>
+
+          <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
+            <button
+              type="button"
+              disabled={refreshingPool || locked}
+              onClick={() => void loadRuntimePoolStatus()}
+              title={t("oc.common.refresh")}
+              aria-label={t("oc.common.refresh")}
+              className="inline-flex items-center justify-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-1.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+            >
+              <RefreshCw
+                className={`h-3.5 w-3.5 ${refreshingPool ? "animate-spin" : ""}`}
+                strokeWidth={1.75}
+              />
+            </button>
+            <div className="relative flex-1 sm:w-52">
+              <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-[var(--text-3)]" />
+              <input
+                type="text"
+                value={search}
+                disabled={locked}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setPage(1);
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter") e.preventDefault();
+                }}
+                placeholder={t("oc.proxy.search")}
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)]"
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-1.5">
+          <ProxyPoolFilterTabs
+            value={statusFilter}
+            counts={poolCounts}
+            disabled={locked}
+            onChange={(next) => {
+              setStatusFilter(next);
+              setPage(1);
+            }}
+          />
+          {activeBlacklistTotal > 0 && (
+            <button
+              type="button"
+              disabled={busy || clearingBlacklist}
+              onClick={() => setConfirmClearBlacklist(true)}
+              className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--warn)] hover:bg-[var(--warn-bg)] disabled:opacity-50"
+            >
+              <ShieldOff className="h-3 w-3" strokeWidth={1.75} />
+              <span>{t("oc.proxy.clearBlacklistAll", formatNumber(activeBlacklistTotal, locale))}</span>
+            </button>
+          )}
         </div>
 
         {/* Action Toolbar */}
@@ -482,7 +743,7 @@ export function ProxiesPanel({
             disabled={busy || counts.unavailable === 0}
             onClick={() =>
               setSelectedKeys(
-                new Set(allRows.filter((r) => r.state === "unavailable").map((r) => r.key)),
+                new Set(enrichedRows.filter((r) => r.info.checkDead).map((r) => r.key)),
               )
             }
             className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--text-2)] hover:bg-[var(--surface-2)] disabled:opacity-50"
@@ -681,10 +942,17 @@ export function ProxiesPanel({
                     </td>
                     <td className="px-2 py-1">
                       <div className="flex flex-col gap-0.5">
-                        <div>
+                        <div className="flex flex-wrap items-start gap-1">
                           <Badge tone={stateTone(row.state)}>
                             {t(`oc.proxy.state.${row.state}`)}
                           </Badge>
+                          {row.info.runtimeDead &&
+                            row.state !== "unavailable" &&
+                            row.state !== "inconclusive" &&
+                            row.state !== "rejected" && (
+                              <Badge tone="bad">{t("oc.proxy.badge.runtimeDead")}</Badge>
+                            )}
+                          <ProxyExclusionBadge info={row.info} locale={locale} showDetail />
                         </div>
                         {row.result && (
                           <span className="text-[10px] text-[var(--text-3)]">
@@ -701,6 +969,20 @@ export function ProxiesPanel({
                     </td>
                     <td className="px-2 py-1 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
+                        {row.info.canClearBlacklist && (
+                          <button
+                            type="button"
+                            disabled={busy || clearingBlacklist}
+                            onClick={() =>
+                              void executeClearBlacklist(
+                                row.input.id ? { id: row.input.id } : { proxy: row.display },
+                              )
+                            }
+                            className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--warn)] hover:bg-[var(--warn-bg)] disabled:opacity-50"
+                          >
+                            {t("oc.proxy.unblacklist")}
+                          </button>
+                        )}
                         <button
                           type="button"
                           disabled={busy}
@@ -758,7 +1040,7 @@ export function ProxiesPanel({
         </div>
 
         <div className="panel-surface shrink-0 flex flex-col gap-2 p-2.5">
-          <h3 className="text-xs font-semibold text-[var(--text-1)]">{t("oc.proxy.file")}</h3>
+          <h3 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.proxy.file")}</h3>
           <input
             type="text"
             aria-label={t("oc.proxy.file")}
@@ -783,7 +1065,7 @@ export function ProxiesPanel({
 
         <div className="panel-surface shrink-0 flex flex-col gap-2 p-2.5">
           <div className="flex flex-col gap-0.5">
-            <h3 className="text-xs font-semibold text-[var(--text-1)]">{t("oc.warp.title")}</h3>
+            <h3 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.warp.title")}</h3>
             <p className="text-[11px] leading-snug text-[var(--text-3)]">{t("oc.warp.hint")}</p>
           </div>
           <div className="flex flex-wrap gap-x-3 gap-y-1">
@@ -878,11 +1160,11 @@ export function ProxiesPanel({
         confirmLabel={t("oc.common.remove")}
         cancelLabel={t("oc.common.cancel")}
         danger
+        busy={deletingProxies}
         onCancel={() => setPendingRemoveTargets(null)}
         onConfirm={() => {
           const targets = pendingRemoveTargets ?? [];
-          setPendingRemoveTargets(null);
-          executeRemove(targets);
+          void executeRemove(targets);
         }}
       />
 
@@ -897,6 +1179,19 @@ export function ProxiesPanel({
         busy={revealingCopy}
         onCancel={() => setPendingCopyTargets(null)}
         onSubmit={(pw) => void handleRevealCopySubmit(pw)}
+      />
+
+      {/* Confirm Clear 429 Proxy Blacklist */}
+      <ConfirmModal
+        open={confirmClearBlacklist}
+        title={t("oc.proxy.clearBlacklistTitle")}
+        message={t("oc.proxy.clearBlacklistConfirm", formatNumber(activeBlacklistTotal, locale))}
+        confirmLabel={t("oc.proxy.clearBlacklistAll", formatNumber(activeBlacklistTotal, locale))}
+        cancelLabel={t("oc.common.cancel")}
+        danger
+        busy={clearingBlacklist}
+        onCancel={() => setConfirmClearBlacklist(false)}
+        onConfirm={() => void executeClearBlacklist()}
       />
     </div>
   );

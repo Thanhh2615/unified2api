@@ -1,24 +1,73 @@
-import { Suspense, useCallback, useEffect, useState } from "react";
-import { apiRequest, bumpSessionVersion, setCsrfToken, setUnauthorizedHandler } from "./lib/api";
-import { buildHash, parseDashboardHash, type ParsedRoute } from "./lib/routing";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
+import { apiRequest, bumpSessionVersion, getSessionVersion, setCsrfToken, setUnauthorizedHandler } from "./lib/api";
+import {
+  buildHash,
+  canonicalizeRedirectHash,
+  isOpenRouterOAuthCallbackPath,
+  parseDashboardHash,
+  type ParsedRoute,
+} from "./lib/routing";
 import { applyThemeMode, getStoredThemeMode, type ThemeMode } from "./lib/theme";
 import { I18nProvider, useI18n } from "./i18n";
 import { ToastProvider, useToast } from "./components/Toast";
 import { LoginView } from "./components/LoginView";
 import { AppSidebar, TopUtilityBar } from "./components/TopNav";
-import { CommandPalette } from "./components/CommandPalette";
 import { UpstreamUpdatesModal } from "./components/UpstreamUpdatesModal";
-import { HubOverviewPage } from "./pages/hub/OverviewPage";
-import { HubApiKeysPage } from "./pages/hub/ApiKeysPage";
-import { HubPlaygroundPage } from "./pages/hub/PlaygroundPage";
-import { HubAccessPage } from "./pages/hub/AccessPage";
-import { HubSettingsPage } from "./pages/hub/SettingsPage";
+import { OpenRouterOAuthCallbackPage } from "./pages/hub/OpenRouterOAuthCallbackPage";
 import { findProviderModule, getProviderModules, registerProviderModules } from "./providers/registry";
 import { opencodeModule } from "./providers/opencode";
 import { claudeModule } from "./providers/claude";
+import { cmdcodeModule } from "./providers/cmdcode";
+import { geminiModule } from "./providers/gemini";
+import { codebuddyModule } from "./providers/codebuddy";
+import { chatgptModule } from "./providers/chatgpt";
+import { openrouterModule } from "./providers/openrouter";
+import { cloudflareModule } from "./providers/cloudflare";
+import { nvidianimModule } from "./providers/nvidianim";
 import type { HubOverviewResponse, SessionInfo, UpstreamUpdatesSnapshot } from "./types/hub";
 
-registerProviderModules([opencodeModule, claudeModule]);
+registerProviderModules([
+  opencodeModule,
+  claudeModule,
+  cmdcodeModule,
+  geminiModule,
+  codebuddyModule,
+  chatgptModule,
+  openrouterModule,
+  cloudflareModule,
+  nvidianimModule,
+]);
+
+const HubOverviewPage = lazy(async () => ({ default: (await import("./pages/hub/OverviewPage")).HubOverviewPage }));
+const HubApiKeysPage = lazy(async () => ({ default: (await import("./pages/hub/ApiKeysPage")).HubApiKeysPage }));
+const HubPlaygroundPage = lazy(async () => ({ default: (await import("./pages/hub/PlaygroundPage")).HubPlaygroundPage }));
+const HubAccessPage = lazy(async () => ({ default: (await import("./pages/hub/AccessPage")).HubAccessPage }));
+const HubSettingsPage = lazy(async () => ({ default: (await import("./pages/hub/SettingsPage")).HubSettingsPage }));
+const CommandPalette = lazy(async () => ({ default: (await import("./components/CommandPalette")).CommandPalette }));
+const ReleaseUpdateModal = lazy(async () => ({ default: (await import("./components/ReleaseUpdateModal")).ReleaseUpdateModal }));
+const ProcessRestartModal = lazy(async () => ({ default: (await import("./components/ProcessRestartModal")).ProcessRestartModal }));
+
+const UnifiedOverviewLazy = lazy(async () => ({
+  default: (await import("./providers/_shared/freekit/UnifiedOverviewPage")).UnifiedOverviewPage,
+}));
+const UnifiedKeysLazy = lazy(async () => ({
+  default: (await import("./providers/_shared/freekit/UnifiedKeysPage")).UnifiedKeysPage,
+}));
+const UnifiedMirrorLazy = lazy(async () => ({
+  default: (await import("./providers/_shared/freekit/UnifiedMirrorPage")).UnifiedMirrorPage,
+}));
+const UnifiedModelsLazy = lazy(async () => ({
+  default: (await import("./providers/_shared/freekit/UnifiedModelsPage")).UnifiedModelsPage,
+}));
+const FreePoolLazy = lazy(async () => ({
+  default: (await import("./providers/_shared/freekit/FreePoolPage")).FreePoolPage,
+}));
+const UnifiedLogsLazy = lazy(async () => ({
+  default: (await import("./providers/_shared/freekit/UnifiedLogsPage")).UnifiedLogsPage,
+}));
+const UnifiedConfigLazy = lazy(async () => ({
+  default: (await import("./providers/_shared/freekit/UnifiedConfigPage")).UnifiedConfigPage,
+}));
 
 const SIDEBAR_COLLAPSED_KEY = "unified2api.ui.sidebar.collapsed";
 
@@ -42,11 +91,40 @@ function DashboardApp() {
   const [sidebarCollapsed, setSidebarCollapsed] = useState<boolean>(readSidebarCollapsed);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const paletteVisited = useRef(false);
+  const updatesVisited = useRef(false);
+  const restartVisited = useRef(false);
+  if (paletteOpen) paletteVisited.current = true;
   const [livePoll, setLivePoll] = useState(true);
   const [overviewSnapshot, setOverviewSnapshot] = useState<HubOverviewResponse | null>(null);
+  const [overviewLoading, setOverviewLoading] = useState(false);
+  const [overviewError, setOverviewError] = useState("");
+  const overviewRequest = useRef<{ version: number; promise: Promise<void> } | null>(null);
+  const statusErrorText = useRef(t("status.error"));
+  statusErrorText.current = t("status.error");
   const [updatesOpen, setUpdatesOpen] = useState(false);
   const [updatesSnapshot, setUpdatesSnapshot] = useState<UpstreamUpdatesSnapshot | null>(null);
   const [checkingUpdates, setCheckingUpdates] = useState(false);
+  const [updateBusy, setUpdateBusy] = useState(false);
+  const [restartBusy, setRestartBusy] = useState(false);
+  const [restartModal, setRestartModal] = useState<{ open: boolean; reason?: string }>({ open: false });
+  const processBusy = updateBusy || restartBusy;
+  if (updatesOpen) updatesVisited.current = true;
+  if (restartModal.open) restartVisited.current = true;
+  const processBusyRef = useRef(false);
+  processBusyRef.current = processBusy;
+
+  const handleUpdateBusyChange = useCallback((busy: boolean) => {
+    setUpdateBusy(busy);
+  }, []);
+
+  const handleRestartBusyChange = useCallback((busy: boolean) => {
+    setRestartBusy(busy);
+  }, []);
+
+  const requestRestart = useCallback((reason?: string) => {
+    setRestartModal({ open: true, reason });
+  }, []);
 
   const cycleTheme = useCallback(() => {
     const order: ThemeMode[] = ["auto", "light", "dark"];
@@ -79,13 +157,32 @@ function DashboardApp() {
   );
 
   useEffect(() => {
-    const onHash = () => setRoute(parseDashboardHash(window.location.hash, getProviderModules()));
+    const initialHash = window.location.hash;
+    const initialCanonical = canonicalizeRedirectHash(
+      initialHash,
+      parseDashboardHash(initialHash, getProviderModules()),
+    );
+    if (initialCanonical) {
+      window.history.replaceState(null, "", initialCanonical);
+    }
+    const onHash = () => {
+      const rawHash = window.location.hash;
+      const parsed = parseDashboardHash(rawHash, getProviderModules());
+      const canonical = canonicalizeRedirectHash(rawHash, parsed);
+      if (canonical) {
+        window.history.replaceState(null, "", canonical);
+      }
+      setRoute(parsed);
+    };
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
 
   useEffect(() => {
     setUnauthorizedHandler(() => {
+      // During self-update or manual process restart, the restarted process clears in-memory sessions;
+      // keep the active modal mounted so its /api/hub/healthz poller triggers a clean page reload.
+      if (processBusyRef.current) return;
       bumpSessionVersion();
       setSession(null);
       setOverviewSnapshot(null);
@@ -126,13 +223,27 @@ function DashboardApp() {
     [pushToast, t],
   );
 
-  const loadOverviewSnapshot = useCallback(async () => {
-    try {
-      const res = await apiRequest<HubOverviewResponse>("/api/hub/overview");
-      setOverviewSnapshot(res);
-    } catch {
-      // background status pill refresh ignores transient errors
-    }
+  const loadOverviewSnapshot = useCallback(() => {
+    const version = getSessionVersion();
+    if (overviewRequest.current?.version === version) return overviewRequest.current.promise;
+    setOverviewLoading(true);
+    const request = apiRequest<HubOverviewResponse>("/api/hub/overview")
+      .then((res) => {
+        if (version !== getSessionVersion()) return;
+        setOverviewSnapshot(res);
+        setOverviewError("");
+      })
+      .catch((err: unknown) => {
+        if (version !== getSessionVersion() || (err instanceof DOMException && err.name === "AbortError")) return;
+        setOverviewError(err instanceof Error ? err.message : statusErrorText.current);
+      })
+      .finally(() => {
+        if (overviewRequest.current?.promise !== request) return;
+        overviewRequest.current = null;
+        setOverviewLoading(false);
+      });
+    overviewRequest.current = { version, promise: request };
+    return request;
   }, []);
 
   useEffect(() => {
@@ -150,14 +261,21 @@ function DashboardApp() {
   }, [loadOverviewSnapshot, loadUpdates]);
 
   useEffect(() => {
-    if (!session || !livePoll) return;
+    if (!session || !livePoll || processBusy) return;
     const timer = window.setInterval(() => {
       if (!document.hidden) {
         void loadOverviewSnapshot();
       }
     }, 15000);
     return () => window.clearInterval(timer);
-  }, [session, livePoll, loadOverviewSnapshot]);
+  }, [session, livePoll, processBusy, loadOverviewSnapshot]);
+
+  const openUpdatesModal = useCallback(() => {
+    setUpdatesOpen(true);
+    if (!updatesSnapshot) {
+      void loadUpdates(false);
+    }
+  }, [loadUpdates, updatesSnapshot]);
 
   const handleLogout = async () => {
     try {
@@ -198,6 +316,8 @@ function DashboardApp() {
   const modules = getProviderModules();
   const activeProvider = findProviderModule(route.section);
   const ActiveProviderTab = activeProvider?.tabs.find((tb) => tb.id === route.tab)?.component;
+  const effectiveChannel = session.channel ?? updatesSnapshot?.channel ?? "dev";
+  const restartSupported = Boolean(overviewSnapshot?.restart_supported ?? session.restart_supported);
 
   return (
     <div className="min-h-screen lg:h-screen lg:overflow-hidden flex flex-col lg:flex-row bg-[var(--bg)]">
@@ -212,8 +332,10 @@ function DashboardApp() {
         activeSection={route.section}
         activeTab={route.tab}
         modules={modules}
-        overview={overviewSnapshot}
         version={session.version}
+        channel={effectiveChannel}
+        overview={overviewSnapshot}
+        gatewayListen={session.listeners.gateway_listen}
         collapsed={sidebarCollapsed}
         mobileOpen={mobileMenuOpen}
         onToggleCollapse={toggleSidebarCollapsed}
@@ -233,16 +355,13 @@ function DashboardApp() {
           livePoll={livePoll}
           hasUpdates={Boolean(updatesSnapshot?.any_update)}
           checkingUpdates={checkingUpdates}
+          restartingProcess={restartBusy}
           onToggleMobileMenu={() => setMobileMenuOpen(true)}
           onNavigate={navigate}
           onOpenCommandPalette={() => setPaletteOpen(true)}
           onToggleLivePoll={() => setLivePoll((prev) => !prev)}
-          onOpenUpdates={() => {
-            setUpdatesOpen(true);
-            if (!updatesSnapshot) {
-              void loadUpdates(false);
-            }
-          }}
+          onOpenUpdates={openUpdatesModal}
+          onRequestRestart={() => requestRestart()}
           onCycleTheme={cycleTheme}
           onLogout={() => void handleLogout()}
         />
@@ -250,16 +369,16 @@ function DashboardApp() {
         <main
           id="main-content"
           tabIndex={-1}
-          className="flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden px-4 py-3 outline-none"
+          className="editorial-canvas flex-1 min-h-0 flex flex-col overflow-y-auto lg:overflow-hidden px-4 py-3 lg:px-5 lg:py-2.5 outline-none"
         >
+          <Suspense fallback={<div className="p-8 text-[13px] text-[var(--text-3)]">{t("common.loading")}</div>}>
           {route.section === "hub" && route.tab === "overview" && (
             <HubOverviewPage
               onNavigate={navigate}
-              updatesSnapshot={updatesSnapshot}
-              onOpenUpdates={() => setUpdatesOpen(true)}
-              initialOverview={overviewSnapshot}
-              onOverviewLoaded={setOverviewSnapshot}
-              livePoll={livePoll}
+              data={overviewSnapshot}
+              loading={overviewLoading}
+              error={overviewError}
+              onRefresh={() => void loadOverviewSnapshot()}
             />
           )}
           {route.section === "hub" && route.tab === "keys" && <HubApiKeysPage />}
@@ -273,6 +392,7 @@ function DashboardApp() {
           {route.section === "hub" && route.tab === "settings" && (
             <HubSettingsPage
               session={session}
+              onRequestRestart={requestRestart}
               onAccountUpdated={() => {
                 bumpSessionVersion();
                 setCsrfToken("");
@@ -280,6 +400,50 @@ function DashboardApp() {
                 setOverviewSnapshot(null);
               }}
             />
+          )}
+          </Suspense>
+          {route.section === "free" && (
+            <Suspense
+              fallback={
+                <div className="flex-1 flex items-center justify-center p-8 text-[13px] text-[var(--text-3)]">
+                  {t("common.loading")}
+                </div>
+              }
+            >
+              {route.tab === "overview" && <UnifiedOverviewLazy onNavigate={navigate} />}
+              {route.tab === "keys" && (
+                <UnifiedKeysLazy
+                  initialProvider={route.query["provider"]}
+                  onNavigate={navigate}
+                />
+              )}
+              {route.tab === "mirror" && (
+                <UnifiedMirrorLazy
+                  initialProvider={route.query["provider"] ?? route.query["tab"]}
+                  initialEmail={route.query["email"]}
+                  initialPoolOpen={route.query["pool"] === "1"}
+                  onNavigate={navigate}
+                  onRequestRestart={requestRestart}
+                />
+              )}
+              {route.tab === "models" && (
+                <UnifiedModelsLazy
+                  initialProvider={route.query["provider"]}
+                  onNavigate={navigate}
+                />
+              )}
+              {route.tab === "pool" && <FreePoolLazy />}
+              {route.tab === "logs" && (
+                <UnifiedLogsLazy initialProvider={route.query["provider"]} />
+              )}
+              {route.tab === "config" && (
+                <UnifiedConfigLazy
+                  initialProvider={route.query["provider"]}
+                  onNavigate={navigate}
+                  onRequestRestart={requestRestart}
+                />
+              )}
+            </Suspense>
           )}
           {ActiveProviderTab && (
             <Suspense
@@ -289,43 +453,76 @@ function DashboardApp() {
                 </div>
               }
             >
-              <ActiveProviderTab />
+              <ActiveProviderTab onRequestRestart={requestRestart} />
             </Suspense>
           )}
         </main>
       </div>
 
-      <CommandPalette
+      <Suspense fallback={null}>
+      {paletteVisited.current && <CommandPalette
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         modules={modules}
         gatewayListen={session.listeners.gateway_listen}
+        channel={effectiveChannel}
         onNavigate={navigate}
         onCycleTheme={cycleTheme}
-        onOpenUpdates={() => {
-          setUpdatesOpen(true);
-          if (!updatesSnapshot) {
-            void loadUpdates(false);
-          }
-        }}
-      />
+        onOpenUpdates={openUpdatesModal}
+        onRequestRestart={() => requestRestart()}
+      />}
 
-      <UpstreamUpdatesModal
-        open={updatesOpen}
-        onClose={() => setUpdatesOpen(false)}
-        snapshot={updatesSnapshot}
-        checking={checkingUpdates}
-        onCheckNow={() => void loadUpdates(true)}
-      />
+      {restartVisited.current && <ProcessRestartModal
+        open={restartModal.open}
+        reason={restartModal.reason}
+        restartSupported={restartSupported}
+        onClose={() => setRestartModal({ open: false })}
+        onBusyChange={handleRestartBusyChange}
+      />}
+
+      {effectiveChannel === "production" ? (
+        updatesVisited.current && <ReleaseUpdateModal
+          open={updatesOpen}
+          onClose={() => setUpdatesOpen(false)}
+          snapshot={updatesSnapshot}
+          checking={checkingUpdates}
+          currentVersion={session.version}
+          channel={effectiveChannel}
+          onCheckNow={() => void loadUpdates(true)}
+          onBusyChange={handleUpdateBusyChange}
+        />
+      ) : (
+        <UpstreamUpdatesModal
+          open={updatesOpen}
+          onClose={() => setUpdatesOpen(false)}
+          snapshot={updatesSnapshot}
+          checking={checkingUpdates}
+          onCheckNow={() => void loadUpdates(true)}
+        />
+      )}
+      </Suspense>
     </div>
   );
 }
 
 export function App() {
+  const [isOAuthCallback, setIsOAuthCallback] = useState<boolean>(() =>
+    typeof window !== "undefined" && isOpenRouterOAuthCallbackPath(window.location.pathname),
+  );
+
+  const handleOAuthComplete = useCallback(() => {
+    window.location.hash = "#free/keys?provider=openrouter";
+    setIsOAuthCallback(false);
+  }, []);
+
   return (
     <I18nProvider>
       <ToastProvider>
-        <DashboardApp />
+        {isOAuthCallback ? (
+          <OpenRouterOAuthCallbackPage onComplete={handleOAuthComplete} />
+        ) : (
+          <DashboardApp />
+        )}
       </ToastProvider>
     </I18nProvider>
   );

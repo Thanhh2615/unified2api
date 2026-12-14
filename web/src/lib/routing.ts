@@ -12,6 +12,39 @@ export interface RouteModuleMeta {
 
 const HUB_TABS = new Set(["overview", "keys", "playground", "access", "settings"]);
 
+export const FREE_TABS = new Set(["overview", "keys", "mirror", "models", "pool", "logs", "config"]);
+
+export const FREE_MIRROR_PROVIDER_IDS = [
+  "claude",
+  "openrouter",
+  "cloudflare",
+  "nvidia-nim",
+  "gemini",
+  "codebuddy",
+  "chatgpt",
+] as const;
+
+export const WEB_MIRROR_PROVIDER_IDS = ["claude", "gemini"] as const;
+export type WebMirrorProviderId = (typeof WEB_MIRROR_PROVIDER_IDS)[number];
+
+const FREE_MIRROR_PROVIDER_SET = new Set<string>(FREE_MIRROR_PROVIDER_IDS);
+const WEB_MIRROR_PROVIDER_SET = new Set<string>(WEB_MIRROR_PROVIDER_IDS);
+
+export function isFreeMirrorProviderId(id: string): boolean {
+  return FREE_MIRROR_PROVIDER_SET.has(id);
+}
+
+export function isWebMirrorProviderId(id: string): id is WebMirrorProviderId {
+  return WEB_MIRROR_PROVIDER_SET.has(id);
+}
+
+export const OPENROUTER_OAUTH_CALLBACK_PATH = "/oauth/openrouter/callback";
+
+export function isOpenRouterOAuthCallbackPath(pathname: string): boolean {
+  const normalized = pathname.trim().replace(/\/+$/, "") || "/";
+  return normalized === OPENROUTER_OAUTH_CALLBACK_PATH;
+}
+
 const LEGACY_TOP_ALIASES: Record<string, { section: string; tab: string }> = {
   guide: { section: "hub", tab: "access" },
   usage: { section: "opencode", tab: "overview" },
@@ -49,6 +82,24 @@ export function buildHash(
   return qs ? `${base}?${qs}` : base;
 }
 
+/**
+ * Returns the canonical hash for legacy alias or redirected routes, or null
+ * when the current hash already targets its resolved section and tab.
+ */
+export function canonicalizeRedirectHash(rawHash: string, parsed: ParsedRoute): string | null {
+  if (!rawHash || rawHash === "#") return null;
+  const trimmed = rawHash.startsWith("#") ? rawHash.slice(1) : rawHash;
+  const qIdx = trimmed.indexOf("?");
+  const pathPart = qIdx >= 0 ? trimmed.slice(0, qIdx) : trimmed;
+  const slashIdx = pathPart.indexOf("/");
+  const rawSection = slashIdx >= 0 ? pathPart.slice(0, slashIdx) : pathPart;
+  const rawTab = slashIdx >= 0 ? pathPart.slice(slashIdx + 1) : "";
+  const isRedirected = rawSection !== parsed.section || (rawTab !== "" && rawTab !== parsed.tab);
+  if (!isRedirected) return null;
+  const canonical = buildHash(parsed.section, parsed.tab, parsed.query);
+  return rawHash !== canonical ? canonical : null;
+}
+
 export function parseDashboardHash(
   hash: string,
   modules: readonly RouteModuleMeta[],
@@ -71,6 +122,21 @@ export function parseDashboardHash(
     return { section: "hub", tab: resolvedTab, query };
   }
 
+  if (first === "free") {
+    const resolvedTab = second && FREE_TABS.has(second) ? second : "overview";
+    if (resolvedTab === "mirror") {
+      const targetProvider = query["provider"] ?? query["tab"];
+      if (targetProvider && isFreeMirrorProviderId(targetProvider) && !query["provider"]) {
+        return {
+          section: "free",
+          tab: "mirror",
+          query: { ...query, provider: targetProvider },
+        };
+      }
+    }
+    return { section: "free", tab: resolvedTab, query };
+  }
+
   if (first === "claude" && second === "pool") {
     return {
       section: "claude",
@@ -79,12 +145,33 @@ export function parseDashboardHash(
     };
   }
 
+  if (first === "cmdcode" && second === "logs") {
+    return {
+      section: "cmdcode",
+      tab: "config",
+      query: { ...query, focus: query["focus"] ?? "logs" },
+    };
+  }
+
   const mod = modules.find((m) => m.id === first);
+  if (
+    isFreeMirrorProviderId(first) &&
+    second === "mirror" &&
+    (!mod || !mod.tabs.some((tb) => tb.id === "mirror"))
+  ) {
+    return {
+      section: "free",
+      tab: "mirror",
+      query: { ...query, provider: first },
+    };
+  }
+
   if (mod) {
-    const tabExists = Boolean(second && mod.tabs.some((tb) => tb.id === second));
+    const mappedTab = second === "keys" && mod.tabs.some((tb) => tb.id === "accounts") ? "accounts" : second;
+    const tabExists = Boolean(mappedTab && mod.tabs.some((tb) => tb.id === mappedTab));
     return {
       section: mod.id,
-      tab: tabExists && second ? second : mod.defaultTab,
+      tab: tabExists && mappedTab ? mappedTab : mod.defaultTab,
       query,
     };
   }

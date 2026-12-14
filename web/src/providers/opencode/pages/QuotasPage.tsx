@@ -33,6 +33,7 @@ export function OpenCodeQuotasPage() {
 
   // Free Availability state
   const [availability, setAvailability] = useState<OpenCodeAvailabilityItem[]>([]);
+  const [availLoaded, setAvailLoaded] = useState(false);
   const [freeSearch, setFreeSearch] = useState("");
   const [availLoading, setAvailLoading] = useState(false);
   const [availError, setAvailError] = useState("");
@@ -64,6 +65,7 @@ export function OpenCodeQuotasPage() {
     try {
       const res = await opencodeApi.getAvailability();
       setAvailability(res.models ?? []);
+      setAvailLoaded(true);
     } catch (err) {
       setAvailError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -130,6 +132,7 @@ export function OpenCodeQuotasPage() {
     try {
       const res = await opencodeApi.probeModels();
       setAvailability(res.models ?? []);
+      setAvailLoaded(true);
       pushToast(t("oc.quotas.probeScheduled"), "info");
       if (probeTimeoutRef.current !== null) {
         window.clearTimeout(probeTimeoutRef.current);
@@ -153,6 +156,7 @@ export function OpenCodeQuotasPage() {
     try {
       const res = await fn();
       setAvailability(res.models ?? []);
+      setAvailLoaded(true);
       pushToast(t("oc.quotas.actionSuccess", model), "ok");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -185,6 +189,9 @@ export function OpenCodeQuotasPage() {
 
   return (
     <div className="lg:h-full lg:min-h-0 flex-1 flex flex-col gap-2.5">
+      <h1 className="shrink-0 text-[20px] font-semibold tracking-[-0.02em] leading-tight text-[var(--text-1)]">
+        {t("oc.quotas.title")}
+      </h1>
       {/* Sub-tabs & Actions */}
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
         <div className="inline-flex rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5">
@@ -193,6 +200,7 @@ export function OpenCodeQuotasPage() {
               key={key}
               type="button"
               onClick={() => setTab(key)}
+              aria-pressed={tab === key}
               className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
                 tab === key
                   ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
@@ -264,9 +272,9 @@ export function OpenCodeQuotasPage() {
 
       {tab === "go" ? (
         /* Go Quotas 2-Column Full-Viewport Workbench */
-        <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[380px_1fr] 2xl:grid-cols-[396px_1fr] gap-2.5">
+        <div className="flex-1 min-h-0 overflow-y-auto xl:overflow-hidden grid grid-cols-1 xl:grid-cols-[380px_1fr] 2xl:grid-cols-[396px_1fr] gap-2.5">
           {/* Left Rail: Status + Note + 3 Quota Windows + Compact OAuth Stack */}
-          <div className="flex flex-col gap-2.5 min-h-0 lg:overflow-y-auto pr-0.5">
+          <div className="flex flex-col gap-2.5 min-h-0 xl:overflow-y-auto pr-0.5">
             {/* Status notice & backend quotas.note */}
             <div className="panel-subtle shrink-0 flex flex-col gap-1 px-3 py-2 text-xs">
               <div
@@ -379,16 +387,16 @@ export function OpenCodeQuotasPage() {
             </div>
           </div>
 
-          {/* Right Column: Full-Viewport-Height Searchable Go Models Catalog */}
-          <div className="panel-surface flex flex-col min-h-0 p-3 gap-2">
+          {/* Go catalog */}
+          <div className="panel-surface self-start min-w-0 flex flex-col min-h-0 p-3 gap-2">
             <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
               <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5">
-                <h3 className="text-xs font-semibold text-[var(--text-1)]">
+                <h2 className="text-sm font-semibold text-[var(--text-1)]">
                   {t("oc.quotas.catalogTitle")}{" "}
-                  <span className="font-mono text-[11px] font-normal text-[var(--text-3)] tabular-nums">
-                    ({filteredModels.length} / {quotas?.models?.length ?? 0})
-                  </span>
-                </h3>
+                  {quotas && <span className="font-mono text-xs font-normal text-[var(--text-2)] tabular-nums">
+                    ({filteredModels.length} / {quotas.models?.length ?? 0})
+                  </span>}
+                </h2>
                 <p className="text-[11px] text-[var(--text-3)] tabular-nums">
                   {quotas?.catalog?.stale ? t("oc.quotas.catalogStale") : ""}
                   {t("oc.quotas.catalogUpdated", catalogUpdatedText)}
@@ -400,13 +408,14 @@ export function OpenCodeQuotasPage() {
                   type="text"
                   value={modelSearch}
                   onChange={(e) => setModelSearch(e.target.value)}
+                  aria-label={t("oc.quotas.catalogSearch")}
                   placeholder={t("oc.quotas.catalogSearch")}
                   className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)]"
                 />
               </div>
             </div>
 
-            <div className="flex-1 min-h-0 overflow-auto rounded-[var(--r-sm)] border border-[var(--border-1)]">
+            <div className="max-h-[55vh] overflow-auto rounded-[var(--r-sm)] border border-[var(--border-1)]">
               <table className="w-full border-collapse text-left text-xs">
                 <thead className="sticky top-0 z-10 bg-[var(--surface-2)]">
                   <tr className="border-b border-[var(--border-1)] text-[11px] text-[var(--text-3)]">
@@ -425,10 +434,14 @@ export function OpenCodeQuotasPage() {
                 <tbody className="divide-y divide-[var(--border-1)]">
                   {filteredModels.length === 0 ? (
                     <tr>
-                      <td colSpan={6} className="px-2.5 py-8 text-center text-[var(--text-3)]">
-                        {(quotas?.models?.length ?? 0) > 0
-                          ? t("oc.quotas.noMatch")
-                          : t("oc.quotas.catalogPending")}
+                      <td colSpan={6} className="px-2.5 py-4 text-center text-[var(--text-2)]">
+                        {quotasLoading
+                          ? t("oc.common.loading")
+                          : quotasError
+                            ? t("status.error")
+                            : (quotas?.models?.length ?? 0) > 0
+                              ? t("oc.quotas.noMatch")
+                              : t("oc.quotas.catalogPending")}
                       </td>
                     </tr>
                   ) : (
@@ -490,18 +503,19 @@ export function OpenCodeQuotasPage() {
           )}
 
           <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold text-[var(--text-1)]">
+            <h2 className="text-sm font-semibold text-[var(--text-1)]">
               {t("oc.quotas.tab.free")}{" "}
-              <span className="font-mono text-[11px] font-normal text-[var(--text-3)] tabular-nums">
+              {availLoaded && <span className="font-mono text-xs font-normal text-[var(--text-2)] tabular-nums">
                 ({filteredAvailability.length} / {availability.length})
-              </span>
-            </h3>
+              </span>}
+            </h2>
             <div className="relative w-full sm:w-64">
               <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-[var(--text-3)]" />
               <input
                 type="text"
                 value={freeSearch}
                 onChange={(e) => setFreeSearch(e.target.value)}
+                aria-label={t("oc.quotas.searchFree")}
                 placeholder={t("oc.quotas.searchFree")}
                 className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)]"
               />
@@ -528,7 +542,13 @@ export function OpenCodeQuotasPage() {
                 {filteredAvailability.length === 0 ? (
                   <tr>
                     <td colSpan={8} className="px-2.5 py-8 text-center text-[var(--text-3)]">
-                      {availability.length > 0 ? t("oc.quotas.noMatch") : t("oc.quotas.noneEligible")}
+                      {availLoading && !availLoaded
+                        ? t("oc.common.loading")
+                        : availError && !availLoaded
+                          ? t("status.error")
+                          : availability.length > 0
+                            ? t("oc.quotas.noMatch")
+                            : t("oc.quotas.noneEligible")}
                     </td>
                   </tr>
                 ) : (

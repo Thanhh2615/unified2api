@@ -1,0 +1,117 @@
+import { describe, expect, it } from "vitest";
+import { codebuddyModule } from "../index";
+import {
+  classifyCodeBuddySecret,
+  filterCodeBuddyAccounts,
+  filterCodeBuddyLogs,
+  filterCodeBuddyModels,
+  formatCodeBuddyRegionLabel,
+  resolveCodeBuddyStatusTone,
+  summarizeCodeBuddyQuota,
+} from "../helpers";
+import type { CodeBuddyAccount, CodeBuddyLogEntry, CodeBuddyModelItem } from "../types";
+
+const SAMPLE_ACCOUNTS: CodeBuddyAccount[] = [
+  {
+    id: "cb-1",
+    name: "Primary INTL",
+    enabled: true,
+    status: "active",
+    region: "intl",
+    auth_kind: "oauth",
+    credential_masked: "eyJ...111",
+    has_refresh_token: true,
+    email: "dev@example.com",
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T00:00:00Z",
+    fail_count: 0,
+    total_requests: 42,
+    prompt_tokens: 1200,
+    completion_tokens: 300,
+    quota: { remaining: 250, total: 1000, used: 750 },
+  },
+  {
+    id: "cb-2",
+    name: "CN Pool",
+    enabled: false,
+    status: "cooldown",
+    region: "cn",
+    auth_kind: "api_key",
+    credential_masked: "ck_...999",
+    has_refresh_token: false,
+    enterprise_id: "ent-77",
+    created_at: "2026-12-01T00:00:00Z",
+    updated_at: "2026-12-01T00:00:00Z",
+    fail_count: 2,
+    total_requests: 5,
+    prompt_tokens: 100,
+    completion_tokens: 20,
+    quota: { remaining: 50, total: 1000, used_pct: 95 },
+  },
+];
+
+describe("CodeBuddy UI module & helpers", () => {
+  it("registers codebuddy in the unified free_mirror (Pools Account) group", () => {
+    expect(codebuddyModule.id).toBe("codebuddy");
+    expect(codebuddyModule.group).toBe("free_mirror");
+    expect(codebuddyModule.tabs.map((tab) => tab.id)).toEqual(["overview", "accounts", "mirror", "models", "logs", "config"]);
+  });
+
+  it("summarizes quota percentage and semantic tones", () => {
+    expect(summarizeCodeBuddyQuota(undefined)).toEqual({
+      hasData: false,
+      remaining: 0,
+      used: 0,
+      total: 0,
+      pct: 0,
+      meterTone: "secondary",
+    });
+    expect(summarizeCodeBuddyQuota(SAMPLE_ACCOUNTS[0]?.quota)).toMatchObject({
+      hasData: true,
+      pct: 75,
+      meterTone: "warn",
+    });
+    expect(summarizeCodeBuddyQuota(SAMPLE_ACCOUNTS[1]?.quota)).toMatchObject({
+      hasData: true,
+      pct: 95,
+      meterTone: "bad",
+    });
+  });
+
+  it("filters accounts, models, and logs accurately", () => {
+    expect(resolveCodeBuddyStatusTone("active", true)).toBe("ok");
+    expect(resolveCodeBuddyStatusTone("cooldown", true)).toBe("warn");
+    expect(resolveCodeBuddyStatusTone("active", false)).toBe("neutral");
+    expect(formatCodeBuddyRegionLabel("cn")).toBe("CN");
+    expect(formatCodeBuddyRegionLabel("intl")).toBe("INTL");
+
+    expect(
+      filterCodeBuddyAccounts(SAMPLE_ACCOUNTS, { search: "ent-77", statusFilter: "all", regionFilter: "cn" }),
+    ).toHaveLength(1);
+    expect(
+      filterCodeBuddyAccounts(SAMPLE_ACCOUNTS, { search: "", statusFilter: "active", regionFilter: "all" }),
+    ).toHaveLength(1);
+
+    const models: CodeBuddyModelItem[] = [
+      { id: "deepseek-v3", name: "DeepSeek V3", region: "cn", is_free: true, supports_tools: true, exposed: true },
+      { id: "claude-opus-4", name: "Claude Opus", region: "intl", supports_reasoning: true, exposed: false },
+    ];
+    expect(filterCodeBuddyModels(models, { search: "opus", capFilter: "reasoning", regionFilter: "intl" })).toHaveLength(1);
+    expect(filterCodeBuddyModels(models, { search: "", capFilter: "free", regionFilter: "intl" })).toHaveLength(0);
+
+    const logs: CodeBuddyLogEntry[] = [
+      { time: "12:00:00", level: "info", message: "Refreshed quota" },
+      { time: "12:01:00", level: "error", message: "Upstream 429 rate limit" },
+    ];
+    expect(filterCodeBuddyLogs(logs, "error", "429")).toHaveLength(1);
+    expect(filterCodeBuddyLogs(logs, "info", "429")).toHaveLength(0);
+  });
+
+  it("classifies ck_ secrets as api_key and other credentials as oauth", () => {
+    expect(classifyCodeBuddySecret("ck_abc123")).toBe("api_key");
+    expect(classifyCodeBuddySecret("  ck_live_999  ")).toBe("api_key");
+    expect(classifyCodeBuddySecret("eyJhbGciOiJIUzI1NiJ9.payload.sig")).toBe("oauth");
+    expect(classifyCodeBuddySecret("cb_legacy_key")).toBe("oauth");
+    expect(classifyCodeBuddySecret("sk-proj-123")).toBe("oauth");
+  });
+});

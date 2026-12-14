@@ -2,9 +2,10 @@ import { useCallback, useEffect, useState, type FormEvent } from "react";
 import { ArrowDown, ArrowUp, Check, ChevronDown, ChevronRight, RefreshCw, Save } from "lucide-react";
 import { opencodeApi } from "../api";
 import type { OpenCodeRotationSnapshot } from "../types";
-import { localizeRotationReason, normalizeRotationSnapshot } from "../helpers";
+import { localizeRotationReason, mergeRotationLiveState, normalizeRotationSnapshot, resolveRotationModelState, summarizeRotationGroup } from "../helpers";
 import { useI18n } from "../../../i18n";
 import { Badge } from "../../../components/Badge";
+import { ConfirmModal } from "../../../components/ConfirmModal";
 import { useToast } from "../../../components/Toast";
 import { formatDateTime } from "../../../lib/format";
 
@@ -17,6 +18,7 @@ export function OpenCodeRotationPage() {
   const [saving, setSaving] = useState(false);
   const [switchingKey, setSwitchingKey] = useState<string | null>(null);
   const [dirty, setDirty] = useState(false);
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const [expandedSwitches, setExpandedSwitches] = useState<Record<string, boolean>>({});
 
   const load = useCallback(async () => {
@@ -38,7 +40,7 @@ export function OpenCodeRotationPage() {
 
   const handleRefresh = () => {
     if (dirty) {
-      pushToast(t("oc.rotation.dirtyWarn"), "bad");
+      setDiscardConfirmOpen(true);
       return;
     }
     void load();
@@ -81,24 +83,7 @@ export function OpenCodeRotationPage() {
     try {
       const live = normalizeRotationSnapshot(await opencodeApi.selectRotation(groupId, model));
       // Keep unsaved alias/order edits while refreshing operational state
-      setSnapshot((prev) => {
-        if (!prev) return live;
-        return {
-          ...prev,
-          persistence_error: live.persistence_error,
-          attempts: live.attempts,
-          groups: prev.groups.map((g) => {
-            const matched = live.groups.find((entry) => entry.id === g.id);
-            if (!matched) return g;
-            return {
-              ...g,
-              current: matched.current,
-              paused: matched.paused,
-              switches: matched.switches,
-            };
-          }),
-        };
-      });
+      setSnapshot((prev) => prev && dirty ? mergeRotationLiveState(prev, live) : live);
       pushToast(t("oc.rotation.switched"), "ok");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "bad");
@@ -129,19 +114,22 @@ export function OpenCodeRotationPage() {
     }
   };
 
+  const busy = loading || saving || switchingKey !== null;
   const nowMs = Date.now();
   const attemptsReversed = [...(snapshot?.attempts ?? [])].reverse();
 
   return (
     <form
       onSubmit={(e) => void handleSave(e)}
-      className="lg:h-full lg:min-h-0 flex-1 flex flex-col gap-2.5"
+      className="lg:h-full min-h-0 flex-1 flex flex-col gap-2.5"
     >
       {/* Header & Timeout Control */}
       <div className="panel-surface shrink-0 flex flex-col gap-1 px-3 py-2">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5 min-w-0">
-            <h2 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.rotation.title")}</h2>
+            <h1 className="text-[20px] font-semibold tracking-[-0.02em] leading-tight text-[var(--text-1)]">
+              {t("oc.rotation.title")}
+            </h1>
             <p
               className={`text-xs ${
                 snapshot?.persistence_error ? "text-[var(--bad)] font-medium" : "text-[var(--text-2)]"
@@ -164,7 +152,8 @@ export function OpenCodeRotationPage() {
                 type="number"
                 min={1}
                 max={300}
-                value={snapshot?.first_output_seconds ?? 0}
+                disabled={busy || !snapshot}
+                value={snapshot?.first_output_seconds ?? ""}
                 onChange={(e) => {
                   const nextVal = Number(e.target.value);
                   setSnapshot((prev) =>
@@ -178,7 +167,7 @@ export function OpenCodeRotationPage() {
 
             <button
               type="button"
-              disabled={loading}
+              disabled={busy}
               onClick={handleRefresh}
               className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50 transition-colors"
             >
@@ -191,7 +180,7 @@ export function OpenCodeRotationPage() {
 
             <button
               type="submit"
-              disabled={saving || !snapshot}
+              disabled={busy || !dirty || !snapshot}
               className="btn-primary inline-flex items-center gap-1 px-3 py-1 text-xs font-medium disabled:opacity-50"
             >
               <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -205,24 +194,25 @@ export function OpenCodeRotationPage() {
         </p>
       </div>
 
-      {/* Full-Viewport 2-Column Workbench: Left SOTA/Sweet (7 cols) | Right Recent Attempts (5 cols) */}
-      <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-12 gap-2.5">
+      {/* Rotation groups and request history */}
+      <div className="flex-1 min-h-0 overflow-y-auto grid grid-cols-1 xl:grid-cols-12 items-start gap-2.5 pr-0.5">
         {/* Left: SOTA & Sweet Group Cards */}
         <div className="xl:col-span-7 flex flex-col gap-2.5 min-h-0">
           {(snapshot?.groups ?? []).map((group) => {
-            const recentSwitches = [...group.switches].slice(-5).reverse();
+            const { currentState, readyCount } = summarizeRotationGroup(group, nowMs);
+            const recentSwitches = group.switches.slice(-5).reverse();
             const isSwitchesOpen = Boolean(expandedSwitches[group.id]);
 
             return (
               <section
                 key={group.id}
-                className="panel-surface flex-1 min-h-0 flex flex-col gap-2 p-2.5"
+                className="panel-surface min-w-0 flex flex-col gap-2 p-3"
               >
                 <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <h3 className="text-xs font-semibold text-[var(--text-1)] whitespace-nowrap">
+                    <h2 className="text-sm font-semibold text-[var(--text-1)] whitespace-nowrap">
                       {t(`oc.rotation.group.${group.id}`)}
-                    </h3>
+                    </h2>
                     <div className="inline-flex items-center gap-1.5">
                       <label
                         htmlFor={`oc-rot-alias-${group.id}`}
@@ -235,22 +225,22 @@ export function OpenCodeRotationPage() {
                         type="text"
                         required
                         maxLength={64}
+                        disabled={busy}
                         value={group.alias}
                         onChange={(e) => handleAliasChange(group.id, e.target.value)}
                         className="w-36 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-0.5 font-mono text-xs text-[var(--text-1)]"
                       />
                     </div>
                   </div>
-                  <Badge tone={group.current ? "accent" : "neutral"}>
-                    {t(
-                      "oc.rotation.current",
-                      group.current || t("oc.rotation.waitingModel"),
-                    )}
+                  <Badge tone={currentState === "ready" ? "ok" : currentState === "paused" ? "warn" : "neutral"}>
+                    {t(`oc.rotation.currentState.${currentState}`, group.current)}
                   </Badge>
                 </div>
-
-                {/* Fluid Scrollable Order Table */}
-                <div className="flex-1 min-h-0 overflow-auto rounded-[var(--r-sm)] border border-[var(--border-1)]">
+                <p className="text-xs text-[var(--text-2)]">
+                  {t("oc.rotation.readyCount", readyCount, group.order.length)}
+                  {readyCount === 0 && <> {t("oc.rotation.readyHint")} <a className="underline" href="#opencode/config">{t("oc.cfg.tab.service")}</a> · <a className="underline" href="#opencode/quotas">{t("oc.quotas.catalogTitle")}</a></>}
+                </p>
+                <div className="max-h-72 overflow-auto rounded-[var(--r-sm)] border border-[var(--border-1)]">
                   <table className="w-full border-collapse text-left text-xs">
                     <thead className="sticky top-0 z-10 bg-[var(--surface-2)]">
                       <tr className="border-b border-[var(--border-1)] text-[11px] text-[var(--text-3)]">
@@ -271,9 +261,8 @@ export function OpenCodeRotationPage() {
                         </tr>
                       ) : (
                         group.order.map((model, idx) => {
-                          const available = Boolean(group.available[model]);
+                          const state = resolveRotationModelState(group, model, nowMs);
                           const until = group.paused[model];
-                          const isPaused = Boolean(until && Date.parse(until) > nowMs);
                           const isCurrent = model === group.current;
                           const isSwitching = switchingKey === `${group.id}:${model}`;
 
@@ -281,7 +270,7 @@ export function OpenCodeRotationPage() {
                             <tr
                               key={model}
                               className={`hover:bg-[var(--surface-2)] transition-colors ${
-                                isCurrent ? "bg-[var(--accent-soft)]" : ""
+                                isCurrent && state === "ready" ? "bg-[var(--accent-soft)]" : ""
                               }`}
                             >
                               <td className="px-2 py-1 font-mono tabular-nums text-[var(--text-3)]">
@@ -289,9 +278,9 @@ export function OpenCodeRotationPage() {
                               </td>
                               <td className="px-2 py-1 font-mono text-[var(--text-1)]">{model}</td>
                               <td className="px-2 py-1 whitespace-nowrap">
-                                {!available ? (
+                                {state === "unavailable" ? (
                                   <Badge tone="bad">{t("oc.rotation.state.unavailable")}</Badge>
-                                ) : isPaused && until ? (
+                                ) : state === "paused" && until ? (
                                   <Badge tone="warn">
                                     {t(
                                       "oc.rotation.state.pausedUntil",
@@ -308,7 +297,7 @@ export function OpenCodeRotationPage() {
                                 <div className="inline-flex items-center gap-1">
                                   <button
                                     type="button"
-                                    disabled={idx === 0}
+                                    disabled={busy || idx === 0}
                                     aria-label={`${model} ${t("oc.rotation.moveUp")}`}
                                     onClick={() => handleMove(group.id, idx, -1)}
                                     className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] p-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] disabled:opacity-35 transition-colors"
@@ -317,7 +306,7 @@ export function OpenCodeRotationPage() {
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={idx === group.order.length - 1}
+                                    disabled={busy || idx === group.order.length - 1}
                                     aria-label={`${model} ${t("oc.rotation.moveDown")}`}
                                     onClick={() => handleMove(group.id, idx, 1)}
                                     className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] p-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] disabled:opacity-35 transition-colors"
@@ -326,12 +315,13 @@ export function OpenCodeRotationPage() {
                                   </button>
                                   <button
                                     type="button"
-                                    disabled={!available || isSwitching}
+                                    disabled={busy || state === "unavailable"}
+                                    aria-busy={isSwitching}
                                     onClick={() => void handleSelectCurrent(group.id, model)}
                                     className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-40 transition-colors"
                                   >
                                     <Check className="h-3 w-3" strokeWidth={1.75} />
-                                    <span>{t("oc.rotation.setCurrent")}</span>
+                                    <span>{t(isSwitching ? "oc.common.loading" : "oc.rotation.setCurrent")}</span>
                                   </button>
                                 </div>
                               </td>
@@ -393,17 +383,17 @@ export function OpenCodeRotationPage() {
         </div>
 
         {/* Right: Full-Height Recent Attempts Table */}
-        <div className="xl:col-span-5 panel-surface flex flex-col min-h-0 gap-2 p-3">
+        <div className="xl:col-span-5 panel-surface flex flex-col min-w-0 gap-2 p-3">
           <div className="shrink-0 flex items-center justify-between gap-2">
-            <h3 className="text-xs font-semibold text-[var(--text-1)]">
+            <h2 className="text-sm font-semibold text-[var(--text-1)]">
               {t("oc.rotation.attempts")}
-            </h3>
+            </h2>
             <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
               {attemptsReversed.length}
             </span>
           </div>
 
-          <div className="flex-1 min-h-0 overflow-auto rounded-[var(--r-sm)] border border-[var(--border-1)]">
+          <div className="max-h-[60vh] overflow-auto rounded-[var(--r-sm)] border border-[var(--border-1)]">
             <table className="w-full border-collapse text-left text-xs">
               <thead className="sticky top-0 z-10 bg-[var(--surface-2)]">
                 <tr className="border-b border-[var(--border-1)] text-[11px] text-[var(--text-3)]">
@@ -452,6 +442,20 @@ export function OpenCodeRotationPage() {
           </div>
         </div>
       </div>
+
+      <ConfirmModal
+        open={discardConfirmOpen}
+        danger
+        title={t("common.refresh")}
+        message={t("oc.rotation.discardDraft")}
+        confirmLabel={t("common.confirm")}
+        cancelLabel={t("common.cancel")}
+        onConfirm={() => {
+          setDiscardConfirmOpen(false);
+          void load();
+        }}
+        onCancel={() => setDiscardConfirmOpen(false)}
+      />
     </form>
   );
 }

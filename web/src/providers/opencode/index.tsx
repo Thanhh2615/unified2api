@@ -1,11 +1,15 @@
 import { lazy } from "react";
-import { Activity, Cpu, Gauge, Repeat, Settings, Terminal } from "lucide-react";
+import { BarChart3, Boxes, Gauge, Repeat, Settings, Terminal } from "lucide-react";
 import type { ProviderModule } from "../registry";
+import { OpenCodeMark } from "../../components/BrandMark";
 import { OpenCodeOverviewCard } from "./components/OpenCodeOverviewCard";
 import { opencodeEn, opencodeVi } from "./i18n";
 
 const OverviewLazy = lazy(async () => ({
   default: (await import("./pages/OverviewPage")).OpenCodeOverviewPage,
+}));
+const ModelsLazy = lazy(async () => ({
+  default: (await import("./pages/ModelsPage")).OpenCodeModelsPage,
 }));
 const QuotasLazy = lazy(async () => ({
   default: (await import("./pages/QuotasPage")).OpenCodeQuotasPage,
@@ -23,10 +27,11 @@ const ConfigLazy = lazy(async () => ({
 export const opencodeModule: ProviderModule = {
   id: "opencode",
   name: "OpenCode",
-  icon: Cpu,
+  icon: OpenCodeMark,
   defaultTab: "overview",
   tabs: [
-    { id: "overview", labelKey: "oc.nav.overview", icon: Activity, component: OverviewLazy },
+    { id: "overview", labelKey: "oc.nav.overview", icon: BarChart3, component: OverviewLazy },
+    { id: "models", labelKey: "oc.nav.models", icon: Boxes, component: ModelsLazy },
     { id: "quotas", labelKey: "oc.nav.quotas", icon: Gauge, component: QuotasLazy },
     { id: "rotation", labelKey: "oc.nav.rotation", icon: Repeat, component: RotationLazy },
     { id: "diagnostics", labelKey: "oc.nav.diagnostics", icon: Terminal, component: DiagnosticsLazy },

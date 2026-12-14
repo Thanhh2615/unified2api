@@ -153,10 +153,10 @@ export function ConfigRuntimeTabs({
 
   if (tab === "upstream") {
     return (
-      <div className="flex-1 min-h-0 lg:overflow-y-auto pr-0.5">
+      <div className="shrink-0">
         <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 items-start">
           <div className="panel-surface flex flex-col gap-2 p-3">
-            <h3 className="text-xs font-semibold text-[var(--text-1)]">{t("oc.up.title")}</h3>
+            <h3 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.up.title")}</h3>
             <div className="flex flex-col gap-1">
               <label className="text-xs font-medium text-[var(--text-2)]">{t("oc.up.zen")}</label>
               <input
@@ -205,7 +205,7 @@ export function ConfigRuntimeTabs({
           </div>
 
           <div className="panel-surface flex flex-col gap-2.5 p-3">
-            <h3 className="text-xs font-semibold text-[var(--text-1)]">{t("oc.models.title")}</h3>
+            <h3 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.models.title")}</h3>
             <div className="flex flex-col gap-1">
               <label className="text-xs font-medium text-[var(--text-2)]">
                 {t("oc.models.refreshSeconds")}
@@ -332,97 +332,8 @@ export function ConfigRuntimeTabs({
               />
             </div>
           </div>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex-1 min-h-0 lg:overflow-y-auto pr-0.5">
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 items-start">
-        <div className="flex flex-col gap-2.5">
-          <div className="panel-surface flex flex-col gap-2 p-3">
-            <h3 className="text-xs font-semibold text-[var(--text-1)]">{t("oc.retry.title")}</h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <div className="flex flex-col gap-0.5">
-                <label className="text-[11px] font-medium text-[var(--text-2)]">
-                  {t("oc.retry.maxAttempts")}
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  disabled={mutating}
-                  value={retryMaxAttempts}
-                  onChange={(e) => setRetryMaxAttempts(Number(e.target.value))}
-                  className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
-                />
-              </div>
-              <div className="flex flex-col gap-0.5">
-                <label className="text-[11px] font-medium text-[var(--text-2)]">
-                  {t("oc.retry.timeoutSeconds")}
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={86400}
-                  disabled={mutating}
-                  value={retryTimeoutSeconds}
-                  onChange={(e) => setRetryTimeoutSeconds(Number(e.target.value))}
-                  className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
-                />
-              </div>
-            </div>
-
-            <div className="flex flex-col gap-0.5">
-              <label className="flex items-center gap-2 text-xs text-[var(--text-1)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="u-checkbox"
-                  disabled={mutating}
-                  checked={streamResumeEnabled}
-                  onChange={(e) => setStreamResumeEnabled(e.target.checked)}
-                />
-                <span>{t("oc.retry.streamResume")}</span>
-              </label>
-              <p className="text-[11px] leading-snug text-[var(--text-3)] pl-6">
-                {t("oc.retry.resumeHint")}
-              </p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <div className="flex flex-col gap-0.5">
-                <label className="text-[11px] font-medium text-[var(--text-2)]">
-                  {t("oc.retry.streamResumeAttempts")}
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={10}
-                  disabled={mutating}
-                  value={streamResumeMaxAttempts}
-                  onChange={(e) => setStreamResumeMaxAttempts(Number(e.target.value))}
-                  className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
-                />
-              </div>
-              <div className="flex flex-col gap-0.5">
-                <label className="text-[11px] font-medium text-[var(--text-2)]">
-                  {t("oc.retry.streamResumeTimeout")}
-                </label>
-                <input
-                  type="number"
-                  min={1}
-                  max={86400}
-                  disabled={mutating}
-                  value={streamResumeTimeout}
-                  onChange={(e) => setStreamResumeTimeout(Number(e.target.value))}
-                  className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
-                />
-              </div>
-            </div>
-          </div>
-
-          <div className="panel-surface flex flex-col gap-2 p-3">
-            <h3 className="text-xs font-semibold text-[var(--text-1)]">
+          <div className="panel-surface lg:col-span-2 flex flex-col gap-2 p-3">
+            <h3 className="text-sm font-semibold text-[var(--text-1)]">
               {t("oc.reasoning.title")}
             </h3>
             <div className="flex flex-col gap-0.5">
@@ -447,121 +358,206 @@ export function ConfigRuntimeTabs({
               </select>
             </div>
             <div className="flex flex-col gap-0.5">
-              <label className="text-[11px] font-medium text-[var(--text-2)]">
+              <label htmlFor="oc-reasoning-by-model" className="text-xs font-medium text-[var(--text-2)]">
                 {t("oc.reasoning.byModel")}
               </label>
               <textarea
-                rows={3}
+                id="oc-reasoning-by-model"
+                rows={8}
                 disabled={mutating}
                 value={reasoningByModelText}
                 onChange={(e) => setReasoningByModelText(e.target.value)}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2 font-mono text-xs text-[var(--text-1)]"
+                className="w-full resize-y rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2 font-mono text-xs text-[var(--text-1)]"
+              />
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  return (
+    <div className="shrink-0">
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 items-stretch">
+        <div className="panel-surface flex flex-col gap-2 p-3">
+          <h3 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.retry.title")}</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div className="flex flex-col gap-0.5">
+              <label className="text-[11px] font-medium text-[var(--text-2)]">
+                {t("oc.retry.maxAttempts")}
+              </label>
+              <input
+                type="number"
+                min={1}
+                disabled={mutating}
+                value={retryMaxAttempts}
+                onChange={(e) => setRetryMaxAttempts(Number(e.target.value))}
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
+              />
+            </div>
+            <div className="flex flex-col gap-0.5">
+              <label className="text-[11px] font-medium text-[var(--text-2)]">
+                {t("oc.retry.timeoutSeconds")}
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={86400}
+                disabled={mutating}
+                value={retryTimeoutSeconds}
+                onChange={(e) => setRetryTimeoutSeconds(Number(e.target.value))}
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-0.5">
+            <label className="flex items-center gap-2 text-xs text-[var(--text-1)] cursor-pointer">
+              <input
+                type="checkbox"
+                className="u-checkbox"
+                disabled={mutating}
+                checked={streamResumeEnabled}
+                onChange={(e) => setStreamResumeEnabled(e.target.checked)}
+              />
+              <span>{t("oc.retry.streamResume")}</span>
+            </label>
+            <p className="text-[11px] leading-snug text-[var(--text-3)] pl-6">
+              {t("oc.retry.resumeHint")}
+            </p>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div className="flex flex-col gap-0.5">
+              <label className="text-[11px] font-medium text-[var(--text-2)]">
+                {t("oc.retry.streamResumeAttempts")}
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={10}
+                disabled={mutating}
+                value={streamResumeMaxAttempts}
+                onChange={(e) => setStreamResumeMaxAttempts(Number(e.target.value))}
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
+              />
+            </div>
+            <div className="flex flex-col gap-0.5">
+              <label className="text-[11px] font-medium text-[var(--text-2)]">
+                {t("oc.retry.streamResumeTimeout")}
+              </label>
+              <input
+                type="number"
+                min={1}
+                max={86400}
+                disabled={mutating}
+                value={streamResumeTimeout}
+                onChange={(e) => setStreamResumeTimeout(Number(e.target.value))}
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
               />
             </div>
           </div>
         </div>
 
-        <div className="flex flex-col gap-2.5">
-          <div className="panel-surface flex flex-col gap-2 p-3">
-            <h3 className="text-xs font-semibold text-[var(--text-1)]">{t("oc.perf.title")}</h3>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
-              {[
-                { label: t("oc.perf.maxIdleConns"), val: maxIdleConns, set: setMaxIdleConns, max: undefined as number | undefined },
-                { label: t("oc.perf.maxIdlePerHost"), val: maxIdleConnsPerHost, set: setMaxIdleConnsPerHost, max: undefined },
-                { label: t("oc.perf.maxConnsPerHost"), val: maxConnsPerHost, set: setMaxConnsPerHost, max: undefined },
-                { label: t("oc.perf.idleTimeout"), val: idleConnTimeout, set: setIdleConnTimeout, max: 86400 },
-                { label: t("oc.perf.connectTimeout"), val: connectTimeout, set: setConnectTimeout, max: 86400 },
-                { label: t("oc.perf.failureCooldown"), val: failureCooldown, set: setFailureCooldown, max: 86400 },
-                { label: t("oc.perf.attemptTimeout"), val: attemptTimeout, set: setAttemptTimeout, max: 86400 },
-                { label: t("oc.perf.firstEventTimeout"), val: firstEventTimeout, set: setFirstEventTimeout, max: 86400 },
-                { label: t("oc.perf.streamIdleTimeout"), val: streamIdleTimeout, set: setStreamIdleTimeout, max: 86400 },
-                { label: t("oc.perf.maxAnonExits"), val: maxAnonymousExits, set: setMaxAnonymousExits, max: undefined },
-                { label: t("oc.perf.freeTierBlockSec"), val: freeTierBlockSeconds, set: setFreeTierBlockSeconds, max: 86400 },
-              ].map((field) => (
-                <div key={field.label} className="flex flex-col gap-0.5">
-                  <label
-                    className="text-[11px] font-medium text-[var(--text-2)] truncate"
-                    title={field.label}
-                  >
-                    {field.label}
-                  </label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={field.max}
-                    disabled={mutating}
-                    value={field.val}
-                    onChange={(e) => field.set(Number(e.target.value))}
-                    className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
-                  />
-                </div>
-              ))}
-            </div>
-          </div>
-
-          <div className="panel-surface flex flex-col gap-2 p-3">
-            <h3 className="text-xs font-semibold text-[var(--text-1)]">{t("oc.log.title")}</h3>
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-              <div className="flex flex-col gap-0.5">
-                <label className="text-[11px] font-medium text-[var(--text-2)]">
-                  {t("oc.log.level")}
-                </label>
-                <select
-                  disabled={mutating}
-                  value={logLevel}
-                  onChange={(e) => setLogLevel(e.target.value)}
-                  className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)]"
-                >
-                  <option value="debug">debug</option>
-                  <option value="info">info</option>
-                  <option value="warn">warn</option>
-                  <option value="error">error</option>
-                </select>
-              </div>
-
-              <div className="flex flex-col gap-0.5">
-                <label className="text-[11px] font-medium text-[var(--text-2)]">
-                  {t("oc.log.ringSize")}
-                </label>
-                <input
-                  type="number"
-                  min={100}
-                  max={50000}
-                  disabled={mutating}
-                  value={logRingSize}
-                  onChange={(e) => setLogRingSize(Number(e.target.value))}
-                  className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
-                />
-              </div>
+        <div className="panel-surface flex flex-col gap-2 p-3">
+          <h3 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.log.title")}</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+            <div className="flex flex-col gap-0.5">
+              <label className="text-[11px] font-medium text-[var(--text-2)]">
+                {t("oc.log.level")}
+              </label>
+              <select
+                disabled={mutating}
+                value={logLevel}
+                onChange={(e) => setLogLevel(e.target.value)}
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)]"
+              >
+                <option value="debug">debug</option>
+                <option value="info">info</option>
+                <option value="warn">warn</option>
+                <option value="error">error</option>
+              </select>
             </div>
 
             <div className="flex flex-col gap-0.5">
               <label className="text-[11px] font-medium text-[var(--text-2)]">
-                {t("oc.log.filePath")}
+                {t("oc.log.ringSize")}
               </label>
               <input
-                type="text"
+                type="number"
+                min={100}
+                max={50000}
                 disabled={mutating}
-                value={logFilePath}
-                onChange={(e) => setLogFilePath(e.target.value)}
-                placeholder="/var/log/opencode.log"
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)]"
+                value={logRingSize}
+                onChange={(e) => setLogRingSize(Number(e.target.value))}
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
               />
-              <p className="text-[11px] leading-snug text-[var(--text-3)]">
-                {t("oc.log.rotateHint")}
-              </p>
             </div>
+          </div>
 
-            <label className="flex items-center gap-2 text-xs text-[var(--text-1)] cursor-pointer pt-0.5">
-              <input
-                type="checkbox"
-                className="u-checkbox"
-                disabled={mutating}
-                checked={dumpBodies}
-                onChange={(e) => setDumpBodies(e.target.checked)}
-              />
-              <span>{t("oc.log.dumpBodies")}</span>
+          <div className="flex flex-col gap-0.5">
+            <label className="text-[11px] font-medium text-[var(--text-2)]">
+              {t("oc.log.filePath")}
             </label>
+            <input
+              type="text"
+              disabled={mutating}
+              value={logFilePath}
+              onChange={(e) => setLogFilePath(e.target.value)}
+              placeholder="/var/log/opencode.log"
+              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)]"
+            />
+            <p className="text-[11px] leading-snug text-[var(--text-3)]">
+              {t("oc.log.rotateHint")}
+            </p>
+          </div>
+
+          <label className="flex items-center gap-2 text-xs text-[var(--text-1)] cursor-pointer pt-0.5">
+            <input
+              type="checkbox"
+              className="u-checkbox"
+              disabled={mutating}
+              checked={dumpBodies}
+              onChange={(e) => setDumpBodies(e.target.checked)}
+            />
+            <span>{t("oc.log.dumpBodies")}</span>
+          </label>
+        </div>
+
+        <div className="panel-surface lg:col-span-2 flex flex-col gap-2 p-3">
+          <h3 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.perf.title")}</h3>
+          <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-4 gap-2">
+            {[
+              { label: t("oc.perf.maxIdleConns"), val: maxIdleConns, set: setMaxIdleConns, max: undefined as number | undefined },
+              { label: t("oc.perf.maxIdlePerHost"), val: maxIdleConnsPerHost, set: setMaxIdleConnsPerHost, max: undefined },
+              { label: t("oc.perf.maxConnsPerHost"), val: maxConnsPerHost, set: setMaxConnsPerHost, max: undefined },
+              { label: t("oc.perf.idleTimeout"), val: idleConnTimeout, set: setIdleConnTimeout, max: 86400 },
+              { label: t("oc.perf.connectTimeout"), val: connectTimeout, set: setConnectTimeout, max: 86400 },
+              { label: t("oc.perf.failureCooldown"), val: failureCooldown, set: setFailureCooldown, max: 86400 },
+              { label: t("oc.perf.attemptTimeout"), val: attemptTimeout, set: setAttemptTimeout, max: 86400 },
+              { label: t("oc.perf.firstEventTimeout"), val: firstEventTimeout, set: setFirstEventTimeout, max: 86400 },
+              { label: t("oc.perf.streamIdleTimeout"), val: streamIdleTimeout, set: setStreamIdleTimeout, max: 86400 },
+              { label: t("oc.perf.maxAnonExits"), val: maxAnonymousExits, set: setMaxAnonymousExits, max: undefined },
+              { label: t("oc.perf.freeTierBlockSec"), val: freeTierBlockSeconds, set: setFreeTierBlockSeconds, max: 86400 },
+            ].map((field) => (
+              <div key={field.label} className="flex flex-col gap-0.5">
+                <label
+                  className="text-[11px] font-medium text-[var(--text-2)] truncate"
+                  title={field.label}
+                >
+                  {field.label}
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={field.max}
+                  disabled={mutating}
+                  value={field.val}
+                  onChange={(e) => field.set(Number(e.target.value))}
+                  className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                />
+              </div>
+            ))}
           </div>
         </div>
       </div>

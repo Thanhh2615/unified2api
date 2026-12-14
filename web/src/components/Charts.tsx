@@ -341,7 +341,7 @@ export function TrendChart({
                 const val = s.values[activeIdx] ?? 0;
                 return (
                   <g key={s.name}>
-                    <circle cx={12} cy={rowY - 3} r={3} fill={s.color} />
+                    <rect x={9} y={rowY - 6} width={6} height={6} rx={1.5} fill={s.color} />
                     <text x={20} y={rowY} fontSize={10} fill="var(--text-2)">
                       {s.name}
                     </text>
@@ -372,7 +372,7 @@ export function TrendChart({
                     strokeDasharray="3 2"
                   />
                 ) : (
-                  <circle cx="7" cy="4" r="3.5" fill={s.color} />
+                  <rect x="3" y="1" width="8" height="6" rx="1.5" fill={s.color} />
                 )}
               </svg>
               <span>{s.name}</span>
@@ -548,7 +548,7 @@ export function StackedBar({
     return (
       <svg
         viewBox="0 0 1000 10"
-        className="w-full h-2.5 rounded-full overflow-hidden bg-[var(--bg-subtle)] block"
+        className="w-full h-2.5 rounded-[var(--r-cell)] overflow-hidden bg-[var(--bg-subtle)] block"
         role="img"
         aria-label="Empty distribution"
       >
@@ -561,7 +561,7 @@ export function StackedBar({
   return (
     <svg
       viewBox="0 0 1000 10"
-      className="w-full h-2.5 rounded-full overflow-hidden bg-[var(--bg-subtle)] block"
+      className="w-full h-2.5 rounded-[var(--r-cell)] overflow-hidden bg-[var(--bg-subtle)] block"
       role="img"
       aria-label="Stacked breakdown bar"
     >
@@ -686,6 +686,151 @@ export function MiniBarChart({
           {activeItem?.detail ?? hoverHint ?? ""}
         </span>
         <span>{items[items.length - 1]?.label ?? ""}</span>
+      </div>
+    </div>
+  );
+}
+
+export interface HatchedBarColumn {
+  key: string;
+  label: string;
+  primary: number;
+  secondary?: number;
+  primaryTag?: string;
+  secondaryTag?: string;
+  hint?: string;
+  highlight?: boolean;
+}
+
+/**
+ * Clean Editorial diagonal-hatched stacked bar chart with obsidian callout tags
+ * on highlighted/hovered columns and square legend chips (zero status dots).
+ */
+export function HatchedBarChart({
+  columns,
+  primaryLabel,
+  secondaryLabel,
+  summaryText,
+  emptyText = "—",
+  heightClass = "h-[192px]",
+}: {
+  columns: readonly HatchedBarColumn[];
+  primaryLabel: string;
+  secondaryLabel?: string;
+  summaryText?: string;
+  emptyText?: string;
+  heightClass?: string;
+}) {
+  const [hoveredKey, setHoveredKey] = useState<string | null>(null);
+
+  const maxTotal = useMemo(
+    () => Math.max(1, ...columns.map((c) => Math.max(0, c.primary) + Math.max(0, c.secondary ?? 0))),
+    [columns],
+  );
+
+  if (columns.length === 0) {
+    return (
+      <div className="flex h-40 items-center justify-center text-xs text-[var(--text-3)]">
+        {emptyText}
+      </div>
+    );
+  }
+
+  const activeCol = hoveredKey ? columns.find((c) => c.key === hoveredKey) : undefined;
+
+  return (
+    <div className="flex flex-col gap-3">
+      <div
+        className={`grid gap-2.5 items-end ${heightClass}`}
+        style={{ gridTemplateColumns: `repeat(${columns.length}, minmax(0, 1fr))` }}
+      >
+        {columns.map((col) => {
+          const pVal = Math.max(0, col.primary);
+          const sVal = Math.max(0, col.secondary ?? 0);
+          const pPct = pVal > 0 ? Math.max(10, Math.round((pVal / maxTotal) * 100)) : 0;
+          const sPct = sVal > 0 ? Math.max(10, Math.round((sVal / maxTotal) * 100)) : 0;
+          const totalPct = pPct + sPct;
+          const scale = totalPct > 96 ? 96 / totalPct : 1;
+          const pFinal = Math.round(pPct * scale);
+          const sFinal = Math.round(sPct * scale);
+          const showCallout = hoveredKey === col.key || (hoveredKey === null && col.highlight);
+
+          return (
+            <div
+              key={col.key}
+              className="h-full flex flex-col justify-end gap-1.5 min-w-0"
+              onMouseEnter={() => setHoveredKey(col.key)}
+              onMouseLeave={() => setHoveredKey(null)}
+              title={col.hint}
+            >
+              <div className="flex-1 rounded-[var(--r-md)] hatched-track flex flex-col justify-end overflow-hidden p-1 gap-1 border border-[var(--border-1)]">
+                {sFinal > 0 && (
+                  <div
+                    className="w-full rounded-[var(--r-sm)] flex items-center justify-center transition-opacity duration-150"
+                    style={{
+                      height: `${sFinal}%`,
+                      backgroundColor: "var(--chart-bar-secondary)",
+                    }}
+                  >
+                    {showCallout && col.secondaryTag && sFinal >= 18 && (
+                      <span className="rounded-[var(--r-sm)] bg-[var(--ink)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--ink-inv)] tabular-nums leading-none">
+                        {col.secondaryTag}
+                      </span>
+                    )}
+                  </div>
+                )}
+                {pFinal > 0 && (
+                  <div
+                    className="w-full rounded-[var(--r-sm)] flex items-center justify-center transition-opacity duration-150"
+                    style={{
+                      height: `${pFinal}%`,
+                      backgroundColor: "var(--chart-bar)",
+                    }}
+                  >
+                    {showCallout && col.primaryTag && pFinal >= 18 && (
+                      <span className="rounded-[var(--r-sm)] bg-[var(--ink)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--ink-inv)] tabular-nums leading-none">
+                        {col.primaryTag}
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+              <div
+                className={`truncate text-center font-mono text-[11px] tabular-nums ${
+                  showCallout ? "font-semibold text-[var(--text-1)]" : "text-[var(--text-3)]"
+                }`}
+              >
+                {col.label}
+              </div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-1)] pt-2.5 text-xs">
+        <div className="flex flex-wrap items-center gap-4">
+          <span className="inline-flex items-center gap-2 text-[var(--text-2)]">
+            <span
+              className="inline-block h-2.5 w-2.5 rounded-[var(--r-cell)]"
+              style={{ backgroundColor: "var(--chart-bar)" }}
+              aria-hidden="true"
+            />
+            <span>{primaryLabel}</span>
+          </span>
+          {secondaryLabel && (
+            <span className="inline-flex items-center gap-2 text-[var(--text-2)]">
+              <span
+                className="inline-block h-2.5 w-2.5 rounded-[var(--r-cell)]"
+                style={{ backgroundColor: "var(--chart-bar-secondary)" }}
+                aria-hidden="true"
+              />
+              <span>{secondaryLabel}</span>
+            </span>
+          )}
+        </div>
+        <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums truncate">
+          {activeCol?.hint ?? summaryText ?? ""}
+        </span>
       </div>
     </div>
   );

@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { KeyRound, Sparkles } from "lucide-react";
+import { KeyRound } from "lucide-react";
 import { claudeApi } from "../api";
 import { formatClaudePlan, latencyTone, type LatencyTone } from "../helpers";
 import type { ClaudeAccount, ClaudeUsageOverview } from "../types";
@@ -271,8 +271,7 @@ export function AccountDetailModal({
                   >
                     <span className="font-mono text-[var(--text-1)]">{m.id}</span>
                     {m.thinking && (
-                      <Badge tone="warn">
-                        <Sparkles className="h-3 w-3" />
+                      <Badge tone="warn" className="font-mono">
                         <span>{t("claude.accounts.detailThinkingTag")}</span>
                       </Badge>
                     )}
@@ -395,9 +394,11 @@ export function AccountDetailModal({
                             className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-2.5 py-1.5 flex items-center justify-between gap-2 text-xs"
                           >
                             <div className="flex items-center gap-2 min-w-0">
-                              <svg className="h-2.5 w-2.5 shrink-0" viewBox="0 0 10 10" aria-hidden="true">
-                                <circle cx="5" cy="5" r="5" fill={color} />
-                              </svg>
+                              <span
+                                className="h-2.5 w-2.5 shrink-0 rounded-[var(--r-cell)]"
+                                style={{ backgroundColor: color }}
+                                aria-hidden="true"
+                              />
                               <div className="min-w-0">
                                 <div className="font-medium text-[var(--text-1)] truncate">
                                   {key ? t(key) : ep.name}

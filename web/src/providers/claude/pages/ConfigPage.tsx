@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { AlertTriangle, CheckCircle2, History } from "lucide-react";
+import { AlertTriangle, CheckCircle2, History, RotateCw } from "lucide-react";
 import { claudeApi } from "../api";
 import { ChangelogModal } from "../components/ChangelogModal";
 import { hasMirrorRestartChange } from "../helpers";
@@ -8,7 +8,13 @@ import { useI18n } from "../../../i18n";
 import { Badge } from "../../../components/Badge";
 import { useToast } from "../../../components/Toast";
 
-export function ClaudeConfigPage() {
+export function ClaudeConfigPage({
+  embedded = false,
+  onRequestRestart,
+}: {
+  embedded?: boolean;
+  onRequestRestart?: (reason?: string) => void;
+} = {}) {
   const { t } = useI18n();
   const { pushToast } = useToast();
   const [cfg, setCfg] = useState<ClaudeConfigView | null>(null);
@@ -81,8 +87,12 @@ export function ClaudeConfigPage() {
 
   return (
     <form onSubmit={handleSubmit} className="lg:h-full lg:min-h-0 flex-1 flex flex-col gap-2.5">
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
-        <h1 className="text-base font-semibold text-[var(--text-1)]">{t("claude.config.title")}</h1>
+      <div className={`shrink-0 flex flex-wrap items-center gap-2 ${embedded ? "justify-end" : "justify-between"}`}>
+        {!embedded && (
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] leading-tight text-[var(--text-1)]">
+            {t("claude.config.title")}
+          </h1>
+        )}
         <div className="flex flex-wrap items-center gap-1.5">
           {versionInfo?.version && (
             <Badge tone={versionInfo.update_available ? "warn" : "neutral"} className="font-mono tabular-nums">
@@ -129,11 +139,11 @@ export function ClaudeConfigPage() {
         </div>
       )}
 
-      <div className="flex-1 min-h-0 overflow-y-auto pr-0.5">
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 items-start">
-          <section className="panel-surface p-3.5 space-y-3">
-            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] pb-2">
-              <h2 className="text-xs font-semibold text-[var(--text-1)]">
+      <div className="flex-1 min-h-0 overflow-y-auto lg:overflow-hidden">
+        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 items-stretch lg:h-full">
+          <section className="panel-surface p-3 space-y-2.5 flex flex-col min-h-0 overflow-y-auto">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] pb-1.5">
+              <h2 className="text-sm font-semibold text-[var(--text-1)]">
                 {t("claude.config.generalSection")}
               </h2>
               <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ok)]">
@@ -142,7 +152,7 @@ export function ClaudeConfigPage() {
               </span>
             </div>
 
-            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
               <label className="space-y-1 sm:col-span-2">
                 <span className="block text-xs text-[var(--text-2)]">{t("claude.config.proxy")}</span>
                 <input
@@ -150,7 +160,7 @@ export function ClaudeConfigPage() {
                   value={cfg.proxy}
                   onChange={(e) => setCfg({ ...cfg, proxy: e.target.value })}
                   placeholder={t("claude.config.proxyPlaceholder")}
-                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 font-mono text-xs text-[var(--text-1)]"
+                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)]"
                 />
               </label>
 
@@ -161,7 +171,7 @@ export function ClaudeConfigPage() {
                   value={cfg.web_uc_host}
                   onChange={(e) => setCfg({ ...cfg, web_uc_host: e.target.value })}
                   placeholder="uc.localhost"
-                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 font-mono text-xs text-[var(--text-1)]"
+                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)]"
                 />
               </label>
 
@@ -175,7 +185,7 @@ export function ClaudeConfigPage() {
                   onChange={(e) =>
                     setCfg({ ...cfg, status_check_interval_seconds: Number(e.target.value) || 21600 })
                   }
-                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
+                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
                 />
               </label>
 
@@ -188,7 +198,7 @@ export function ClaudeConfigPage() {
                   value={cfg.retry_count}
                   placeholder={t("claude.config.retryPlaceholder")}
                   onChange={(e) => setCfg({ ...cfg, retry_count: Number(e.target.value) || 0 })}
-                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
+                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
                 />
               </label>
 
@@ -202,16 +212,16 @@ export function ClaudeConfigPage() {
                   onChange={(e) =>
                     setCfg({ ...cfg, max_chat_history_length: Number(e.target.value) || 12000 })
                   }
-                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
+                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
                 />
               </label>
             </div>
           </section>
 
-          <div className="space-y-3">
-            <section className="panel-surface p-3.5 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] pb-2">
-                <h2 className="text-xs font-semibold text-[var(--text-1)]">
+          <div className="flex flex-col gap-2.5 min-h-0 overflow-y-auto">
+            <section className="panel-surface p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] pb-1.5">
+                <h2 className="text-sm font-semibold text-[var(--text-1)]">
                   {t("claude.config.behaviorSection")}
                 </h2>
                 <span className="inline-flex items-center gap-1 text-[11px] text-[var(--ok)]">
@@ -219,7 +229,7 @@ export function ClaudeConfigPage() {
                   <span>{t("claude.config.instantNote")}</span>
                 </span>
               </div>
-              <div className="flex flex-col gap-2.5">
+              <div className="flex flex-col gap-2">
                 <label className="inline-flex items-center gap-2 text-xs text-[var(--text-1)] cursor-pointer">
                   <input
                     type="checkbox"
@@ -250,16 +260,28 @@ export function ClaudeConfigPage() {
               </div>
             </section>
 
-            <section className="panel-surface p-3.5 space-y-2.5">
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] pb-2">
-                <h2 className="text-xs font-semibold text-[var(--text-1)]">
+            <section className="panel-surface flex-1 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] pb-1.5">
+                <h2 className="text-sm font-semibold text-[var(--text-1)]">
                   {t("claude.config.mirrorSection")}
                 </h2>
                 {showRestartBanner && (
-                  <Badge tone="warn">
-                    <AlertTriangle className="h-3 w-3" strokeWidth={1.75} />
-                    <span>{restartFields.join(", ") || "mirror"}</span>
-                  </Badge>
+                  <div className="flex items-center gap-2">
+                    <Badge tone="warn">
+                      <AlertTriangle className="h-3 w-3" strokeWidth={1.75} />
+                      <span>{restartFields.join(", ") || "mirror"}</span>
+                    </Badge>
+                    {serverRestartRequired && onRequestRestart && (
+                      <button
+                        type="button"
+                        onClick={() => onRequestRestart(t("hub.settings.restartNotice", restartFields.join(", ") || "mirror"))}
+                        className="inline-flex h-6 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--warn-border)] bg-[var(--surface)] px-2 text-[11px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                      >
+                        <RotateCw className="h-3 w-3" strokeWidth={1.75} />
+                        <span>{t("hub.restart.btnShort")}</span>
+                      </button>
+                    )}
+                  </div>
                 )}
               </div>
               <label className="inline-flex items-center gap-2 text-xs text-[var(--text-1)] cursor-pointer">

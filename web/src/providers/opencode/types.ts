@@ -308,6 +308,7 @@ export interface OpenCodeMetadataSnapshot {
 }
 
 export interface OpenCodeProxyStatus {
+  id?: string;
   index: number;
   address: string;
   healthy: boolean;
@@ -315,6 +316,38 @@ export interface OpenCodeProxyStatus {
   zen_keys: number;
   go_keys: number;
   anonymous: boolean;
+  rate_limited_until?: string;
+  rate_limit_tier?: "daily" | "cooldown" | (string & {});
+  rate_limit_reason?: string;
+  blocked_until?: string;
+  ewma_latency_ms?: number;
+}
+
+export interface OpenCodeAnonymousPoolSummary {
+  timezone: string;
+  current_day: string;
+  next_reset_at: string;
+  total_proxies: number;
+  available: number;
+  blacklisted_429: number;
+  short_cooldown_429: number;
+  blocked_403: number;
+}
+
+export interface OpenCodeProxyBlacklistEntry {
+  id: string;
+  proxy: string;
+  host: string;
+  reason: string;
+  model?: string;
+  day: string;
+  hits: number;
+  blacklisted_at: string;
+  expires_at: string;
+}
+
+export interface OpenCodeProxyBlacklistSnapshot extends OpenCodeAnonymousPoolSummary {
+  entries: OpenCodeProxyBlacklistEntry[];
 }
 
 export interface OpenCodeKeyStatus {
@@ -342,6 +375,7 @@ export interface OpenCodeResourceSnapshot {
   keys: OpenCodeKeyStatus[];
   proxies: OpenCodeProxyStatus[];
   anonymous: boolean;
+  anonymous_pool?: OpenCodeAnonymousPoolSummary;
   warp?: OpenCodeWarpStatus;
   metadata: OpenCodeMetadataSnapshot;
 }

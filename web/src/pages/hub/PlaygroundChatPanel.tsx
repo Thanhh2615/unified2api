@@ -9,9 +9,11 @@ import {
   RotateCcw,
   Square,
   Trash2,
+  Wrench,
   X,
 } from "lucide-react";
 import { useI18n } from "../../i18n";
+import { sanitizePlaygroundReasoning, type PlaygroundToolCall } from "../../lib/api";
 import { formatBytes, formatDurationMs } from "../../lib/format";
 import { SearchableSelect, type SelectOption } from "../../components/SearchableSelect";
 import { Badge } from "../../components/Badge";
@@ -33,6 +35,7 @@ export interface ChatTurnMessage {
   role: "user" | "assistant";
   text: string;
   reasoning?: string;
+  toolCalls?: PlaygroundToolCall[];
   images: ChatImageAttachment[];
   rawEvents?: unknown[];
   meta?: {
@@ -65,7 +68,8 @@ export function ThinkingPanel({
   defaultOpen?: boolean;
 }) {
   const { t } = useI18n();
-  if (!reasoning.trim()) return null;
+  const cleanReasoning = sanitizePlaygroundReasoning(reasoning);
+  if (!cleanReasoning.trim()) return null;
 
   return (
     <details
@@ -82,13 +86,56 @@ export function ThinkingPanel({
           <span>{t("hub.play.thinking")}</span>
         </span>
         <span className="font-mono text-[10px] opacity-80 tabular-nums">
-          {t("hub.play.thinkingCount", reasoning.length)}
+          {t("hub.play.thinkingCount", cleanReasoning.length)}
         </span>
       </summary>
       <div className="border-t border-[var(--warn)]/25 px-3 py-2 text-xs text-[var(--text-2)] whitespace-pre-wrap break-words font-mono leading-relaxed">
-        {reasoning}
+        {cleanReasoning}
       </div>
     </details>
+  );
+}
+
+export function ToolCallsPanel({ toolCalls }: { toolCalls?: PlaygroundToolCall[] }) {
+  const { t } = useI18n();
+  if (!toolCalls || toolCalls.length === 0) return null;
+
+  return (
+    <div className="mb-2 space-y-1">
+      {toolCalls.map((tc, i) => {
+        const tone = tc.status === "ok" ? "ok" : tc.status === "error" ? "warn" : "neutral";
+        const statusLabel =
+          tc.status === "ok"
+            ? t("hub.play.toolOk")
+            : tc.status === "error"
+              ? t("hub.play.toolUnavailable")
+              : t("hub.play.toolPending");
+        return (
+          <div
+            key={tc.id || `${tc.name}-${i}`}
+            className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-2.5 py-1.5 text-[11px]"
+          >
+            <div className="flex min-w-0 items-center gap-1.5">
+              <Wrench className="h-3 w-3 shrink-0 text-[var(--text-3)]" strokeWidth={1.75} />
+              <span className="font-mono font-medium text-[var(--text-1)]">{tc.name || "tool"}</span>
+              {tc.arguments && (
+                <span className="truncate font-mono text-[10.5px] text-[var(--text-3)] max-w-[260px]" title={tc.arguments}>
+                  {tc.arguments}
+                </span>
+              )}
+            </div>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {tc.summary && (
+                <span className="text-[10.5px] text-[var(--text-2)]">{tc.summary}</span>
+              )}
+              <Badge tone={tone} className="!text-[10px]">
+                {statusLabel}
+              </Badge>
+            </div>
+          </div>
+        );
+      })}
+    </div>
   );
 }
 
@@ -162,8 +209,8 @@ export function PlaygroundChatPanel({
   const { t } = useI18n();
 
   return (
-    <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[288px_1fr] gap-2.5">
-      <aside className="panel-surface p-3 flex flex-col gap-2.5 lg:overflow-y-auto">
+    <div className="flex-1 min-h-0 min-w-0 grid grid-cols-1 lg:grid-cols-[288px_minmax(0,1fr)] gap-2.5">
+      <aside className="panel-surface min-w-0 p-3 flex flex-col gap-2.5 lg:overflow-y-auto">
         <label className="block space-y-1">
           <span className="block text-xs font-medium text-[var(--text-2)]">{t("hub.play.provider")}</span>
           <select
@@ -183,11 +230,13 @@ export function PlaygroundChatPanel({
         <div className="space-y-1">
           <span className="block text-xs font-medium text-[var(--text-2)]">{t("hub.play.model")}</span>
           <SearchableSelect
+            variant="model"
             value={model}
             options={modelOptions}
             onChange={onModelChange}
             placeholder={t("hub.play.model")}
             searchPlaceholder={t("common.search")}
+            ariaLabel={t("hub.play.model")}
           />
         </div>
 
@@ -395,11 +444,15 @@ export function PlaygroundChatPanel({
                       />
                     )}
 
+                    {msg.role === "assistant" && (msg.toolCalls?.length ?? 0) > 0 && (
+                      <ToolCallsPanel toolCalls={msg.toolCalls} />
+                    )}
+
                     {showChatRaw && msg.role === "assistant" && (msg.rawEvents?.length ?? 0) > 0 ? (
                       <CodeBlock code={JSON.stringify(msg.rawEvents, null, 2)} label="SSE JSON" />
                     ) : msg.text ? (
                       <MarkdownView content={msg.text} />
-                    ) : !msg.reasoning ? (
+                    ) : !msg.reasoning && !(msg.toolCalls?.length) ? (
                       <span className="text-xs text-[var(--text-3)]">{t("common.loading")}</span>
                     ) : null}
                   </div>

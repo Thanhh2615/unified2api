@@ -14,22 +14,50 @@ import {
   formatTimeOnly,
   formatUptime,
   formatVersionBadge,
+  isMaskedProxyUrl,
+  normalizeProxyMatchUrl,
+  findUniqueProxyMatch,
   parseMarkdownBlocks,
   shortCommit,
   isZeroGoTime,
 } from "../format";
 import {
+  buildMultiProviderScopesPayload,
   buildProviderScopesPayload,
+  extractChatGPTScopeDraft,
   extractClaudeScopeDraft,
+  extractCmdCodeScopeDraft,
+  extractCodeBuddyScopeDraft,
   matchesKeySearch,
+  summarizeChatGPTScope,
   summarizeClaudeScope,
+  summarizeCmdCodeScope,
+  summarizeCodeBuddyScope,
+  validateChatGPTScopeDraft,
   validateClaudeScopeDraft,
+  validateCmdCodeScopeDraft,
+  validateCodeBuddyScopeDraft,
 } from "../scopes";
-import { extractPlaygroundResponse, extractPlaygroundSSEDelta } from "../api";
-import { buildHash, parseDashboardHash } from "../routing";
+import {
+  derivedGatewayOrigin,
+  extractPlaygroundResponse,
+  extractPlaygroundSSEDelta,
+  resolveGatewayOrigin,
+} from "../api";
+import {
+  buildHash,
+  canonicalizeRedirectHash,
+  FREE_MIRROR_PROVIDER_IDS,
+  FREE_TABS,
+  isOpenRouterOAuthCallbackPath,
+  isWebMirrorProviderId,
+  parseDashboardHash,
+  WEB_MIRROR_PROVIDER_IDS,
+} from "../routing";
 import { buildPaginationItems } from "../../components/Pagination";
 import { hubVi } from "../../i18n/vi";
 import { hubEn } from "../../i18n/en";
+import { opencodeVi, opencodeEn } from "../../providers/opencode/i18n";
 
 describe("format helpers", () => {
   it("formats version badges consistently", () => {
@@ -51,12 +79,25 @@ describe("format helpers", () => {
     expect(shortCommit("abc", 7)).toBe("abc");
   });
 
-  it("normalizes percent-encoded masked proxy credentials", () => {
+  it("normalizes percent-encoded and redacted masked proxy credentials", () => {
     expect(formatProxyDisplay("http://%2A%2A%2A@127.0.0.1:8080")).toBe("http://***@127.0.0.1:8080");
+    expect(formatProxyDisplay("http://[REDACTED]@127.0.0.1:8080")).toBe("http://***@127.0.0.1:8080");
     expect(formatProxyDisplay("socks5://%2a%2a%2a@proxy.example.com:1080#pool")).toBe(
       "socks5://***@proxy.example.com:1080#pool",
     );
     expect(formatProxyDisplay("direct")).toBe("direct");
+    expect(normalizeProxyMatchUrl("http://[REDACTED]@127.0.0.1:8080#pool")).toBe("http://***@127.0.0.1:8080");
+    expect(normalizeProxyMatchUrl("pool+http://%2a%2a%2a@127.0.0.1:8080")).toBe("http://***@127.0.0.1:8080");
+    expect(findUniqueProxyMatch("http://***@host:8080", [
+      { id: "one", url: "http://***@host:8080" },
+      { id: "two", url: "http://***@host:8080" },
+    ])).toBeUndefined();
+    expect(findUniqueProxyMatch("http://***@host:8080", [
+      { id: "one", url: "http://***@host:8080" },
+    ])?.id).toBe("one");
+    expect(isMaskedProxyUrl("http://***@127.0.0.1:8080")).toBe(true);
+    expect(isMaskedProxyUrl("http://[REDACTED]@127.0.0.1:8080")).toBe(true);
+    expect(isMaskedProxyUrl("http://user:pass@127.0.0.1:8080")).toBe(false);
   });
 
   it("detects Go zero times and invalid timestamps", () => {
@@ -249,6 +290,60 @@ describe("extractPlaygroundSSEDelta", () => {
       }),
     ).toEqual({ reasoning: "More reasoning", requestId: undefined });
   });
+
+  it("strips [redacted thinking] placeholder and extracts tool_calls and playground_tool events", () => {
+    expect(
+      extractPlaygroundSSEDelta("message", {
+        id: "chatcmpl-redacted",
+        choices: [{ delta: { reasoning_content: "[redacted thinking]", content: "Answer" } }],
+      }),
+    ).toEqual({ text: "Answer", requestId: "chatcmpl-redacted" });
+
+    expect(
+      extractPlaygroundSSEDelta("message", {
+        id: "chatcmpl-tc",
+        choices: [
+          {
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: "call_1",
+                  function: { name: "websearch", arguments: "{\"query\":\"test\"}" },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ).toEqual({
+      requestId: "chatcmpl-tc",
+      toolCalls: [
+        { id: "call_1", index: 0, name: "websearch", arguments: "{\"query\":\"test\"}", status: "pending" },
+      ],
+    });
+
+    expect(
+      extractPlaygroundSSEDelta("playground_tool", {
+        id: "call_1",
+        name: "websearch",
+        arguments: "{\"query\":\"test\"}",
+        status: "ok",
+        summary: "3 results",
+      }),
+    ).toEqual({
+      requestId: undefined,
+      toolCalls: [
+        {
+          id: "call_1",
+          name: "websearch",
+          arguments: "{\"query\":\"test\"}",
+          status: "ok",
+          summary: "3 results",
+        },
+      ],
+    });
+  });
 });
 
 describe("extractPlaygroundResponse", () => {
@@ -265,6 +360,37 @@ describe("extractPlaygroundResponse", () => {
         ],
       }),
     ).toEqual({ text: "42", reasoning: "Checked math" });
+
+    expect(
+      extractPlaygroundResponse({
+        choices: [
+          {
+            message: {
+              reasoning_content: "[redacted thinking]",
+              content: "Checking...",
+              tool_calls: [
+                {
+                  id: "call_ws_1",
+                  type: "function",
+                  function: { name: "websearch", arguments: "{\"query\":\"latest\"}" },
+                },
+              ],
+            },
+          },
+        ],
+      }),
+    ).toEqual({
+      text: "Checking...",
+      reasoning: "",
+      toolCalls: [
+        {
+          id: "call_ws_1",
+          name: "websearch",
+          arguments: "{\"query\":\"latest\"}",
+          status: "pending",
+        },
+      ],
+    });
 
     expect(
       extractPlaygroundResponse({
@@ -292,6 +418,35 @@ describe("extractPlaygroundResponse", () => {
   });
 });
 
+describe("resolveGatewayOrigin", () => {
+  it("prefers the live tunnel URL over the public gateway URL and the listener", () => {
+    expect(
+      resolveGatewayOrigin("127.0.0.1:8080", "https://api.example.com", "https://tunnel.example.net/"),
+    ).toBe("https://tunnel.example.net");
+    expect(
+      resolveGatewayOrigin("127.0.0.1:8080", "https://api.example.com/", "  https://tunnel.example.net  "),
+    ).toBe("https://tunnel.example.net");
+  });
+
+  it("uses the public gateway URL when no tunnel is active", () => {
+    expect(resolveGatewayOrigin("127.0.0.1:8080", "https://api.example.com/", "")).toBe(
+      "https://api.example.com",
+    );
+    expect(resolveGatewayOrigin("127.0.0.1:8080", "  https://api.example.com  ")).toBe(
+      "https://api.example.com",
+    );
+    expect(resolveGatewayOrigin("127.0.0.1:8080", "api.example.com")).toBe("https://api.example.com");
+  });
+
+  it("falls back to the derived loopback origin when both public URLs are empty", () => {
+    expect(resolveGatewayOrigin("127.0.0.1:8080", "", "")).toBe(derivedGatewayOrigin("127.0.0.1:8080"));
+    expect(resolveGatewayOrigin("127.0.0.1:8080", "   ", undefined)).toBe(
+      derivedGatewayOrigin("127.0.0.1:8080"),
+    );
+    expect(resolveGatewayOrigin("0.0.0.0:9090")).toBe(derivedGatewayOrigin("0.0.0.0:9090"));
+  });
+});
+
 describe("hub i18n checks", () => {
   it("translates nav.checkUpdate to Vietnamese and preserves key parity without CJK", () => {
     expect(hubVi["nav.checkUpdate"]).toBe("Kiểm tra cập nhật");
@@ -304,6 +459,13 @@ describe("hub i18n checks", () => {
       expect(cjk.test(v), `en[${k}] contains CJK`).toBe(false);
     }
     expect(Object.keys(hubVi).sort()).toEqual(Object.keys(hubEn).sort());
+    for (const [k, v] of Object.entries(opencodeVi)) {
+      expect(cjk.test(v), `opencodeVi[${k}] contains CJK`).toBe(false);
+    }
+    for (const [k, v] of Object.entries(opencodeEn)) {
+      expect(cjk.test(v), `opencodeEn[${k}] contains CJK`).toBe(false);
+    }
+    expect(Object.keys(opencodeVi).sort()).toEqual(Object.keys(opencodeEn).sort());
   });
 });
 
@@ -312,7 +474,14 @@ describe("parseDashboardHash and buildHash", () => {
     {
       id: "opencode",
       defaultTab: "overview",
-      tabs: [{ id: "overview" }, { id: "quotas" }, { id: "rotation" }, { id: "diagnostics" }, { id: "config" }],
+      tabs: [
+        { id: "overview" },
+        { id: "models" },
+        { id: "quotas" },
+        { id: "rotation" },
+        { id: "diagnostics" },
+        { id: "config" },
+      ],
     },
     {
       id: "claude",
@@ -353,6 +522,168 @@ describe("parseDashboardHash and buildHash", () => {
     expect(buildHash("hub", "playground", { model: "claude-sonnet-4-6", provider: "claude" })).toBe(
       "#hub/playground?model=claude-sonnet-4-6&provider=claude",
     );
+  });
+
+  it("parses #free/* tabs and keeps classic HUB_TABS intact", () => {
+    expect(Array.from(FREE_TABS)).toEqual([
+      "overview",
+      "keys",
+      "mirror",
+      "models",
+      "pool",
+      "logs",
+      "config",
+    ]);
+
+    for (const tab of ["overview", "keys", "mirror", "models", "pool", "logs", "config"]) {
+      expect(parseDashboardHash(`#free/${tab}`, modules)).toEqual({
+        section: "free",
+        tab,
+        query: {},
+      });
+    }
+
+    expect(parseDashboardHash("#free/keys?provider=openrouter", modules)).toEqual({
+      section: "free",
+      tab: "keys",
+      query: { provider: "openrouter" },
+    });
+    // Web Mirror covers Claude & Gemini; all 7 Pools providers stay inside Mirror with API Chat + Rail
+    expect(WEB_MIRROR_PROVIDER_IDS).toEqual(["claude", "gemini"]);
+    expect(FREE_MIRROR_PROVIDER_IDS).toHaveLength(7);
+    expect(FREE_MIRROR_PROVIDER_IDS).toContain("codebuddy");
+    expect(FREE_MIRROR_PROVIDER_IDS).toContain("chatgpt");
+    expect(isWebMirrorProviderId("claude")).toBe(true);
+    expect(isWebMirrorProviderId("gemini")).toBe(true);
+    expect(isWebMirrorProviderId("nvidia-nim")).toBe(false);
+
+    expect(parseDashboardHash("#free/mirror?tab=nvidia-nim", modules)).toEqual({
+      section: "free",
+      tab: "mirror",
+      query: { tab: "nvidia-nim", provider: "nvidia-nim" },
+    });
+    expect(
+      parseDashboardHash("#free/mirror?provider=openrouter&model=qwen-free&email=ignored@example.com&pool=1", modules),
+    ).toEqual({
+      section: "free",
+      tab: "mirror",
+      query: { provider: "openrouter", model: "qwen-free", email: "ignored@example.com", pool: "1" },
+    });
+    expect(parseDashboardHash("#free/mirror?provider=chatgpt", modules)).toEqual({
+      section: "free",
+      tab: "mirror",
+      query: { provider: "chatgpt" },
+    });
+    expect(parseDashboardHash("#free/mirror?provider=codebuddy", modules)).toEqual({
+      section: "free",
+      tab: "mirror",
+      query: { provider: "codebuddy" },
+    });
+    expect(
+      parseDashboardHash("#chatgpt/mirror", [
+        ...modules,
+        { id: "chatgpt", defaultTab: "overview", tabs: [{ id: "overview" }, { id: "accounts" }, { id: "mirror" }] },
+      ]),
+    ).toEqual({
+      section: "chatgpt",
+      tab: "mirror",
+      query: {},
+    });
+    expect(parseDashboardHash("#openrouter/mirror", modules)).toEqual({
+      section: "free",
+      tab: "mirror",
+      query: { provider: "openrouter" },
+    });
+    expect(parseDashboardHash("#free/mirror?provider=claude&email=a@b.c&pool=1", modules)).toEqual({
+      section: "free",
+      tab: "mirror",
+      query: { provider: "claude", email: "a@b.c", pool: "1" },
+    });
+    expect(parseDashboardHash("#free/mirror?provider=gemini", modules)).toEqual({
+      section: "free",
+      tab: "mirror",
+      query: { provider: "gemini" },
+    });
+    expect(
+      parseDashboardHash("#gemini/accounts", [
+        { id: "gemini", defaultTab: "overview", tabs: [{ id: "overview" }, { id: "accounts" }] },
+      ]),
+    ).toEqual({
+      section: "gemini",
+      tab: "accounts",
+      query: {},
+    });
+    expect(parseDashboardHash("#free/unknown", modules)).toEqual({
+      section: "free",
+      tab: "overview",
+      query: {},
+    });
+
+    expect(
+      parseDashboardHash("#opencode/models", modules),
+    ).toEqual({
+      section: "opencode",
+      tab: "models",
+      query: {},
+    });
+
+    for (const hubTab of ["overview", "keys", "playground", "access", "settings"]) {
+      expect(parseDashboardHash(`#hub/${hubTab}`, modules)).toEqual({
+        section: "hub",
+        tab: hubTab,
+        query: {},
+      });
+    }
+    expect(parseDashboardHash("#hub/models", modules)).toEqual({
+      section: "hub",
+      tab: "overview",
+      query: {},
+    });
+    expect(parseDashboardHash("#hub/pool", modules)).toEqual({
+      section: "hub",
+      tab: "overview",
+      query: {},
+    });
+  });
+
+  it("canonicalizes legacy redirected hashes without altering mirror URLs", () => {
+    expect(
+      canonicalizeRedirectHash(
+        "#free/mirror?provider=nvidia-nim",
+        parseDashboardHash("#free/mirror?provider=nvidia-nim", modules),
+      ),
+    ).toBeNull();
+    expect(
+      canonicalizeRedirectHash(
+        "#openrouter/mirror",
+        parseDashboardHash("#openrouter/mirror", modules),
+      ),
+    ).toBe("#free/mirror?provider=openrouter");
+    expect(
+      canonicalizeRedirectHash("#claude/pool", parseDashboardHash("#claude/pool", modules)),
+    ).toBe("#claude/mirror?pool=1");
+    expect(canonicalizeRedirectHash("#guide", parseDashboardHash("#guide", modules))).toBe("#hub/access");
+    expect(
+      canonicalizeRedirectHash(
+        "#free/mirror?provider=claude",
+        parseDashboardHash("#free/mirror?provider=claude", modules),
+      ),
+    ).toBeNull();
+    expect(
+      canonicalizeRedirectHash(
+        "#hub/playground?model=gpt-5&provider=openai",
+        parseDashboardHash("#hub/playground?model=gpt-5&provider=openai", modules),
+      ),
+    ).toBeNull();
+    expect(canonicalizeRedirectHash("", parseDashboardHash("", modules))).toBeNull();
+    expect(canonicalizeRedirectHash("#", parseDashboardHash("#", modules))).toBeNull();
+  });
+
+  it("detects /oauth/openrouter/callback pathname cleanly", () => {
+    expect(isOpenRouterOAuthCallbackPath("/oauth/openrouter/callback")).toBe(true);
+    expect(isOpenRouterOAuthCallbackPath("/oauth/openrouter/callback/")).toBe(true);
+    expect(isOpenRouterOAuthCallbackPath("/")).toBe(false);
+    expect(isOpenRouterOAuthCallbackPath("/oauth/callback")).toBe(false);
   });
 });
 
@@ -414,5 +745,129 @@ describe("Claude API key scope helpers", () => {
     expect(
       buildProviderScopesPayload(["claude"], { mode: "all", accounts: [], plans: [] }, true, existing),
     ).toEqual({});
+  });
+
+  it("extracts, validates, builds, summarizes, and searches Command Code scopes without clobbering Claude", () => {
+    expect(extractCmdCodeScopeDraft(undefined)).toEqual({ mode: "all", accounts: [], plans: [] });
+
+    const draftCmdCode = extractCmdCodeScopeDraft({
+      cmdcode: { mode: "accounts", accounts: [" acc-1 ", "acc-1", "acc-2"] },
+      claude: { mode: "plans", plans: ["claude_pro"] },
+    });
+    expect(draftCmdCode).toEqual({
+      mode: "accounts",
+      accounts: ["acc-1", "acc-2"],
+      plans: [],
+    });
+
+    expect(validateCmdCodeScopeDraft(["*"], { mode: "accounts", accounts: [], plans: [] })).toBe(
+      "accounts_required",
+    );
+    expect(validateCmdCodeScopeDraft(["cmdcode"], { mode: "plans", accounts: [], plans: [] })).toBe(
+      "plans_required",
+    );
+    expect(validateCmdCodeScopeDraft(["claude"], { mode: "accounts", accounts: [], plans: [] })).toBeNull();
+
+    const claudeDraft = { mode: "plans" as const, accounts: [], plans: ["claude_max_5x"] };
+    expect(
+      buildMultiProviderScopesPayload(
+        ["*"],
+        { claude: claudeDraft, cmdcode: draftCmdCode },
+        true,
+      ),
+    ).toEqual({
+      claude: { mode: "plans", plans: ["claude_max_5x"] },
+      cmdcode: { mode: "accounts", accounts: ["acc-1", "acc-2"] },
+    });
+
+    expect(
+      buildMultiProviderScopesPayload(
+        ["*"],
+        { claude: claudeDraft, cmdcode: { mode: "all", accounts: [], plans: [] } },
+        true,
+        { claude: { mode: "plans", plans: ["claude_pro"] }, cmdcode: { mode: "accounts", accounts: ["acc-1"] } },
+      ),
+    ).toEqual({
+      claude: { mode: "plans", plans: ["claude_max_5x"] },
+    });
+
+    const row = {
+      id: "k2",
+      name: "Goat Client",
+      masked_key: "sk-u2a-...9999",
+      scopes: ["*"],
+      provider_scopes: {
+        claude: { mode: "plans" as const, plans: ["claude_pro"] },
+        cmdcode: { mode: "plans" as const, plans: ["individual-goat"] },
+      },
+      enabled: true,
+      usage: { requests: 0, by_provider: {} },
+    };
+
+    expect(summarizeCmdCodeScope(row)).toEqual({
+      mode: "plans",
+      formattedPlans: "GOAT",
+      title: "individual-goat",
+    });
+    expect(matchesKeySearch(row, "goat")).toBe(true);
+    expect(matchesKeySearch(row, "pro")).toBe(true);
+    expect(matchesKeySearch(row, "ultra")).toBe(false);
+  });
+
+  it("extracts, validates, builds, summarizes, and searches CodeBuddy & ChatGPT scopes", () => {
+    expect(extractCodeBuddyScopeDraft(undefined)).toEqual({ mode: "all", accounts: [], plans: [] });
+    expect(extractChatGPTScopeDraft(undefined)).toEqual({ mode: "all", accounts: [], plans: [] });
+
+    const cbDraft = extractCodeBuddyScopeDraft({
+      codebuddy: { mode: "plans", plans: [" intl ", "cn", "intl"] },
+    });
+    expect(cbDraft).toEqual({ mode: "plans", accounts: [], plans: ["intl", "cn"] });
+
+    const cgDraft = extractChatGPTScopeDraft({
+      chatgpt: { mode: "accounts", accounts: [" acct-1 ", "acct-1", "acct-2"] },
+    });
+    expect(cgDraft).toEqual({ mode: "accounts", accounts: ["acct-1", "acct-2"], plans: [] });
+
+    expect(validateCodeBuddyScopeDraft(["codebuddy"], { mode: "plans", accounts: [], plans: [] })).toBe(
+      "plans_required",
+    );
+    expect(validateChatGPTScopeDraft(["chatgpt"], { mode: "accounts", accounts: [], plans: [] })).toBe(
+      "accounts_required",
+    );
+    expect(validateChatGPTScopeDraft(["codebuddy"], { mode: "accounts", accounts: [], plans: [] })).toBeNull();
+
+    expect(
+      buildMultiProviderScopesPayload(["*"], { codebuddy: cbDraft, chatgpt: cgDraft }, false),
+    ).toEqual({
+      codebuddy: { mode: "plans", plans: ["intl", "cn"] },
+      chatgpt: { mode: "accounts", accounts: ["acct-1", "acct-2"] },
+    });
+
+    const row = {
+      id: "k3",
+      name: "Hybrid IDE",
+      masked_key: "sk-u2a-...7777",
+      scopes: ["*"],
+      provider_scopes: {
+        codebuddy: { mode: "plans" as const, plans: ["intl"] },
+        chatgpt: { mode: "plans" as const, plans: ["plus", "pro"] },
+      },
+      enabled: true,
+      usage: { requests: 0, by_provider: {} },
+    };
+
+    expect(summarizeCodeBuddyScope(row)).toEqual({
+      mode: "plans",
+      formattedPlans: "International",
+      title: "intl",
+    });
+    expect(summarizeChatGPTScope(row)).toEqual({
+      mode: "plans",
+      formattedPlans: "Plus, Pro",
+      title: "plus, pro",
+    });
+    expect(matchesKeySearch(row, "international")).toBe(true);
+    expect(matchesKeySearch(row, "plus")).toBe(true);
+    expect(matchesKeySearch(row, "enterprise")).toBe(false);
   });
 });

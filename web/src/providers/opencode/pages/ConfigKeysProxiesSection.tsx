@@ -1,4 +1,4 @@
-import { Info, X } from "lucide-react";
+import { X } from "lucide-react";
 import type { OpenCodeConfigView, OpenCodeSecretInput, OpenCodeSecretView } from "../types";
 import { ProxiesPanel, type WarpFormState } from "../components/ProxiesPanel";
 import { useI18n } from "../../../i18n";
@@ -11,11 +11,10 @@ const EMPTY_PROXIES: readonly OpenCodeSecretView[] = [];
 function KeyChipsEditor({
   title,
   items,
-  removedIds,
   expanded,
   draftText,
   disabled,
-  onRemove,
+  onRequestRemove,
   onToggleExpand,
   onDraftChange,
   addHint,
@@ -25,11 +24,10 @@ function KeyChipsEditor({
 }: {
   title: string;
   items: readonly OpenCodeSecretView[];
-  removedIds: ReadonlySet<string>;
   expanded: boolean;
   draftText: string;
   disabled: boolean;
-  onRemove: (id: string) => void;
+  onRequestRemove: (item: OpenCodeSecretView) => void;
   onToggleExpand: () => void;
   onDraftChange: (next: string) => void;
   addHint: string;
@@ -37,17 +35,16 @@ function KeyChipsEditor({
   collapseLabel: string;
   removeTitle: string;
 }) {
-  const kept = items.filter((item) => !removedIds.has(item.id));
-  const visible = expanded ? kept : kept.slice(0, CHIP_RENDER_LIMIT);
+  const visible = expanded ? items : items.slice(0, CHIP_RENDER_LIMIT);
 
   return (
     <div className="panel-surface flex flex-col gap-2 p-3">
       <div className="flex items-center justify-between gap-2">
-        <h3 className="text-xs font-semibold text-[var(--text-1)]">{title}</h3>
-        <span className="font-mono text-xs text-[var(--text-3)] tabular-nums">{kept.length}</span>
+        <h3 className="text-sm font-semibold text-[var(--text-1)]">{title}</h3>
+        <span className="font-mono text-xs text-[var(--text-3)] tabular-nums">{items.length}</span>
       </div>
 
-      {kept.length > 0 && (
+      {items.length > 0 && (
         <div className="flex max-h-56 overflow-y-auto flex-wrap gap-1.5 pr-1">
           {visible.map((item) => (
             <span
@@ -59,7 +56,7 @@ function KeyChipsEditor({
                 type="button"
                 disabled={disabled}
                 title={removeTitle}
-                onClick={() => onRemove(item.id)}
+                onClick={() => onRequestRemove(item)}
                 className="rounded text-[var(--text-3)] hover:text-[var(--bad)] disabled:opacity-40"
                 aria-label={`${removeTitle} ${item.display}`}
               >
@@ -67,16 +64,16 @@ function KeyChipsEditor({
               </button>
             </span>
           ))}
-          {kept.length > visible.length && (
+          {items.length > visible.length && (
             <button
               type="button"
               onClick={onToggleExpand}
               className="rounded-[var(--r-sm)] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--accent-text)]"
             >
-              {expandLabel(kept.length)}
+              {expandLabel(items.length)}
             </button>
           )}
-          {expanded && kept.length > CHIP_RENDER_LIMIT && (
+          {expanded && items.length > CHIP_RENDER_LIMIT && (
             <button
               type="button"
               onClick={onToggleExpand}
@@ -108,10 +105,10 @@ export function ConfigKeysProxiesSection({
   embeddedMode,
   mutating,
   config,
-  removedKeys,
+  resetNonce,
   expandedKeys,
   newKeysText,
-  onRemoveKeyChip,
+  onRequestRemoveKeyChip,
   onToggleExpand,
   onDraftChange,
   proxyfile,
@@ -121,16 +118,18 @@ export function ConfigKeysProxiesSection({
   onProxyBindingsChange,
   onWarpChange,
   onProxyInputsChange,
+  onDeleteSavedProxies,
+  onProxyDraftDirtyChange,
 }: {
   showKeys: boolean;
   showProxies: boolean;
   embeddedMode: boolean;
   mutating: boolean;
   config: OpenCodeConfigView | null;
-  removedKeys: Record<KeyBucket, ReadonlySet<string>>;
+  resetNonce: number;
   expandedKeys: Record<KeyBucket, boolean>;
   newKeysText: Record<KeyBucket, string>;
-  onRemoveKeyChip: (bucket: KeyBucket, id: string) => void;
+  onRequestRemoveKeyChip: (bucket: KeyBucket, item: OpenCodeSecretView) => void;
   onToggleExpand: (bucket: KeyBucket) => void;
   onDraftChange: (bucket: KeyBucket, next: string) => void;
   proxyfile: string;
@@ -140,21 +139,16 @@ export function ConfigKeysProxiesSection({
   onProxyBindingsChange: (next: string) => void;
   onWarpChange: (next: WarpFormState) => void;
   onProxyInputsChange: (next: OpenCodeSecretInput[]) => void;
+  onDeleteSavedProxies: (ids: string[]) => Promise<boolean>;
+  onProxyDraftDirtyChange: (dirty: boolean) => void;
 }) {
   const { t } = useI18n();
 
   return (
     <>
-      {/* Tab 2: Keys & Reveal */}
+      {/* Saved keys and pending additions */}
       {showKeys && (
-        <div className="flex-1 min-h-0 lg:overflow-y-auto pr-0.5 flex flex-col gap-2.5">
-          {embeddedMode && (
-            <div className="panel-subtle shrink-0 flex items-center gap-2 px-3 py-2 text-xs text-[var(--text-2)]">
-              <Info className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" strokeWidth={1.75} />
-              <span>{t("oc.cfg.embeddedBanner")}</span>
-            </div>
-          )}
-
+        <div className="shrink-0">
           <div
             className={
               embeddedMode
@@ -165,11 +159,10 @@ export function ConfigKeysProxiesSection({
             <KeyChipsEditor
               title={t("oc.cfg.zenKeys")}
               items={config?.zen_keys ?? []}
-              removedIds={removedKeys.zen_keys}
               expanded={expandedKeys.zen_keys}
               draftText={newKeysText.zen_keys}
               disabled={mutating}
-              onRemove={(id) => onRemoveKeyChip("zen_keys", id)}
+              onRequestRemove={(item) => onRequestRemoveKeyChip("zen_keys", item)}
               onToggleExpand={() => onToggleExpand("zen_keys")}
               onDraftChange={(v) => onDraftChange("zen_keys", v)}
               addHint={t("oc.cfg.addKeysHint")}
@@ -181,11 +174,10 @@ export function ConfigKeysProxiesSection({
             <KeyChipsEditor
               title={t("oc.cfg.goKeys")}
               items={config?.go_keys ?? []}
-              removedIds={removedKeys.go_keys}
               expanded={expandedKeys.go_keys}
               draftText={newKeysText.go_keys}
               disabled={mutating}
-              onRemove={(id) => onRemoveKeyChip("go_keys", id)}
+              onRequestRemove={(item) => onRequestRemoveKeyChip("go_keys", item)}
               onToggleExpand={() => onToggleExpand("go_keys")}
               onDraftChange={(v) => onDraftChange("go_keys", v)}
               addHint={t("oc.cfg.addKeysHint")}
@@ -198,11 +190,10 @@ export function ConfigKeysProxiesSection({
               <KeyChipsEditor
                 title={t("oc.cfg.serverKeys")}
                 items={config?.server_keys ?? []}
-                removedIds={removedKeys.server_keys}
                 expanded={expandedKeys.server_keys}
                 draftText={newKeysText.server_keys}
                 disabled={mutating}
-                onRemove={(id) => onRemoveKeyChip("server_keys", id)}
+                onRequestRemove={(item) => onRequestRemoveKeyChip("server_keys", item)}
                 onToggleExpand={() => onToggleExpand("server_keys")}
                 onDraftChange={(v) => onDraftChange("server_keys", v)}
                 addHint={t("oc.cfg.addKeysHint")}
@@ -215,10 +206,11 @@ export function ConfigKeysProxiesSection({
         </div>
       )}
 
-      {/* Tab 3: Proxies & WARP (ALWAYS mounted via CSS hidden so tab switches NEVER wipe drafts/checks!) */}
-      <div className={showProxies ? "flex-1 min-h-0 flex flex-col" : "hidden"}>
+      {/* Keep proxy drafts and in-flight checks alive across configuration groups. */}
+      <div id="oc-config-proxies" className={showProxies ? "shrink-0 flex flex-col" : "hidden"}>
         <ProxiesPanel
           savedProxies={config?.proxies ?? EMPTY_PROXIES}
+          resetNonce={resetNonce}
           locked={mutating}
           proxyfile={proxyfile}
           proxyBindingsText={proxyBindingsText}
@@ -227,6 +219,8 @@ export function ConfigKeysProxiesSection({
           onProxyBindingsChange={onProxyBindingsChange}
           onWarpChange={onWarpChange}
           onInputsChange={onProxyInputsChange}
+          onDeleteSavedProxies={onDeleteSavedProxies}
+          onDraftDirtyChange={onProxyDraftDirtyChange}
         />
       </div>
     </>

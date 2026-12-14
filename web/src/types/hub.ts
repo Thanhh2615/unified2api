@@ -1,16 +1,24 @@
 export type ProviderHealthState = "ok" | "degraded" | "disabled" | "error";
 
+export interface ListenerSummary {
+  gateway_listen: string;
+  webui_listen: string;
+  webui_enabled: boolean;
+  public_gateway_url?: string;
+  active_tunnel_url?: string;
+}
+
+export type ReleaseChannel = "dev" | "production";
+
 export interface SessionInfo {
   authenticated: boolean;
   username: string;
   csrf_token: string;
   expires_at?: string;
   version: string;
-  listeners: {
-    gateway_listen: string;
-    webui_listen: string;
-    webui_enabled: boolean;
-  };
+  channel?: ReleaseChannel;
+  restart_supported?: boolean;
+  listeners: ListenerSummary;
 }
 
 export interface ProviderSummary {
@@ -44,8 +52,17 @@ export interface HubSettingsView {
   gateway_listen: string;
   webui_listen: string;
   webui_enabled: boolean;
+  public_gateway_url?: string;
   data_dir?: string;
   routing: RoutingConfig;
+  search: {
+    enabled: boolean;
+    order: string[];
+    timeout_sec: number;
+    has_brave_key: boolean;
+    has_exa_key: boolean;
+    has_tavily_key: boolean;
+  };
   effective: {
     gateway_listen: string;
     webui_listen: string;
@@ -105,6 +122,38 @@ export interface UnifiedModelEntry {
   providers: string[];
 }
 
+export interface ReleaseAsset {
+  name: string;
+  url: string;
+  size: number;
+  digest?: string;
+}
+
+export interface ReleaseApplyResponse {
+  applied: boolean;
+  restarting?: boolean;
+  manual?: boolean;
+  version: string;
+  previous_version?: string;
+  release_url?: string;
+  asset_url?: string;
+  reason?: string;
+}
+
+export interface AdminHealthzResponse {
+  status: string;
+  version: string;
+  channel?: ReleaseChannel;
+  boot_id?: string;
+}
+
+export interface HubRestartResponse {
+  restarting: boolean;
+  manual?: boolean;
+  reason?: string;
+  boot_id?: string;
+}
+
 export interface UpstreamRepoStatus {
   provider_id: string;
   provider_name: string;
@@ -127,9 +176,15 @@ export interface UpstreamRepoStatus {
   release_url?: string;
   compare_url?: string;
   checked_at: string;
+  release_name?: string;
+  release_notes?: string;
+  published_at?: string;
+  assets?: ReleaseAsset[];
+  apply_supported?: boolean;
 }
 
 export interface UpstreamUpdatesSnapshot {
+  channel?: ReleaseChannel;
   checked_at: string;
   any_update: boolean;
   items: UpstreamRepoStatus[];
@@ -137,13 +192,11 @@ export interface UpstreamUpdatesSnapshot {
 
 export interface HubOverviewResponse {
   version: string;
+  channel?: ReleaseChannel;
   status: string;
   uptime_seconds: number;
-  listeners: {
-    gateway_listen: string;
-    webui_listen: string;
-    webui_enabled: boolean;
-  };
+  restart_supported?: boolean;
+  listeners: ListenerSummary;
   api_keys: {
     total: number;
     enabled: number;
@@ -166,11 +219,77 @@ export interface PlaygroundRequest {
   stream?: boolean;
 }
 
+export interface PlaygroundToolCall {
+  id?: string;
+  index?: number;
+  name: string;
+  arguments?: string;
+  status?: "pending" | "ok" | "error";
+  summary?: string;
+}
+
 export interface PlaygroundResponse {
   ok: boolean;
   http_status: number;
   duration_ms: number;
   routed_provider: string;
   request_id?: string;
+  tool_calls?: PlaygroundToolCall[];
   response: unknown;
+}
+
+export type TunnelProvider = "" | "cloudflared" | "tailscale" | "ngrok";
+
+export type TunnelMode = "" | "named" | "quick";
+
+export type TunnelPhase = "stopped" | "starting" | "running" | "error";
+
+export interface TunnelBackendStatus {
+  installed: boolean;
+  binary_path?: string;
+  install_url: string;
+}
+
+export interface TunnelConfigView {
+  provider?: string;
+  cloudflare_mode?: string;
+  cloudflare_config_path?: string;
+  cloudflare_hostname?: string;
+  cloudflare_binary?: string;
+  ngrok_domain?: string;
+  ngrok_binary?: string;
+  tailscale_binary?: string;
+}
+
+export interface TunnelStatus {
+  provider: TunnelProvider;
+  mode?: TunnelMode;
+  phase: TunnelPhase;
+  running: boolean;
+  public_url?: string;
+  api_url?: string;
+  target_url: string;
+  sse_supported: boolean;
+  sse_warning?: string;
+  has_enabled_api_keys: boolean;
+  has_cloudflare_token: boolean;
+  has_ngrok_authtoken: boolean;
+  config: TunnelConfigView;
+  backends: Record<string, TunnelBackendStatus>;
+  last_error?: string;
+}
+
+export interface TunnelConfigUpdate {
+  provider?: string;
+  cloudflare_mode?: string;
+  cloudflare_token?: string;
+  clear_cloudflare_token?: boolean;
+  cloudflare_config_path?: string;
+  cloudflare_hostname?: string;
+  cloudflare_binary?: string;
+  ngrok_authtoken?: string;
+  clear_ngrok_authtoken?: boolean;
+  ngrok_domain?: string;
+  ngrok_binary?: string;
+  tailscale_binary?: string;
 }

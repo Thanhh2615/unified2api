@@ -1,11 +1,10 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowUpRight,
-  Maximize2,
-  Minimize2,
   PanelLeftClose,
   PanelLeftOpen,
   RefreshCw,
+  RotateCw,
   Search,
   Shuffle,
 } from "lucide-react";
@@ -20,7 +19,10 @@ import type { ClaudeAccount, ClaudePoolLaunchResponse } from "../types";
 import { useI18n } from "../../../i18n";
 import { formatNumber, formatPercent, formatShortDate } from "../../../lib/format";
 import { Badge, statusTone } from "../../../components/Badge";
+import { ClaudeMark } from "../../../components/BrandMark";
+import { MirrorStage } from "../../../components/MirrorStage";
 import { SearchableSelect, type SelectOption } from "../../../components/SearchableSelect";
+import { SegmentedMeter } from "../../../components/SegmentedMeter";
 import { useToast } from "../../../components/Toast";
 
 function CompactPoolMeter({
@@ -39,19 +41,19 @@ function CompactPoolMeter({
   const win = account.usage?.windows?.[windowKey];
   if (!win) {
     return (
-      <div className="space-y-0.5">
+      <div className="space-y-1">
         <div className="flex items-center justify-between text-[10px] text-[var(--text-3)]">
           <span>{label}</span>
           <span className="font-mono">—</span>
         </div>
-        <progress className="usage-meter" max={1} value={0} />
+        <SegmentedMeter value={0} max={1} segments={10} tone="pending" size="xs" />
       </div>
     );
   }
   const pending = Date.now() >= win.resets_at * 1000;
-  const tone = pending ? "pending" : win.utilization >= 1 ? "bad" : win.utilization >= 0.8 ? "warn" : "ok";
+  const tone = pending ? "pending" : win.utilization >= 1 ? "bad" : win.utilization >= 0.8 ? "warn" : "primary";
   return (
-    <div className="space-y-0.5">
+    <div className="space-y-1">
       <div className="flex items-center justify-between gap-1 text-[10px] tabular-nums">
         <span className="text-[var(--text-3)]">{label}</span>
         <span className="font-mono text-[var(--text-2)] truncate">
@@ -59,11 +61,13 @@ function CompactPoolMeter({
           {pending ? t("claude.accounts.pendingReset") : formatShortDate(win.resets_at, locale)}
         </span>
       </div>
-      <progress
-        className="usage-meter"
-        data-tone={tone}
-        max={1}
+      <SegmentedMeter
         value={Math.min(1, Math.max(0, win.utilization))}
+        max={1}
+        segments={10}
+        tone={tone}
+        size="xs"
+        ariaLabel={label}
       />
     </div>
   );
@@ -72,15 +76,19 @@ function CompactPoolMeter({
 export function ClaudeMirrorPage({
   initialEmail,
   initialPoolOpen,
+  onRequestRestart,
 }: {
   initialEmail?: string;
   initialPoolOpen?: boolean;
+  onRequestRestart?: (reason?: string) => void;
 }) {
   const { t, locale } = useI18n();
   const { pushToast } = useToast();
   const [accounts, setAccounts] = useState<ClaudeAccount[]>([]);
   const [serverCurrent, setServerCurrent] = useState("");
   const [selectedEmail, setSelectedEmail] = useState(initialEmail ?? "");
+  const [restartRequired, setRestartRequired] = useState(false);
+  const [mirrorListen, setMirrorListen] = useState("127.0.0.1:8789");
   const [poolOpen, setPoolOpen] = useState<boolean>(() => {
     if (initialPoolOpen) return true;
     return typeof window !== "undefined" ? window.innerWidth >= 1280 : true;
@@ -134,7 +142,10 @@ export function ClaudeMirrorPage({
         const res = await claudeApi.listPool();
         const list = res.accounts ?? [];
         const current = (res.current ?? "").trim();
+        const needsRestart = Boolean(res.restart_required || (res.mirror_enabled && res.mirror_listening === false));
         setAccounts(list);
+        setRestartRequired(needsRestart);
+        if (res.mirror_listen) setMirrorListen(res.mirror_listen);
         if (current) {
           setServerCurrent(current);
         }
@@ -143,6 +154,12 @@ export function ClaudeMirrorPage({
           const target = initialEmail || validCurrent || list[0]?.email || "";
           setSelectedEmail(target);
           mountedRef.current = true;
+          if (needsRestart) {
+            setLaunch(null);
+            setLoading(false);
+            setError("");
+            return;
+          }
           if (!target && list.length === 0) {
             setLoading(false);
             setError(t("claude.mirror.noAccount"));
@@ -204,7 +221,9 @@ export function ClaudeMirrorPage({
         "type" in event.data &&
         event.data.type === "unified2api:mirror-auth-needed"
       ) {
-        pushToast(t("claude.mirror.authExpiredToast"), "bad");
+        const msg = t("claude.mirror.authExpiredToast");
+        setError(msg);
+        pushToast(msg, "bad");
       }
     };
     window.addEventListener("message", onMessage);
@@ -269,6 +288,77 @@ export function ClaudeMirrorPage({
     }
   };
 
+  // Reload re-mints a launch ticket and remounts the stage so the iframe restarts cleanly.
+  // MENTOR: mirror tickets are single-use, so an overlapping reload would burn tickets.
+  const handleReloadStage = () => {
+    if (loading) return;
+    setReloadNonce((n) => n + 1);
+    void launchAccount(activeEmail);
+  };
+
+  // Mirror launch URLs are single-use tickets, so opening externally mints a fresh one.
+  const handleOpenStageExternal = () => {
+    void handleOpenNewTab(activeEmail);
+  };
+
+  const stageControls = (
+    <>
+      <button
+        type="button"
+        onClick={() => setPoolOpen((v) => !v)}
+        aria-pressed={poolOpen}
+        className={`inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border px-2 text-xs font-medium transition-colors ${
+          poolOpen
+            ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
+            : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+        }`}
+        title={t("claude.mirror.togglePool")}
+      >
+        {poolOpen ? (
+          <PanelLeftClose className="h-3.5 w-3.5" strokeWidth={1.75} />
+        ) : (
+          <PanelLeftOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+        )}
+        <span className="hidden sm:inline">{t("claude.mirror.togglePool")}</span>
+        {accounts.length > 0 && (
+          <span className="font-mono text-[11px] opacity-80 tabular-nums">{accounts.length}</span>
+        )}
+      </button>
+
+      <SearchableSelect
+        className="w-44 xl:w-52 2xl:w-60"
+        value={activeEmail}
+        options={accountOptions}
+        onChange={(next) => handleSelectAccount(next)}
+        placeholder={t("claude.mirror.selectAccount")}
+        searchPlaceholder={t("common.search")}
+      />
+
+      <button
+        type="button"
+        disabled={loading}
+        onClick={handleRandom}
+        title={t("claude.pool.random")}
+        aria-label={t("claude.pool.random")}
+        className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+      >
+        <Shuffle className="h-3.5 w-3.5" strokeWidth={1.75} />
+        <span className="hidden md:inline">{t("claude.pool.random")}</span>
+      </button>
+
+      <a
+        href="https://claude.ai/chats"
+        target="_blank"
+        rel="noopener noreferrer"
+        title="https://claude.ai/chats"
+        className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+      >
+        <ArrowUpRight className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.65} />
+        <span className="hidden xl:inline">claude.ai</span>
+      </a>
+    </>
+  );
+
   return (
     <div
       className={
@@ -278,16 +368,17 @@ export function ClaudeMirrorPage({
       }
     >
       {poolOpen && (
-        <aside className="w-full lg:w-[304px] shrink-0 panel-surface flex flex-col min-h-0 max-h-[340px] lg:max-h-none overflow-hidden">
-          <div className="shrink-0 border-b border-[var(--border-1)] p-2.5 space-y-2">
+        <aside className="w-full lg:w-[272px] shrink-0 panel-surface flex flex-col min-h-0 max-h-[320px] lg:max-h-none overflow-hidden">
+          <div className="shrink-0 border-b border-[var(--border-1)] p-2 space-y-1.5">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
+                <ClaudeMark className="h-3.5 w-3.5 shrink-0 text-[var(--text-1)]" />
                 <h2 className="text-xs font-semibold text-[var(--text-1)] truncate">
                   {t("claude.mirror.togglePool")}
                 </h2>
-                <Badge tone="neutral" className="tabular-nums">
+                <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
                   {formatNumber(filteredPool.length, locale)}/{formatNumber(accounts.length, locale)}
-                </Badge>
+                </span>
               </div>
               <div className="flex items-center gap-1 shrink-0">
                 <button
@@ -323,7 +414,7 @@ export function ClaudeMirrorPage({
                 value={poolSearch}
                 onChange={(e) => setPoolSearch(e.target.value)}
                 placeholder={t("claude.mirror.searchPool")}
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--bg)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)]"
+                className="h-7 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--bg)] pl-7 pr-2 text-xs text-[var(--text-1)]"
               />
             </div>
 
@@ -332,7 +423,7 @@ export function ClaudeMirrorPage({
                 value={poolPlan}
                 onChange={(e) => setPoolPlan(e.target.value)}
                 aria-label={t("claude.accounts.col.plan")}
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--text-1)]"
+                className="h-7 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-[11px] text-[var(--text-1)]"
               >
                 <option value="all">{t("claude.mirror.allPlans")}</option>
                 {plans.map((p) => (
@@ -351,7 +442,7 @@ export function ClaudeMirrorPage({
                   }
                 }}
                 aria-label={t("claude.mirror.sortDefault")}
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--text-1)]"
+                className="h-7 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-[11px] text-[var(--text-1)]"
               >
                 <option value="default">{t("claude.mirror.sortDefault")}</option>
                 <option value="5h">{t("claude.mirror.sort5h")}</option>
@@ -360,9 +451,9 @@ export function ClaudeMirrorPage({
             </div>
           </div>
 
-          <div className="flex-1 min-h-0 overflow-y-auto p-2 space-y-1.5">
+          <div className="flex-1 min-h-0 overflow-y-auto p-1.5 space-y-1.5">
             {filteredPool.length === 0 ? (
-              <div className="py-8 text-center text-xs text-[var(--text-3)]">
+              <div className="py-6 text-center text-xs text-[var(--text-3)]">
                 {poolLoading ? t("common.loading") : t("claude.pool.empty")}
               </div>
             ) : (
@@ -372,9 +463,9 @@ export function ClaudeMirrorPage({
                 return (
                   <div
                     key={acc.email}
-                    className={`rounded-[var(--r-md)] border p-2.5 transition-colors space-y-2 ${
+                    className={`rounded-[var(--r-md)] border p-2 transition-colors space-y-1.5 ${
                       isActive
-                        ? "border-[var(--accent)] bg-[var(--accent-soft)]"
+                        ? "border-[var(--accent-border)] bg-[var(--accent-soft)]"
                         : "border-[var(--border-1)] bg-[var(--surface)] hover:border-[var(--border-2)] hover:bg-[var(--surface-2)]"
                     }`}
                   >
@@ -437,106 +528,89 @@ export function ClaudeMirrorPage({
         </aside>
       )}
 
-      <div className="flex-1 min-h-0 flex flex-col gap-2">
-        <div className="shrink-0 panel-surface flex flex-wrap items-center justify-between gap-2 px-2.5 py-1.5">
-          <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-            <button
-              type="button"
-              onClick={() => setPoolOpen((v) => !v)}
-              aria-pressed={poolOpen}
-              className={`inline-flex items-center gap-1.5 rounded-[var(--r-md)] border px-2.5 py-1.5 text-xs font-medium transition-colors ${
-                poolOpen
-                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-1)] hover:bg-[var(--surface-2)]"
-              }`}
-              title={t("claude.mirror.togglePool")}
-            >
-              {poolOpen ? (
-                <PanelLeftClose className="h-3.5 w-3.5" strokeWidth={1.75} />
-              ) : (
-                <PanelLeftOpen className="h-3.5 w-3.5" strokeWidth={1.75} />
+      <div className="flex-1 min-h-0 flex flex-col">
+        {restartRequired ? (
+          <div className="panel-surface flex flex-1 min-h-[360px] flex-col overflow-hidden">
+            <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border-1)] bg-[var(--surface-2)] px-2.5 py-1.5">
+              {stageControls}
+            </div>
+            <div className="flex flex-1 flex-col items-center justify-center gap-3.5 p-6 text-center">
+              <div className="flex h-10 w-10 items-center justify-center rounded-[var(--r-md)] border border-[var(--warn-border)] bg-[var(--warn-bg)] text-[var(--warn)]">
+                <RotateCw className="h-5 w-5" strokeWidth={1.75} />
+              </div>
+              <div className="max-w-md space-y-1">
+                <h2 className="text-sm font-semibold text-[var(--text-1)]">
+                  {t("claude.mirror.restartTitle")}
+                </h2>
+                <p className="text-xs leading-relaxed text-[var(--text-2)]">
+                  {t("claude.mirror.restartDesc", mirrorListen)}
+                </p>
+                <p className="font-mono text-[11px] text-[var(--text-3)]">{mirrorListen}</p>
+              </div>
+              {onRequestRestart && (
+                <button
+                  type="button"
+                  onClick={() => onRequestRestart(t("claude.mirror.restartDesc", mirrorListen))}
+                  className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+                >
+                  <RotateCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <span>{t("hub.restart.btnShort")}</span>
+                </button>
               )}
-              <span>{t("claude.mirror.togglePool")}</span>
-              {accounts.length > 0 && (
-                <span className="font-mono text-[11px] opacity-80 tabular-nums">({accounts.length})</span>
-              )}
-            </button>
-
-            <SearchableSelect
-              className="w-44 xl:w-56 2xl:w-64"
-              value={activeEmail}
-              options={accountOptions}
-              onChange={(next) => handleSelectAccount(next)}
-              placeholder={t("claude.mirror.selectAccount")}
-              searchPlaceholder={t("common.search")}
-            />
-
-            <button
-              type="button"
-              disabled={loading}
-              onClick={handleRandom}
-              className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] px-2.5 py-1.5 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
-            >
-              <Shuffle className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>{t("claude.pool.random")}</span>
-            </button>
+            </div>
           </div>
-
-          <div className="flex items-center gap-1.5">
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => {
-                setReloadNonce((n) => n + 1);
-                void launchAccount(activeEmail);
-              }}
-              className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] px-2.5 py-1.5 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
-              <span>{t("common.reload")}</span>
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setFullscreen((v) => !v)}
-              className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] px-2.5 py-1.5 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)]"
-            >
-              {fullscreen ? (
-                <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              ) : (
-                <Maximize2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              )}
-              <span>{fullscreen ? t("claude.mirror.exitFullscreen") : t("claude.mirror.fullscreen")}</span>
-            </button>
-
-            <button
-              type="button"
-              disabled={openingNewTabEmail !== null || Boolean(error && !launch)}
-              onClick={() => void handleOpenNewTab(activeEmail)}
-              className="btn-accent inline-flex items-center gap-1 px-3 py-1.5 text-xs font-medium disabled:opacity-50"
-            >
-              <span>
-                {openingNewTabEmail !== null ? t("claude.mirror.openingTab") : t("claude.pool.openNewTab")}
-              </span>
-              <ArrowUpRight className="h-3.5 w-3.5" strokeWidth={1.75} />
-            </button>
-          </div>
-        </div>
-
-        {error ? (
-          <div className="panel-surface flex-1 min-h-[360px] flex items-center justify-center p-8 text-center text-[13px] text-[var(--bad)]">
-            {error}
-          </div>
+        ) : error && !launch ? (
+          <MirrorStage
+            className="flex-1 min-h-[360px]"
+            title={t("claude.mirror.title")}
+            origin={mirrorOrigin || t("claude.mirror.title")}
+            src=""
+            mark={ClaudeMark}
+            leftControls={stageControls}
+            loadingHint={t("mirror.stage.connecting")}
+            errorMessage={error}
+            fullscreen={fullscreen}
+            onReload={handleReloadStage}
+            onOpenExternal={handleOpenStageExternal}
+            onToggleFullscreen={() => setFullscreen((v) => !v)}
+          />
         ) : launch?.launch_url ? (
-          <iframe
+          <MirrorStage
             key={`${launch.ticket}-${reloadNonce}`}
-            title="Claude.ai Web Mirror"
+            className="flex-1 min-h-[420px] lg:min-h-0"
+            title={t("claude.mirror.title")}
+            origin={mirrorOrigin || launch.mirror_origin}
             src={launch.launch_url}
-            className="flex-1 min-h-[420px] lg:min-h-0 w-full rounded-[var(--r-lg)] border border-[var(--border-1)] bg-[var(--surface)]"
+            mark={ClaudeMark}
+            leftControls={stageControls}
+            loadingHint={t("mirror.stage.connecting")}
+            errorMessage={error || undefined}
+            fullscreen={fullscreen}
+            onReload={handleReloadStage}
+            onOpenExternal={handleOpenStageExternal}
+            onToggleFullscreen={() => setFullscreen((v) => !v)}
           />
         ) : (
-          <div className="panel-surface flex-1 min-h-[360px] flex items-center justify-center p-12 text-center text-[13px] text-[var(--text-3)]">
-            {t("common.loading")}
+          <div className="panel-surface flex flex-1 min-h-[360px] flex-col overflow-hidden">
+            <div className="flex min-h-9 shrink-0 flex-wrap items-center gap-1.5 border-b border-[var(--border-1)] bg-[var(--surface-2)] px-2.5 py-1.5">
+              {stageControls}
+            </div>
+            {loading ? (
+              <div className="flex flex-1 items-center justify-center p-8 text-center text-[13px] text-[var(--text-3)]">
+                {t("common.loading")}
+              </div>
+            ) : (
+              <div className="flex flex-1 flex-col items-center justify-center gap-3 p-8 text-center">
+                <p className="text-[13px] text-[var(--text-2)]">{t("mirror.stage.pickAccount")}</p>
+                <button
+                  type="button"
+                  onClick={() => setPoolOpen(true)}
+                  className="btn-accent inline-flex h-8 items-center px-3 text-xs font-medium"
+                >
+                  {t("mirror.stage.openPool")}
+                </button>
+              </div>
+            )}
           </div>
         )}
       </div>

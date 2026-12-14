@@ -31,7 +31,19 @@ export function applyThemeMode(mode: ThemeMode): void {
     // ignore
   }
   if (typeof document !== "undefined") {
-    document.documentElement.setAttribute("data-theme", resolveDarkTheme(mode) ? "dark" : "light");
-    document.documentElement.setAttribute("data-theme-mode", mode);
+    const root = document.documentElement;
+    const nextTheme = resolveDarkTheme(mode) ? "dark" : "light";
+    const prevTheme = root.getAttribute("data-theme");
+    const isThemeSwitch = prevTheme !== null && prevTheme !== nextTheme;
+    if (isThemeSwitch) {
+      root.setAttribute("data-theme-switching", "1");
+    }
+    root.setAttribute("data-theme", nextTheme);
+    root.setAttribute("data-theme-mode", mode);
+    if (isThemeSwitch) {
+      // Flush style recalc while transitions are suppressed so dark/light surfaces snap together cleanly.
+      void root.offsetHeight;
+      root.removeAttribute("data-theme-switching");
+    }
   }
 }

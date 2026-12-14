@@ -9,6 +9,7 @@ import type {
   OpenCodeLogEvent,
   OpenCodeMonitorResponse,
   OpenCodeOAuthView,
+  OpenCodeProxyBlacklistSnapshot,
   OpenCodeProxyCheckResult,
   OpenCodeQuotasResponse,
   OpenCodeReloadResponse,
@@ -52,6 +53,21 @@ export const opencodeApi = {
       body: JSON.stringify(input),
       signal,
     }),
+
+  getProxyBlacklist: (signal?: AbortSignal) =>
+    apiRequest<OpenCodeProxyBlacklistSnapshot>(
+      `${BASE}/proxies/blacklist`,
+      signal ? { signal } : undefined,
+    ),
+
+  clearProxyBlacklist: (target?: { id?: string; proxy?: string }) =>
+    apiRequest<{ cleared: number; snapshot: OpenCodeProxyBlacklistSnapshot }>(
+      `${BASE}/proxies/blacklist`,
+      {
+        method: "DELETE",
+        body: JSON.stringify(target ?? {}),
+      },
+    ),
 
   getQuotas: (signal?: AbortSignal) =>
     apiRequest<OpenCodeQuotasResponse>(`${BASE}/model-quotas`, signal ? { signal } : undefined),

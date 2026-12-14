@@ -1,14 +1,19 @@
 import type {
   OpenCodeAnonymousBackoffConfig,
+  OpenCodeConfigPutPayload,
+  OpenCodeConfigPutResponse,
   OpenCodeConfigView,
   OpenCodeLogEvent,
   OpenCodeMonitorResponse,
   OpenCodeOAuthView,
+  OpenCodeProxyBlacklistEntry,
+  OpenCodeProxyStatus,
   OpenCodeRotationGroup,
   OpenCodeRotationSnapshot,
   OpenCodeSecretInput,
   OpenCodeSecretView,
   ProxyCheckVerdictState,
+  ProxyRowState,
 } from "./types";
 
 export interface ClassifiedProxyCheck {
@@ -113,6 +118,36 @@ export function normalizeRotationSnapshot(raw: unknown): OpenCodeRotationSnapsho
     persistence_error: typeof input.persistence_error === "string" ? input.persistence_error : undefined,
     groups,
     attempts: Array.isArray(input.attempts) ? [...input.attempts] : [],
+  };
+}
+
+export function resolveRotationModelState(group: OpenCodeRotationGroup, model: string, nowMs: number) {
+  if (!group.available[model] || !group.order.includes(model)) return "unavailable";
+  const until = group.paused[model];
+  return until && Date.parse(until) > nowMs ? "paused" : "ready";
+}
+
+export function summarizeRotationGroup(group: OpenCodeRotationGroup, nowMs: number) {
+  const currentState = group.current && group.order.length > 0
+    ? resolveRotationModelState(group, group.current, nowMs)
+    : "waiting";
+  return {
+    currentState,
+    readyCount: group.order.filter((model) => resolveRotationModelState(group, model, nowMs) === "ready").length,
+  };
+}
+
+export function mergeRotationLiveState(
+  draft: OpenCodeRotationSnapshot,
+  live: OpenCodeRotationSnapshot,
+): OpenCodeRotationSnapshot {
+  return {
+    ...live,
+    first_output_seconds: draft.first_output_seconds,
+    groups: live.groups.map((group) => {
+      const pending = draft.groups.find((entry) => entry.id === group.id);
+      return pending ? { ...group, order: pending.order, alias: pending.alias } : group;
+    }),
   };
 }
 
@@ -314,6 +349,196 @@ export function localizeProxyReason(
   return t(`oc.proxy.reason.${key}`);
 }
 
+export type ProxyExclusionKind = "blacklisted" | "cooldown";
+export type ProxyPoolFilter = "all" | "available" | "blacklisted" | "dead";
+
+export interface ProxyOperationalInfo {
+  exclusionKind: ProxyExclusionKind | null;
+  exclusionUntil: string | null;
+  exclusionReason: string | null;
+  blocked403: boolean;
+  blockedUntil: string | null;
+  canClearBlacklist: boolean;
+  checkLimited: boolean;
+  blacklistModel: string | null;
+  blacklistHits: number;
+  checkDead: boolean;
+  runtimeDead: boolean;
+  isAvailable: boolean;
+}
+
+export interface ProxyPoolCounts {
+  all: number;
+  available: number;
+  blacklisted: number;
+  dailyBlacklisted: number;
+  cooldown: number;
+  blocked: number;
+  dead: number;
+}
+
+const CHECK_DEAD_STATES: ReadonlySet<ProxyRowState> = new Set([
+  "unavailable",
+  "inconclusive",
+  "rejected",
+]);
+
+function isFutureIsoTimestamp(iso: string | undefined, nowMs: number): boolean {
+  if (!iso) return false;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) && parsed > nowMs;
+}
+
+/**
+ * Normalizes a redacted proxy URL for lookup across JS `URL()` (which omits
+ * default ports :80/:443) and Go `RedactURL` (which preserves explicit ports).
+ */
+export function normalizeProxyLookupKey(display: string): string {
+  const trimmed = display.trim().toLowerCase();
+  if (!trimmed || trimmed === "direct" || trimmed === "direct4" || trimmed === "direct6") {
+    return trimmed;
+  }
+  const pooled = trimmed.endsWith("#pool");
+  const clean = pooled ? trimmed.slice(0, -"#pool".length) : trimmed;
+  try {
+    const parsed = new URL(clean);
+    return `${parsed.protocol}//${parsed.username ? "***@" : ""}${parsed.host}${pooled ? "#pool" : ""}`;
+  } catch {
+    return trimmed;
+  }
+}
+
+/**
+ * Classifies one proxy's operational exclusion (429 daily blacklist, short 429
+ * cooldown, or 403 block) and dead-check state from local check results and
+ * runtime/blacklist snapshots.
+ */
+export function resolveProxyOperationalInfo(params: {
+  checkState?: ProxyRowState;
+  runtimeStatus?: OpenCodeProxyStatus | null;
+  blacklistEntry?: OpenCodeProxyBlacklistEntry | null;
+  nowMs?: number;
+}): ProxyOperationalInfo {
+  const nowMs = params.nowMs ?? Date.now();
+  const checkState = params.checkState ?? "unchecked";
+  const rt = params.runtimeStatus ?? null;
+  const bl = params.blacklistEntry ?? null;
+
+  const blActive = Boolean(bl && isFutureIsoTimestamp(bl.expires_at, nowMs));
+  const rtRateActive = Boolean(rt && isFutureIsoTimestamp(rt.rate_limited_until, nowMs));
+  const rtDaily = rtRateActive && rt?.rate_limit_tier === "daily";
+  const rtCooldown = rtRateActive && !rtDaily;
+  const blocked403 = Boolean(rt && isFutureIsoTimestamp(rt.blocked_until, nowMs));
+  const blockedUntil = blocked403 ? (rt?.blocked_until ?? null) : null;
+
+  let exclusionKind: ProxyExclusionKind | null = null;
+  let exclusionUntil: string | null = null;
+  let exclusionReason: string | null = null;
+
+  if (blActive || rtDaily) {
+    exclusionKind = "blacklisted";
+    exclusionUntil = (blActive ? bl?.expires_at : rt?.rate_limited_until) ?? null;
+    exclusionReason = (blActive ? bl?.reason : rt?.rate_limit_reason) ?? null;
+  } else if (rtCooldown) {
+    exclusionKind = "cooldown";
+    exclusionUntil = rt?.rate_limited_until ?? null;
+    exclusionReason = rt?.rate_limit_reason ?? null;
+  }
+
+  const checkLimited = checkState === "limited";
+  const canClearBlacklist = blActive || rtRateActive;
+  const runtimeDead = Boolean(rt && !rt.healthy && checkState !== "available");
+  const checkDead = CHECK_DEAD_STATES.has(checkState) || runtimeDead;
+  const isAvailable =
+    exclusionKind === null &&
+    !blocked403 &&
+    !checkLimited &&
+    !checkDead &&
+    checkState !== "checking" &&
+    (!rt || rt.healthy || checkState === "available");
+
+  return {
+    exclusionKind,
+    exclusionUntil,
+    exclusionReason,
+    blocked403,
+    blockedUntil,
+    canClearBlacklist,
+    checkLimited,
+    blacklistModel: blActive ? (bl?.model ?? null) : null,
+    blacklistHits: blActive ? (bl?.hits ?? 0) : 0,
+    checkDead,
+    runtimeDead,
+    isAvailable,
+  };
+}
+
+/** Reports whether a classified proxy matches the selected pool filter tab. */
+export function matchesProxyPoolFilter(
+  info: ProxyOperationalInfo,
+  filter: ProxyPoolFilter,
+): boolean {
+  if (filter === "all") return true;
+  if (filter === "available") return info.isAvailable;
+  if (filter === "blacklisted") {
+    return info.exclusionKind !== null || info.blocked403 || info.checkLimited;
+  }
+  return info.checkDead;
+}
+
+/** Aggregates filter tab and badge counts across a proxy list. */
+export function summarizeProxyPoolCounts(
+  items: readonly ProxyOperationalInfo[],
+): ProxyPoolCounts {
+  const counts: ProxyPoolCounts = {
+    all: items.length,
+    available: 0,
+    blacklisted: 0,
+    dailyBlacklisted: 0,
+    cooldown: 0,
+    blocked: 0,
+    dead: 0,
+  };
+  for (const item of items) {
+    if (item.isAvailable) counts.available++;
+    if (item.exclusionKind !== null || item.blocked403 || item.checkLimited) counts.blacklisted++;
+    if (item.exclusionKind === "blacklisted") counts.dailyBlacklisted++;
+    if (item.exclusionKind === "cooldown" || (item.exclusionKind === null && item.checkLimited)) {
+      counts.cooldown++;
+    }
+    if (item.blocked403) counts.blocked++;
+    if (item.checkDead) counts.dead++;
+  }
+  return counts;
+}
+
+/** Localizes backend 429 rate-limit / blacklist reasons for UI display. */
+export function localizeRateLimitReason(
+  reason: string | undefined,
+  t: (key: string) => string,
+): string {
+  if (!reason) return "";
+  switch (reason) {
+    case "body:daily_limit":
+      return t("oc.proxy.rateReason.dailyLimit");
+    case "429_escalated_daily":
+      return t("oc.proxy.rateReason.escalatedDaily");
+    case "429_burst_stage1":
+      return t("oc.proxy.rateReason.burstStage1");
+    case "header:retry-after":
+    case "header:retry-after-ms":
+      return t("oc.proxy.rateReason.retryAfter");
+    case "header:reset":
+      return t("oc.proxy.rateReason.headerReset");
+    case "rate_limited":
+      return t("oc.proxy.reason.rate_limited");
+    default:
+      if (reason.startsWith("header:")) return t("oc.proxy.rateReason.headerReset");
+      if (reason.startsWith("body:")) return t("oc.proxy.rateReason.bodyReset");
+      return reason.replace(/_/g, " ");
+  }
+}
+
 export function statusCodeTone(code: string | number): "ok" | "warn" | "bad" | "neutral" {
   const text = String(code);
   if (text.startsWith("2") || text.startsWith("3")) return "ok";
@@ -468,4 +693,115 @@ export function resolveBulkProxyCopyLines(
   }
 
   return { lines, needsReveal };
+}
+
+export type OpenCodeSecretBucket = "proxies" | "zen_keys" | "go_keys" | "server_keys";
+
+export function toSecretInputs(items?: readonly OpenCodeSecretView[]): OpenCodeSecretInput[] {
+  return (items ?? []).map((item) => ({ id: item.id }));
+}
+
+export function buildOpenCodePutPayload(
+  cfg: OpenCodeConfigView,
+  overrides: Partial<Pick<OpenCodeConfigPutPayload, OpenCodeSecretBucket>> = {},
+): OpenCodeConfigPutPayload {
+  const embedded = isEmbeddedConfig(cfg);
+  const promptEnv = normalizePromptEnvironmentPayload(cfg.upstream?.prompt_environment);
+
+  return {
+    ...(!embedded
+      ? {
+          listen: cfg.listen ?? "",
+          server_keys: overrides.server_keys ?? toSecretInputs(cfg.server_keys),
+          webui: {
+            enabled: Boolean(cfg.webui?.enabled),
+            listen: cfg.webui?.listen ?? "",
+            username: cfg.webui?.username ?? "",
+            session_ttl_minutes: Number(cfg.webui?.session_ttl_minutes ?? 1440),
+          },
+        }
+      : {}),
+    zen_keys: overrides.zen_keys ?? toSecretInputs(cfg.zen_keys),
+    go_keys: overrides.go_keys ?? toSecretInputs(cfg.go_keys),
+    anonymous: Boolean(cfg.anonymous),
+    keys_direct: Boolean(cfg.keys_direct),
+    warp: {
+      enabled: Boolean(cfg.warp?.enabled),
+      proxy_fallback: Boolean(cfg.warp?.proxy_fallback),
+      pool_size: Number(cfg.warp?.pool_size ?? 2),
+      stack: cfg.warp?.stack || "ipv6",
+      source_ipv6: cfg.warp?.source_ipv6 ?? "",
+    },
+    proxies: overrides.proxies ?? toSecretInputs(cfg.proxies),
+    proxyfile: cfg.proxyfile ?? "",
+    proxy_bindings: { ...(cfg.proxy_bindings ?? {}) },
+    prefer: cfg.prefer ?? "go",
+    upstream: {
+      zen: cfg.upstream?.zen ?? "",
+      go: cfg.upstream?.go ?? "",
+      anonymous: cfg.upstream?.anonymous ?? "",
+      ...(promptEnv ? { prompt_environment: promptEnv } : {}),
+    },
+    retry: {
+      max_attempts: Number(cfg.retry?.max_attempts ?? 3),
+      timeout_seconds: Number(cfg.retry?.timeout_seconds ?? 60),
+      stream_resume_enabled: Boolean(cfg.retry?.stream_resume_enabled),
+      stream_resume_max_attempts: Number(cfg.retry?.stream_resume_max_attempts ?? 1),
+      stream_resume_timeout: Number(cfg.retry?.stream_resume_timeout ?? 60),
+    },
+    models: {
+      refresh_seconds: Number(cfg.models?.refresh_seconds ?? 300),
+      protocols: { ...(cfg.models?.protocols ?? {}) },
+      aliases: { ...(cfg.models?.aliases ?? {}) },
+      strip_free_suffix: Boolean(cfg.models?.strip_free_suffix),
+      free_only: Boolean(cfg.models?.free_only),
+      active_probes: Boolean(cfg.models?.active_probes),
+      anonymous_backoff: cfg.models?.anonymous_backoff ?? null,
+    },
+    reasoning: {
+      effort: cfg.reasoning?.effort ?? "",
+      effort_by_model: { ...(cfg.reasoning?.effort_by_model ?? {}) },
+    },
+    performance: {
+      max_idle_conns: Number(cfg.performance?.max_idle_conns ?? 100),
+      max_idle_conns_per_host: Number(cfg.performance?.max_idle_conns_per_host ?? 20),
+      max_conns_per_host: Number(cfg.performance?.max_conns_per_host ?? 0),
+      idle_conn_timeout_seconds: Number(cfg.performance?.idle_conn_timeout_seconds ?? 90),
+      connect_timeout_seconds: Number(cfg.performance?.connect_timeout_seconds ?? 15),
+      failure_cooldown_seconds: Number(cfg.performance?.failure_cooldown_seconds ?? 60),
+      attempt_timeout_seconds: Number(cfg.performance?.attempt_timeout_seconds ?? 60),
+      first_event_timeout_seconds: Number(cfg.performance?.first_event_timeout_seconds ?? 0),
+      stream_idle_timeout_seconds: Number(cfg.performance?.stream_idle_timeout_seconds ?? 0),
+      max_anonymous_exits: Number(cfg.performance?.max_anonymous_exits ?? 0),
+      free_tier_block_seconds: Number(cfg.performance?.free_tier_block_seconds ?? 0),
+    },
+    logging: {
+      level: cfg.logging?.level ?? "info",
+      ring_size: Number(cfg.logging?.ring_size ?? 2000),
+      file_path: cfg.logging?.file_path ?? "",
+      dump_request_bodies: Boolean(cfg.logging?.dump_request_bodies),
+    },
+  };
+}
+
+export async function persistSavedSecretRemoval(params: {
+  bucket: OpenCodeSecretBucket;
+  removeIds: ReadonlySet<string> | readonly string[];
+  getConfig: () => Promise<OpenCodeConfigView>;
+  putConfig: (payload: OpenCodeConfigPutPayload) => Promise<OpenCodeConfigPutResponse>;
+}): Promise<OpenCodeConfigPutResponse | null> {
+  const idsToRemove = new Set(params.removeIds);
+  if (idsToRemove.size === 0) return null;
+
+  const currentConfig = await params.getConfig();
+  const currentItems = currentConfig[params.bucket] ?? [];
+  const kept = currentItems.filter((item) => !idsToRemove.has(item.id));
+  if (kept.length === currentItems.length) {
+    return { result: {}, config: currentConfig };
+  }
+
+  const payload = buildOpenCodePutPayload(currentConfig, {
+    [params.bucket]: toSecretInputs(kept),
+  });
+  return params.putConfig(payload);
 }

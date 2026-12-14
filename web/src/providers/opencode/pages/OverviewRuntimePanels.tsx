@@ -1,6 +1,18 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Check, Copy, RefreshCw, Search, Server } from "lucide-react";
 import type { OpenCodeResourceSnapshot, OpenCodeUsagePeriod } from "../types";
+import {
+  matchesProxyPoolFilter,
+  resolveProxyOperationalInfo,
+  summarizeProxyPoolCounts,
+  type ProxyOperationalInfo,
+  type ProxyPoolFilter,
+} from "../helpers";
+import {
+  ProxyExclusionBadge,
+  ProxyPoolFilterTabs,
+  ProxyPoolSummaryBadges,
+} from "../components/ProxyStatusBadges";
 import { useI18n } from "../../../i18n";
 import { Badge, type BadgeTone } from "../../../components/Badge";
 import { Pagination } from "../../../components/Pagination";
@@ -23,6 +35,19 @@ export function OverviewRuntimePanels({
   onProxyPageChange: (page: number) => void;
 }) {
   const { t, locale } = useI18n();
+  const [proxyFilter, setProxyFilter] = useState<ProxyPoolFilter>("all");
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    setNowMs(Date.now());
+  }, [resources]);
+
+  useEffect(() => {
+    const id = window.setInterval(() => {
+      if (!document.hidden) setNowMs(Date.now());
+    }, 30_000);
+    return () => window.clearInterval(id);
+  }, []);
 
   const proxyRows = useMemo(() => {
     const items: Array<{
@@ -31,25 +56,40 @@ export function OverviewRuntimePanels({
       healthy: boolean;
       checking: boolean;
       binding: string;
+      isWarp: boolean;
+      info: ProxyOperationalInfo;
     }> = (resources?.proxies ?? []).map((p) => ({
       key: `p-${p.index}-${p.address}`,
       address: formatProxyDisplay(p.address),
       healthy: p.healthy,
       checking: Boolean(p.checking),
       binding: `Z ${p.zen_keys} · G ${p.go_keys} · A ${p.anonymous ? t("oc.common.on") : t("oc.common.off")}`,
+      isWarp: false,
+      info: resolveProxyOperationalInfo({ runtimeStatus: p, nowMs }),
     }));
     const warp = resources?.warp;
     if (warp?.enabled) {
+      const warpHealthy = warp.active > 0;
       items.push({
         key: "warp",
         address: `WARP · ${warp.stack}`,
-        healthy: warp.active > 0,
+        healthy: warpHealthy,
         checking: false,
         binding: `${warp.active}/${warp.size} · ${(warp.egress ?? []).join(", ") || "—"}`,
+        isWarp: true,
+        info: resolveProxyOperationalInfo({
+          checkState: warpHealthy ? "available" : "unavailable",
+          nowMs,
+        }),
       });
     }
     return items;
-  }, [resources?.proxies, resources?.warp, t]);
+  }, [nowMs, resources?.proxies, resources?.warp, t]);
+
+  const poolCounts = useMemo(
+    () => summarizeProxyPoolCounts(proxyRows.map((row) => row.info)),
+    [proxyRows],
+  );
 
   const healthyProxyCount = useMemo(
     () => (resources?.proxies ?? []).filter((p) => p.healthy).length,
@@ -67,9 +107,12 @@ export function OverviewRuntimePanels({
 
   const filteredProxies = useMemo(() => {
     const q = proxySearch.trim().toLowerCase();
-    if (!q) return proxyRows;
-    return proxyRows.filter((r) => r.address.toLowerCase().includes(q));
-  }, [proxyRows, proxySearch]);
+    return proxyRows.filter((r) => {
+      if (!matchesProxyPoolFilter(r.info, proxyFilter)) return false;
+      if (q && !r.address.toLowerCase().includes(q)) return false;
+      return true;
+    });
+  }, [proxyFilter, proxyRows, proxySearch]);
 
   const proxyTotalPages = Math.max(1, Math.ceil(filteredProxies.length / PROXY_PAGE_SIZE));
   const safeProxyPage = Math.min(proxyPage, proxyTotalPages);
@@ -135,7 +178,7 @@ export function OverviewRuntimePanels({
       {/* Left: Proxy Pool & WARP */}
       <div className="panel-surface flex flex-col min-h-0 gap-2 p-3">
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <Server className="h-3.5 w-3.5 text-[var(--text-3)]" strokeWidth={1.75} />
             <h3 className="text-xs font-semibold text-[var(--text-1)]">
               {t("oc.overview.proxiesTable")}
@@ -143,6 +186,13 @@ export function OverviewRuntimePanels({
             <Badge tone={proxyBadgeTone}>
               {t("oc.overview.proxyHealthBadge", healthyProxyCount, totalProxyCount)}
             </Badge>
+            <ProxyPoolSummaryBadges
+              counts={poolCounts}
+              onSelectFilter={(next) => {
+                setProxyFilter(next);
+                onProxyPageChange(1);
+              }}
+            />
           </div>
           {proxyRows.length > 0 && (
             <div className="relative w-44 sm:w-52">
@@ -161,6 +211,19 @@ export function OverviewRuntimePanels({
           )}
         </div>
 
+        {proxyRows.length > 0 && (
+          <div className="shrink-0 flex flex-wrap items-center gap-1.5">
+            <ProxyPoolFilterTabs
+              value={proxyFilter}
+              counts={poolCounts}
+              onChange={(next) => {
+                setProxyFilter(next);
+                onProxyPageChange(1);
+              }}
+            />
+          </div>
+        )}
+
         <div className="flex-1 min-h-0 overflow-auto rounded-[var(--r-sm)] border border-[var(--border-1)]">
           <table className="w-full border-collapse text-left text-xs">
             <thead className="sticky top-0 z-10 bg-[var(--surface-2)]">
@@ -176,7 +239,7 @@ export function OverviewRuntimePanels({
               {pagedProxies.length === 0 ? (
                 <tr>
                   <td colSpan={3} className="px-2.5 py-6 text-center text-[var(--text-3)]">
-                    —
+                    {proxyRows.length > 0 ? t("oc.proxy.noMatch") : "—"}
                   </td>
                 </tr>
               ) : (
@@ -187,14 +250,28 @@ export function OverviewRuntimePanels({
                     </td>
                     <td className="px-2.5 py-1.5 whitespace-nowrap">
                       {row.checking ? (
-                        <Badge tone="accent">
-                          <RefreshCw className="h-2.5 w-2.5 animate-spin" strokeWidth={2} />
-                          <span>{t("oc.proxy.state.checking")}</span>
-                        </Badge>
+                        <div className="inline-flex flex-wrap items-start gap-1">
+                          <Badge tone="accent">
+                            <RefreshCw className="h-2.5 w-2.5 animate-spin" strokeWidth={2} />
+                            <span>{t("oc.proxy.state.checking")}</span>
+                          </Badge>
+                          {!row.isWarp && (
+                            <ProxyExclusionBadge info={row.info} locale={locale} showDetail />
+                          )}
+                        </div>
+                      ) : row.isWarp || !row.healthy ? (
+                        <div className="inline-flex flex-wrap items-start gap-1">
+                          <Badge tone={row.healthy ? "ok" : "bad"}>
+                            {row.healthy ? t("oc.common.healthy") : t("oc.common.unavailable")}
+                          </Badge>
+                          {!row.isWarp && (
+                            <ProxyExclusionBadge info={row.info} locale={locale} showDetail />
+                          )}
+                        </div>
+                      ) : row.info.exclusionKind || row.info.blocked403 ? (
+                        <ProxyExclusionBadge info={row.info} locale={locale} showDetail />
                       ) : (
-                        <Badge tone={row.healthy ? "ok" : "bad"}>
-                          {row.healthy ? t("oc.common.healthy") : t("oc.common.unavailable")}
-                        </Badge>
+                        <Badge tone="ok">{t("oc.common.healthy")}</Badge>
                       )}
                     </td>
                     <td className="px-2.5 py-1.5 text-right font-mono text-[11px] text-[var(--text-2)] tabular-nums whitespace-nowrap">

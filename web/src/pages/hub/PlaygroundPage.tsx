@@ -12,10 +12,15 @@ import {
 import { MessageSquare, Terminal } from "lucide-react";
 import {
   apiRequest,
-  derivedGatewayOrigin,
   extractPlaygroundResponse,
   extractPlaygroundSSEDelta,
+  fetchGatewayPublishContext,
+  mergePlaygroundToolCalls,
+  resolveGatewayOrigin,
+  sanitizePlaygroundReasoning,
   streamSSEPost,
+  type GatewayPublishContext,
+  type PlaygroundToolCall,
 } from "../../lib/api";
 import { copyText } from "../../lib/format";
 import { useI18n } from "../../i18n";
@@ -56,7 +61,7 @@ export function HubPlaygroundPage({
   const [mode, setMode] = useState<PlaygroundMode>("chat");
   const [models, setModels] = useState<UnifiedModelEntry[]>([]);
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
-  const [gatewayListen, setGatewayListen] = useState(":8080");
+  const [publishContext, setPublishContext] = useState<GatewayPublishContext>({ gatewayListen: ":8080" });
   const [provider, setProvider] = useState(queryProvider || "auto");
   const [endpoint, setEndpoint] = useState<PlaygroundEndpoint>("chat");
   const [model, setModel] = useState(queryModel || "");
@@ -79,6 +84,7 @@ export function HubPlaygroundPage({
   const [singleResult, setSingleResult] = useState<PlaygroundResponse | null>(null);
   const [singleStreamText, setSingleStreamText] = useState("");
   const [singleStreamReasoning, setSingleStreamReasoning] = useState("");
+  const [singleStreamTools, setSingleStreamTools] = useState<PlaygroundToolCall[]>([]);
   const [singleRawEvents, setSingleRawEvents] = useState<unknown[]>([]);
   const [showRaw, setShowRaw] = useState(false);
   const singleAbortRef = useRef<AbortController | null>(null);
@@ -94,17 +100,15 @@ export function HubPlaygroundPage({
 
   const load = useCallback(async () => {
     try {
-      const [mRes, pRes, sRes] = await Promise.all([
+      const [mRes, pRes, publishRes] = await Promise.all([
         apiRequest<{ models: UnifiedModelEntry[] }>("/api/hub/models"),
         apiRequest<{ providers: ProviderSummary[] }>("/api/hub/providers"),
-        apiRequest<{ effective?: { gateway_listen?: string } }>("/api/hub/settings").catch(() => null),
+        fetchGatewayPublishContext(),
       ]);
       const loadedModels = mRes.models ?? [];
       setModels(loadedModels);
       setProviders(pRes.providers ?? []);
-      if (sRes?.effective?.gateway_listen) {
-        setGatewayListen(sRes.effective.gateway_listen);
-      }
+      setPublishContext(publishRes);
       setModel((prev) => prev || loadedModels[0]?.id || "");
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
@@ -131,6 +135,16 @@ export function HubPlaygroundPage({
     const num = Number(temperatureText);
     return Number.isFinite(num) ? num : undefined;
   }, [temperatureText]);
+
+  const gatewayOrigin = useMemo(
+    () =>
+      resolveGatewayOrigin(
+        publishContext.gatewayListen,
+        publishContext.publicGatewayUrl,
+        publishContext.activeTunnelUrl,
+      ),
+    [publishContext],
+  );
 
   const modelOptions = useMemo<SelectOption[]>(() => {
     const filtered =
@@ -262,14 +276,19 @@ export function HubPlaygroundPage({
           if (parsed.error) {
             throw new Error(parsed.error);
           }
-          if (parsed.text || parsed.reasoning) {
+          if (parsed.text || parsed.reasoning || parsed.toolCalls) {
             setChatHistory((prev) =>
               prev.map((m) =>
                 m.id === assistantId
                   ? {
                       ...m,
                       text: parsed.text ? m.text + parsed.text : m.text,
-                      reasoning: parsed.reasoning ? (m.reasoning ?? "") + parsed.reasoning : m.reasoning,
+                      reasoning: parsed.reasoning
+                        ? sanitizePlaygroundReasoning((m.reasoning ?? "") + parsed.reasoning)
+                        : m.reasoning,
+                      toolCalls: parsed.toolCalls
+                        ? mergePlaygroundToolCalls(m.toolCalls, parsed.toolCalls)
+                        : m.toolCalls,
                       rawEvents: [...collectedEvents],
                     }
                   : m,
@@ -366,6 +385,7 @@ export function HubPlaygroundPage({
     setRunningSingle(true);
     setSingleStreamText("");
     setSingleStreamReasoning("");
+    setSingleStreamTools([]);
     setSingleRawEvents([]);
 
     if (streamSingle) {
@@ -376,6 +396,7 @@ export function HubPlaygroundPage({
       let requestId = "";
       let accumulatedText = "";
       let accumulatedReasoning = "";
+      let accumulatedTools: PlaygroundToolCall[] = [];
       const events: unknown[] = [];
 
       try {
@@ -398,8 +419,12 @@ export function HubPlaygroundPage({
             if (parsed.requestId && !requestId) requestId = parsed.requestId;
             if (parsed.error) throw new Error(parsed.error);
             if (parsed.reasoning) {
-              accumulatedReasoning += parsed.reasoning;
+              accumulatedReasoning = sanitizePlaygroundReasoning(accumulatedReasoning + parsed.reasoning);
               setSingleStreamReasoning(accumulatedReasoning);
+            }
+            if (parsed.toolCalls) {
+              accumulatedTools = mergePlaygroundToolCalls(accumulatedTools, parsed.toolCalls) ?? [];
+              setSingleStreamTools(accumulatedTools);
             }
             if (parsed.text) {
               accumulatedText += parsed.text;
@@ -456,22 +481,37 @@ export function HubPlaygroundPage({
   };
 
   const singleExtracted = useMemo(() => {
-    if ((streamSingle || singleRawEvents.length > 0) && (singleStreamText !== "" || singleStreamReasoning !== "")) {
-      return { text: singleStreamText, reasoning: singleStreamReasoning };
+    if (
+      (streamSingle || singleRawEvents.length > 0) &&
+      (singleStreamText !== "" || singleStreamReasoning !== "" || singleStreamTools.length > 0)
+    ) {
+      return {
+        text: singleStreamText,
+        reasoning: singleStreamReasoning,
+        toolCalls: singleStreamTools.length > 0 ? singleStreamTools : undefined,
+      };
     }
     if (!singleResult) return { text: "", reasoning: "" };
-    return extractPlaygroundResponse(singleResult.response);
-  }, [singleRawEvents.length, singleResult, singleStreamReasoning, singleStreamText, streamSingle]);
+    const extracted = extractPlaygroundResponse(singleResult.response);
+    const mergedTools = mergePlaygroundToolCalls(singleResult.tool_calls, extracted.toolCalls);
+    return {
+      text: extracted.text,
+      reasoning: extracted.reasoning,
+      ...(mergedTools ? { toolCalls: mergedTools } : {}),
+    };
+  }, [singleRawEvents.length, singleResult, singleStreamReasoning, singleStreamText, singleStreamTools, streamSingle]);
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col gap-2.5">
-      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-          <h1 className="text-base font-semibold text-[var(--text-1)]">{t("hub.play.title")}</h1>
-          <p className="text-xs text-[var(--text-2)]">{t("hub.play.subtitle")}</p>
+    <div className="flex-1 min-h-0 min-w-0 flex flex-col gap-2.5">
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 min-w-0">
+        <div className="min-w-0 flex-1 flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] leading-tight text-[var(--text-1)]">
+            {t("hub.play.title")}
+          </h1>
+          <p className="text-xs text-[var(--text-2)] truncate">{t("hub.play.subtitle")}</p>
         </div>
 
-        <div className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5">
+        <div className="shrink-0 inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5">
           <button
             type="button"
             onClick={() => setMode("chat")}
@@ -539,7 +579,7 @@ export function HubPlaygroundPage({
         />
       ) : (
         <PlaygroundSinglePanel
-          gatewayOrigin={derivedGatewayOrigin(gatewayListen)}
+          gatewayOrigin={gatewayOrigin}
           provider={provider}
           onProviderChange={setProvider}
           providers={providers}

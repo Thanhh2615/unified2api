@@ -9,7 +9,6 @@ import {
   Plus,
   RefreshCw,
   RotateCw,
-  Sparkles,
   Trash2,
 } from "lucide-react";
 import { claudeApi } from "../api";
@@ -807,7 +806,11 @@ export function ClaudeAccountsPage() {
                           }`}
                           title={t("common.copy")}
                         >
-                          {isThinking && <Sparkles className="h-2.5 w-2.5 shrink-0" />}
+                          {isThinking && (
+                            <span className="rounded-[3px] border border-[var(--warn-border)] px-1 py-0 font-mono text-[10px] font-medium leading-tight">
+                              Think
+                            </span>
+                          )}
                           <span>{modelId}</span>
                           <Copy className="h-2.5 w-2.5 opacity-60 shrink-0" />
                         </button>

@@ -13,12 +13,19 @@ import {
   Globe,
   Play,
   RefreshCw,
+  RotateCw,
   Search,
   SunMoon,
   X,
 } from "lucide-react";
-import { apiRequest, derivedGatewayOrigin } from "../lib/api";
+import {
+  apiRequest,
+  fetchGatewayPublishContext,
+  resolveGatewayOrigin,
+  type GatewayPublishContext,
+} from "../lib/api";
 import { copyText } from "../lib/format";
+import { isFreeMirrorProviderId, isWebMirrorProviderId } from "../lib/routing";
 import { useI18n } from "../i18n";
 import { useToast } from "./Toast";
 import { HUB_TABS } from "./TopNav";
@@ -51,17 +58,21 @@ export function CommandPalette({
   onClose,
   modules,
   gatewayListen,
+  channel = "dev",
   onNavigate,
   onCycleTheme,
   onOpenUpdates,
+  onRequestRestart,
 }: {
   open: boolean;
   onClose: () => void;
   modules: readonly ProviderModule[];
   gatewayListen: string;
+  channel?: "dev" | "production";
   onNavigate: (section: string, tab: string, query?: Record<string, string | undefined>) => void;
   onCycleTheme: () => void;
   onOpenUpdates: () => void;
+  onRequestRestart?: () => void;
 }) {
   const { t, lang, setLang } = useI18n();
   const { pushToast } = useToast();
@@ -69,6 +80,7 @@ export function CommandPalette({
   const listboxId = useId();
   const [query, setQuery] = useState("");
   const [models, setModels] = useState<UnifiedModelEntry[]>([]);
+  const [publishContext, setPublishContext] = useState<GatewayPublishContext | null>(null);
   const [loadingModels, setLoadingModels] = useState(false);
   const [activeIndex, setActiveIndex] = useState(0);
   const previousFocusRef = useRef<HTMLElement | null>(null);
@@ -95,6 +107,8 @@ export function CommandPalette({
         .finally(() => setLoadingModels(false));
     }
 
+    void fetchGatewayPublishContext().then(setPublishContext);
+
     return () => {
       const prev = previousFocusRef.current;
       previousFocusRef.current = null;
@@ -105,7 +119,14 @@ export function CommandPalette({
   }, [open]);
 
   const items = useMemo<PaletteItem[]>(() => {
-    const unifiedBase = `${derivedGatewayOrigin(gatewayListen)}/v1`;
+    const activeTunnelUrl = publishContext?.activeTunnelUrl?.trim() ?? "";
+    const publicGatewayUrl = publishContext?.publicGatewayUrl?.trim() ?? "";
+    const isPublicOrigin = activeTunnelUrl !== "" || publicGatewayUrl !== "";
+    const unifiedBase = `${resolveGatewayOrigin(
+      publishContext?.gatewayListen ?? gatewayListen,
+      publicGatewayUrl,
+      activeTunnelUrl,
+    )}/v1`;
     const list: PaletteItem[] = [];
 
     for (const tab of HUB_TABS) {
@@ -126,6 +147,21 @@ export function CommandPalette({
     }
 
     for (const mod of modules) {
+      if (isFreeMirrorProviderId(mod.id) && !isWebMirrorProviderId(mod.id)) {
+        list.push({
+          id: `nav-${mod.id}-playground`,
+          kind: "navigate",
+          label: t("nav.hub.playground"),
+          subtitle: `${mod.name} · #hub/playground`,
+          badge: mod.name,
+          keywords: `${mod.id} ${mod.name} playground api`,
+          icon: Play,
+          onPrimary: () => {
+            onNavigate("hub", "playground", { provider: mod.id });
+            onClose();
+          },
+        });
+      }
       for (const tab of mod.tabs) {
         const label = t(tab.labelKey);
         const extra = mod.id === "claude" && tab.id === "mirror" ? " pool account" : "";
@@ -150,7 +186,12 @@ export function CommandPalette({
       kind: "action",
       label: t("cmd.copyBaseUrl"),
       subtitle: unifiedBase,
-      keywords: "copy url endpoint base gateway v1",
+      badge: isPublicOrigin
+        ? activeTunnelUrl !== ""
+          ? t("hub.publish.tunnelBadge")
+          : t("hub.publish.publicBadge")
+        : undefined,
+      keywords: "copy url endpoint base gateway v1 public tunnel https",
       icon: Copy,
       onPrimary: () => {
         void copyText(unifiedBase).then((ok) => {
@@ -188,7 +229,7 @@ export function CommandPalette({
     list.push({
       id: "act-updates",
       kind: "action",
-      label: t("cmd.checkUpdates"),
+      label: channel === "production" ? t("updates.release.title") : t("cmd.checkUpdates"),
       keywords: "update upstream github version release",
       icon: RefreshCw,
       onPrimary: () => {
@@ -196,6 +237,20 @@ export function CommandPalette({
         onOpenUpdates();
       },
     });
+
+    if (onRequestRestart) {
+      list.push({
+        id: "act-restart",
+        kind: "action",
+        label: t("cmd.restartServer"),
+        keywords: "restart reboot reload process server pm2 mirror listener",
+        icon: RotateCw,
+        onPrimary: () => {
+          onClose();
+          onRequestRestart();
+        },
+      });
+    }
 
     for (const m of models) {
       const targetProvider = m.provider || m.providers[0] || "auto";
@@ -222,7 +277,7 @@ export function CommandPalette({
     }
 
     return list;
-  }, [gatewayListen, lang, models, modules, onClose, onCycleTheme, onNavigate, onOpenUpdates, pushToast, setLang, t]);
+  }, [channel, gatewayListen, lang, models, modules, onClose, onCycleTheme, onNavigate, onOpenUpdates, onRequestRestart, publishContext, pushToast, setLang, t]);
 
   const grouped = useMemo(() => {
     const tokens = query

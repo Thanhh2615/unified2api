@@ -1,6 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { Check, Copy } from "lucide-react";
-import { apiRequest, derivedGatewayOrigin } from "../../lib/api";
+import {
+  apiRequest,
+  fetchGatewayPublishContext,
+  resolveGatewayOrigin,
+  type GatewayPublishContext,
+} from "../../lib/api";
 import { copyText } from "../../lib/format";
 import { useI18n } from "../../i18n";
 import { Badge } from "../../components/Badge";
@@ -17,24 +22,35 @@ export function HubAccessPage({ session }: { session: SessionInfo }) {
   const [sampleApiKey, setSampleApiKey] = useState("");
   const [copiedBase, setCopiedBase] = useState(false);
   const [activeSection, setActiveSection] = useState<string>("access-quickstart");
+  const [publishContext, setPublishContext] = useState<GatewayPublishContext | null>(null);
 
   useEffect(() => {
-    void apiRequest<{ providers: ProviderSummary[] }>("/api/hub/providers")
-      .then((res) => setProviders(res.providers ?? []))
-      .catch(() => {});
-    void apiRequest<{ models: UnifiedModelEntry[] }>("/api/hub/models")
-      .then((res) => {
-        const list = res.models ?? [];
-        setModels(list);
-        const first = list[0];
-        if (first?.id) {
-          setSampleModel((prev) => (prev === "claude-sonnet-4-6" ? first.id : prev));
-        }
-      })
-      .catch(() => {});
+    void Promise.all([
+      apiRequest<{ providers: ProviderSummary[] }>("/api/hub/providers")
+        .then((res) => setProviders(res.providers ?? []))
+        .catch(() => {}),
+      apiRequest<{ models: UnifiedModelEntry[] }>("/api/hub/models")
+        .then((res) => {
+          const list = res.models ?? [];
+          setModels(list);
+          const first = list[0];
+          if (first?.id) {
+            setSampleModel((prev) => (prev === "claude-sonnet-4-6" ? first.id : prev));
+          }
+        })
+        .catch(() => {}),
+      fetchGatewayPublishContext().then(setPublishContext),
+    ]);
   }, []);
 
-  const origin = derivedGatewayOrigin(session.listeners.gateway_listen);
+  const activeTunnelUrl = (publishContext?.activeTunnelUrl ?? session.listeners.active_tunnel_url ?? "").trim();
+  const publicGatewayUrl = (publishContext?.publicGatewayUrl ?? session.listeners.public_gateway_url ?? "").trim();
+  const isPublicOrigin = activeTunnelUrl !== "" || publicGatewayUrl !== "";
+  const origin = resolveGatewayOrigin(
+    publishContext?.gatewayListen ?? session.listeners.gateway_listen,
+    publicGatewayUrl,
+    activeTunnelUrl,
+  );
   const unifiedBase = `${origin}/v1`;
   const model = sampleModel.trim() || "YOUR_MODEL";
   const apiKey = sampleApiKey.trim() || "YOUR_API_KEY";
@@ -92,6 +108,25 @@ export function HubAccessPage({ session }: { session: SessionInfo }) {
     "messages": [{"role": "user", "content": "Hello"}]
   }'`;
 
+  const curlWebSearch = `curl ${unifiedBase}/web-search \\
+  -H "Authorization: Bearer ${apiKey}" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "query": "Command Code API documentation"
+  }'`;
+
+  const curlWebFetch = `curl ${unifiedBase}/web-fetch \\
+  -H "Authorization: Bearer ${apiKey}" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "url": "https://docs.commandcode.ai"
+  }'`;
+
+  const healthProviders = useMemo(
+    () => (providers.length > 0 ? providers.map((p) => p.id) : ["opencode", "claude", "cmdcode"]),
+    [providers],
+  );
+
   const pythonSnippet = `from openai import OpenAI
 
 client = OpenAI(base_url="${unifiedBase}", api_key="${apiKey}")
@@ -122,16 +157,41 @@ claude --model "${model}"`;
 export OPENAI_API_KEY="${apiKey}"
 codex -c model="${model}"`;
 
-  const quickNav = useMemo(
+  const navGroups = useMemo<
+    ReadonlyArray<{
+      id: string;
+      title: string;
+      items: ReadonlyArray<{ id: string; label: string; method?: "POST" | "GET" }>;
+    }>
+  >(
     () => [
-      { id: "access-quickstart", label: t("hub.access.navQuickstart") },
-      { id: "access-routing", label: t("hub.access.navRouting") },
-      { id: "access-chat", label: "POST /v1/chat/completions" },
-      { id: "access-responses", label: "POST /v1/responses" },
-      { id: "access-messages", label: "POST /v1/messages" },
-      { id: "access-models", label: "GET /v1/models" },
-      { id: "access-health", label: t("hub.access.navHealth") },
-      { id: "access-sdks", label: t("hub.access.navSdks") },
+      {
+        id: "start",
+        title: t("hub.access.navGroupStart"),
+        items: [
+          { id: "access-quickstart", label: t("hub.access.navQuickstart") },
+          { id: "access-routing", label: t("hub.access.navRouting") },
+        ],
+      },
+      {
+        id: "endpoints",
+        title: t("hub.access.navGroupEndpoints"),
+        items: [
+          { id: "access-chat", method: "POST", label: "/v1/chat/completions" },
+          { id: "access-responses", method: "POST", label: "/v1/responses" },
+          { id: "access-messages", method: "POST", label: "/v1/messages" },
+          { id: "access-models", method: "GET", label: "/v1/models" },
+          { id: "access-health", method: "GET", label: "/healthz" },
+        ],
+      },
+      {
+        id: "tools",
+        title: t("hub.access.navGroupTools"),
+        items: [
+          { id: "access-webtools", label: t("hub.access.navWebTools") },
+          { id: "access-sdks", label: t("hub.access.navSdks") },
+        ],
+      },
     ],
     [t],
   );
@@ -140,7 +200,9 @@ codex -c model="${model}"`;
     <div className="flex-1 min-h-0 flex flex-col gap-2.5">
       <div className="shrink-0 flex flex-wrap items-baseline justify-between gap-x-3 gap-y-0.5">
         <div className="flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
-          <h1 className="text-base font-semibold text-[var(--text-1)]">{t("hub.access.title")}</h1>
+          <h1 className="text-[20px] font-semibold tracking-[-0.02em] leading-tight text-[var(--text-1)]">
+            {t("hub.access.title")}
+          </h1>
           <p className="text-xs text-[var(--text-2)]">{t("hub.access.subtitle")}</p>
         </div>
         <p className="text-[11px] text-[var(--text-3)]">{t("hub.access.apiKeyNote")}</p>
@@ -148,9 +210,16 @@ codex -c model="${model}"`;
 
       <section className="shrink-0 panel-surface p-2.5 px-3 grid grid-cols-1 md:grid-cols-3 gap-2.5 items-end">
         <div className="space-y-1">
-          <span className="block text-[11px] font-medium text-[var(--text-2)]">
-            {t("hub.access.unifiedBase")}
-          </span>
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className="block text-[11px] font-medium text-[var(--text-2)]">
+              {t("hub.access.unifiedBase")}
+            </span>
+            {isPublicOrigin && (
+              <Badge tone="ok" className="text-[10px] py-0">
+                {activeTunnelUrl !== "" ? t("hub.publish.tunnelBadge") : t("hub.publish.publicBadge")}
+              </Badge>
+            )}
+          </div>
           <div className="flex items-center gap-1.5">
             <input
               type="text"
@@ -208,38 +277,74 @@ codex -c model="${model}"`;
         </label>
       </section>
 
-      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[216px_1fr] gap-2.5">
-        <aside className="panel-surface p-2 flex flex-col gap-0.5 lg:overflow-y-auto">
-          <div className="flex items-center justify-between px-2 py-1">
-            <span className="text-xs font-semibold text-[var(--text-2)]">
+      <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[248px_1fr] gap-2.5">
+        <aside
+          aria-label={t("hub.access.navTitle")}
+          className="panel-surface p-2.5 flex flex-col gap-2.5 lg:overflow-y-auto"
+        >
+          <div className="flex items-center justify-between border-b border-[var(--border-1)] pb-2 px-1">
+            <span className="text-xs font-semibold text-[var(--text-1)]">
               {t("hub.access.navTitle")}
             </span>
             <button
               type="button"
+              aria-pressed={activeSection === "all"}
               onClick={() => setActiveSection("all")}
-              className={`rounded-[var(--r-sm)] px-1.5 py-0.5 text-[11px] font-medium transition-colors ${
+              className={`rounded-[var(--r-sm)] border px-2 py-0.5 text-[11px] font-medium transition-colors ${
                 activeSection === "all"
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "text-[var(--text-3)] hover:text-[var(--text-1)]"
+                  ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
+                  : "border-[var(--border-1)] bg-[var(--surface-2)] text-[var(--text-2)] hover:text-[var(--text-1)]"
               }`}
             >
               {t("common.all")}
             </button>
           </div>
-          {quickNav.map((item) => (
-            <button
-              key={item.id}
-              type="button"
-              onClick={() => setActiveSection(item.id)}
-              className={`block w-full rounded-[var(--r-sm)] px-2.5 py-1.5 text-left text-xs font-medium transition-colors ${
-                activeSection === item.id
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
-              }`}
-            >
-              {item.label}
-            </button>
-          ))}
+
+          <nav className="flex flex-col gap-3">
+            {navGroups.map((group) => (
+              <div key={group.id} className="space-y-1">
+                <div className="px-1.5 text-[11px] font-semibold text-[var(--text-3)]">
+                  {group.title}
+                </div>
+                <div className="flex flex-col gap-0.5">
+                  {group.items.map((item) => {
+                    const isActive = activeSection === item.id;
+                    return (
+                      <button
+                        key={item.id}
+                        type="button"
+                        aria-current={isActive ? "location" : undefined}
+                        onClick={() => setActiveSection(item.id)}
+                        className={`flex w-full items-center gap-2 rounded-[var(--r-md)] px-2 py-1.5 text-left text-xs font-medium transition-colors ${
+                          isActive
+                            ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                            : "text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+                        }`}
+                      >
+                        {item.method && (
+                          <span
+                            className={`inline-flex w-10 shrink-0 items-center justify-center rounded-[var(--r-sm)] border px-1 py-0.5 font-mono text-[10px] font-semibold leading-none ${
+                              item.method === "GET"
+                                ? "border-[var(--ok-border)] bg-[var(--ok-bg)] text-[var(--ok)]"
+                                : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                            }`}
+                          >
+                            {item.method}
+                          </span>
+                        )}
+                        <span
+                          className={`min-w-0 truncate ${item.method ? "font-mono text-[11.5px]" : ""}`}
+                          title={item.method ? `${item.method} ${item.label}` : item.label}
+                        >
+                          {item.label}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            ))}
+          </nav>
         </aside>
 
         <div className="flex-1 min-h-0 overflow-y-auto space-y-2.5 pr-0.5">
@@ -443,6 +548,44 @@ codex -c model="${model}"`;
             </article>
           )}
 
+          {showSection("access-webtools") && (
+            <div id="access-webtools" className="space-y-2.5">
+              <article className="panel-surface p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone="accent">POST</Badge>
+                  <code className="font-mono text-sm font-semibold text-[var(--text-1)]">
+                    /v1/web-search
+                  </code>
+                  <Badge tone="neutral">cmdcode</Badge>
+                </div>
+                <p className="text-xs text-[var(--text-2)]">{t("hub.access.webSearchDesc")}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-[130px_130px_1fr] gap-1.5 panel-subtle p-2.5 text-xs">
+                  <code className="font-mono font-semibold text-[var(--text-1)]">query</code>
+                  <span className="text-[var(--text-3)]">string · {t("hub.access.required")}</span>
+                  <span className="text-[var(--text-2)]">{t("hub.access.paramQuery")}</span>
+                </div>
+                <CodeBlock code={curlWebSearch} label="cURL" />
+              </article>
+
+              <article className="panel-surface p-3 space-y-2.5">
+                <div className="flex flex-wrap items-center gap-2">
+                  <Badge tone="accent">POST</Badge>
+                  <code className="font-mono text-sm font-semibold text-[var(--text-1)]">
+                    /v1/web-fetch
+                  </code>
+                  <Badge tone="neutral">cmdcode</Badge>
+                </div>
+                <p className="text-xs text-[var(--text-2)]">{t("hub.access.webFetchDesc")}</p>
+                <div className="grid grid-cols-1 sm:grid-cols-[130px_130px_1fr] gap-1.5 panel-subtle p-2.5 text-xs">
+                  <code className="font-mono font-semibold text-[var(--text-1)]">url</code>
+                  <span className="text-[var(--text-3)]">string · {t("hub.access.required")}</span>
+                  <span className="text-[var(--text-2)]">{t("hub.access.paramUrl")}</span>
+                </div>
+                <CodeBlock code={curlWebFetch} label="cURL" />
+              </article>
+            </div>
+          )}
+
           {showSection("access-health") && (
             <div id="access-health" className="space-y-2.5">
               <article className="panel-surface p-3 space-y-2.5">
@@ -456,7 +599,7 @@ codex -c model="${model}"`;
                 <div className="grid grid-cols-1 xl:grid-cols-2 gap-2.5">
                   <CodeBlock code={curlHealth} label="cURL" />
                   <CodeBlock
-                    code={`{\n  "status": "ok",\n  "providers": ["opencode", "claude"]\n}`}
+                    code={JSON.stringify({ status: "ok", providers: healthProviders }, null, 2)}
                     label={t("hub.access.sampleResponse")}
                   />
                 </div>

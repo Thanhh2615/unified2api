@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   buildAnonymousBackoffPayload,
+  buildOpenCodePutPayload,
   buildPlaygroundTemplate,
   classifyProxyCheckResponse,
   computeReadinessChecks,
@@ -9,18 +10,26 @@ import {
   formatLogFields,
   localizeAvailabilityReason,
   localizeProxyReason,
+  localizeRateLimitReason,
   localizeRotationReason,
+  matchesProxyPoolFilter,
   mergeLogEvents,
   normalizePromptEnvironmentPayload,
+  normalizeProxyLookupKey,
   normalizeRotationSnapshot,
+  persistSavedSecretRemoval,
   resolveBulkProxyCopyLines,
+  resolveProxyOperationalInfo,
   runConcurrentQueue,
   statusCodeTone,
+  summarizeProxyPoolCounts,
+  summarizeRotationGroup,
+  mergeRotationLiveState,
   validateOAuthVerificationUrl,
 } from "../helpers";
 import { opencodeEn, opencodeVi } from "../i18n";
 import { OpenCodeLogStore, type EventSourceLike } from "../logStore";
-import type { OpenCodeLogEvent } from "../types";
+import type { OpenCodeConfigPutPayload, OpenCodeConfigView, OpenCodeLogEvent } from "../types";
 
 const CJK_RE = /[\u4e00-\u9fff\u3400-\u4dbf]/;
 
@@ -58,6 +67,30 @@ describe("opencode pure helpers", () => {
     expect(norm.groups[0]?.paused).toEqual({});
     expect(norm.groups[0]?.switches).toEqual([]);
     expect(norm.attempts).toEqual([]);
+  });
+
+  it("distinguishes configured current, cooldown and routable models", () => {
+    const now = Date.parse("2026-12-08T10:00:00Z");
+    const [group] = normalizeRotationSnapshot({ groups: [{
+      id: "sota", current: "old", order: ["old", "cool", "ready"],
+      available: { cool: true, ready: true, removed: true },
+      paused: { cool: "2026-12-08T11:00:00Z" },
+    }] }).groups;
+    if (!group) throw new Error("Missing fixture group");
+    expect(summarizeRotationGroup(group, now)).toEqual({ currentState: "unavailable", readyCount: 1 });
+    expect(summarizeRotationGroup({ ...group, current: "cool" }, now)).toEqual({ currentState: "paused", readyCount: 1 });
+    expect(summarizeRotationGroup({ ...group, current: "ready" }, now)).toEqual({ currentState: "ready", readyCount: 1 });
+    expect(summarizeRotationGroup({ ...group, current: "removed", order: [] }, now)).toEqual({ currentState: "waiting", readyCount: 0 });
+  });
+
+  it("adopts live availability without discarding pending alias and order edits", () => {
+    const draft = normalizeRotationSnapshot({ first_output_seconds: 20, groups: [{ id: "sota", alias: "draft", order: ["second", "first"], available: { first: true } }] });
+    const live = normalizeRotationSnapshot({ first_output_seconds: 15, groups: [{ id: "sota", alias: "saved", order: ["first", "second"], current: "second", available: { second: true } }] });
+    expect(mergeRotationLiveState(draft, live)).toEqual({
+      ...live,
+      first_output_seconds: 20,
+      groups: [{ ...live.groups[0], alias: "draft", order: ["second", "first"] }],
+    });
   });
 
   it("mergeLogEvents deduplicates by sequence and bounds to maxSize", () => {
@@ -488,6 +521,181 @@ describe("opencode pure helpers", () => {
     });
   });
 
+  it("buildOpenCodePutPayload preserves embedded/standalone shape and applies secret overrides", () => {
+    const baseCfg: OpenCodeConfigView = {
+      embedded: true,
+      listen: "127.0.0.1:8080",
+      server_keys: [{ id: "sk1", display: "sk***1" }],
+      zen_keys: [{ id: "zk1", display: "zen***1" }],
+      go_keys: [{ id: "gk1", display: "go***1" }],
+      anonymous: true,
+      keys_direct: true,
+      warp: { enabled: true, pool_size: 4, stack: "dual", proxy_fallback: true, source_ipv6: "2001:db8::1" },
+      proxies: [
+        { id: "p1", display: "http://1.1.1.1:80" },
+        { id: "p2", display: "socks5://2.2.2.2:1080" },
+      ],
+      proxyfile: "/tmp/proxies.txt",
+      proxy_bindings: { "123": "p1" },
+      upstream: {
+        zen: "https://zen.example",
+        go: "https://go.example",
+        anonymous: "https://anon.example",
+        prompt_environment: { platform: "linux" },
+      },
+      retry: {
+        max_attempts: 5,
+        timeout_seconds: 30,
+        stream_resume_enabled: true,
+        stream_resume_max_attempts: 2,
+        stream_resume_timeout: 45,
+      },
+      models: {
+        refresh_seconds: 180,
+        protocols: { m1: "openai" },
+        aliases: { a1: "m1" },
+        strip_free_suffix: true,
+        free_only: false,
+        active_probes: true,
+        anonymous_backoff: { threshold: 3, base_hours: 2, max_hours: 12 },
+      },
+      performance: {
+        max_idle_conns: 50,
+        max_idle_conns_per_host: 10,
+        max_conns_per_host: 25,
+        idle_conn_timeout_seconds: 60,
+        connect_timeout_seconds: 10,
+        failure_cooldown_seconds: 30,
+        attempt_timeout_seconds: 20,
+        first_event_timeout_seconds: 5,
+        stream_idle_timeout_seconds: 15,
+        max_anonymous_exits: 4,
+        free_tier_block_seconds: 120,
+      },
+      logging: { level: "debug", ring_size: 500, file_path: "oc.log", dump_request_bodies: true },
+      prefer: "zen",
+      reasoning: { effort: "high", effort_by_model: { m1: "medium" } },
+      webui: { enabled: false, listen: "127.0.0.1:0", username: "admin", session_ttl_minutes: 60 },
+      effective: { listen: "127.0.0.1:8080", webui_listen: "", webui_enabled: false },
+    };
+
+    const embeddedPayload = buildOpenCodePutPayload(baseCfg, {
+      proxies: [{ id: "p2" }],
+    });
+    expect(embeddedPayload.listen).toBeUndefined();
+    expect(embeddedPayload.server_keys).toBeUndefined();
+    expect(embeddedPayload.proxies).toEqual([{ id: "p2" }]);
+    expect(embeddedPayload.zen_keys).toEqual([{ id: "zk1" }]);
+    expect(embeddedPayload.upstream.prompt_environment).toEqual({ platform: "linux" });
+    expect(embeddedPayload.models.anonymous_backoff).toEqual({ threshold: 3, base_hours: 2, max_hours: 12 });
+
+    const standalonePayload = buildOpenCodePutPayload(
+      {
+        ...baseCfg,
+        embedded: false,
+        webui: { ...baseCfg.webui, enabled: true, listen: "127.0.0.1:8081" },
+      },
+      { server_keys: [] },
+    );
+    expect(standalonePayload.listen).toBe("127.0.0.1:8080");
+    expect(standalonePayload.server_keys).toEqual([]);
+  });
+
+  it("persistSavedSecretRemoval immediately saves deletions via getConfig + putConfig and propagates errors", async () => {
+    const serverCfg: OpenCodeConfigView = {
+      embedded: true,
+      listen: "127.0.0.1:8080",
+      server_keys: [{ id: "sk1", display: "sk***1" }],
+      zen_keys: [{ id: "zk1", display: "zen***1" }, { id: "zk2", display: "zen***2" }],
+      go_keys: [{ id: "gk1", display: "go***1" }],
+      anonymous: false,
+      keys_direct: false,
+      warp: { enabled: false, pool_size: 2, stack: "ipv6" },
+      proxies: [
+        { id: "p1", display: "http://1.1.1.1:80" },
+        { id: "p2", display: "http://2.2.2.2:80" },
+        { id: "p3", display: "socks5://3.3.3.3:1080" },
+      ],
+      proxyfile: "",
+      upstream: { zen: "https://zen", go: "https://go", anonymous: "https://anon" },
+      retry: { max_attempts: 3, timeout_seconds: 60 },
+      models: { refresh_seconds: 300 },
+      performance: {
+        max_idle_conns: 100,
+        max_idle_conns_per_host: 20,
+        max_conns_per_host: 0,
+        idle_conn_timeout_seconds: 90,
+        connect_timeout_seconds: 15,
+        failure_cooldown_seconds: 60,
+        attempt_timeout_seconds: 60,
+      },
+      logging: { level: "info", ring_size: 2000 },
+      prefer: "go",
+      webui: { enabled: false, listen: "", username: "admin", session_ttl_minutes: 1440 },
+      effective: { listen: "127.0.0.1:8080", webui_listen: "", webui_enabled: false },
+    };
+
+    const captured: OpenCodeConfigPutPayload[] = [];
+    const res = await persistSavedSecretRemoval({
+      bucket: "proxies",
+      removeIds: ["p1", "p3"],
+      getConfig: async () => serverCfg,
+      putConfig: async (payload) => {
+        captured.push(payload);
+        return {
+          result: {},
+          config: { ...serverCfg, proxies: [{ id: "p2", display: "http://2.2.2.2:80" }] },
+        };
+      },
+    });
+
+    expect(captured).toHaveLength(1);
+    expect(captured[0]?.proxies).toEqual([{ id: "p2" }]);
+    expect(captured[0]?.zen_keys).toEqual([{ id: "zk1" }, { id: "zk2" }]);
+    expect(res?.config.proxies.map((p) => p.id)).toEqual(["p2"]);
+
+    // No-op when removeIds is empty
+    let getCalled = 0;
+    expect(
+      await persistSavedSecretRemoval({
+        bucket: "proxies",
+        removeIds: [],
+        getConfig: async () => {
+          getCalled++;
+          return serverCfg;
+        },
+        putConfig: async () => ({ result: {}, config: serverCfg }),
+      }),
+    ).toBeNull();
+    expect(getCalled).toBe(0);
+
+    // No PUT when target ID does not exist on server
+    let putCalled = 0;
+    const noopRes = await persistSavedSecretRemoval({
+      bucket: "zen_keys",
+      removeIds: ["missing-id"],
+      getConfig: async () => serverCfg,
+      putConfig: async () => {
+        putCalled++;
+        return { result: {}, config: serverCfg };
+      },
+    });
+    expect(putCalled).toBe(0);
+    expect(noopRes?.config).toEqual(serverCfg);
+
+    // Rejects cleanly when backend rejects deletion (so UI will not fake-delete)
+    await expect(
+      persistSavedSecretRemoval({
+        bucket: "proxies",
+        removeIds: ["p2"],
+        getConfig: async () => serverCfg,
+        putConfig: async () => {
+          throw new Error("proxy_bindings references unknown proxy");
+        },
+      }),
+    ).rejects.toThrow("proxy_bindings references unknown proxy");
+  });
+
   it("opencode i18n tables have exact vi/en parity and zero CJK characters", () => {
     const viKeys = Object.keys(opencodeVi).sort();
     const enKeys = Object.keys(opencodeEn).sort();
@@ -495,6 +703,222 @@ describe("opencode pure helpers", () => {
     for (const k of viKeys) {
       expect(CJK_RE.test(opencodeVi[k as keyof typeof opencodeVi])).toBe(false);
       expect(CJK_RE.test(opencodeEn[k as keyof typeof opencodeEn])).toBe(false);
+    }
+  });
+
+  it("resolveProxyOperationalInfo classifies blacklisted, cooldown, 403-blocked, and check-die proxies deterministically", () => {
+    const nowMs = Date.parse("2026-12-14T11:00:00Z");
+
+    // 1. Daily 429 blacklist entry (from GET /proxies/blacklist)
+    const dailyBlacklisted = resolveProxyOperationalInfo({
+      checkState: "available",
+      blacklistEntry: {
+        id: "fp1",
+        proxy: "http://***@1.1.1.1:8080",
+        host: "1.1.1.1",
+        reason: "body:daily_limit",
+        model: "deepseek-v4.1-flash-free",
+        day: "2026-12-14",
+        hits: 2,
+        blacklisted_at: "2026-12-14T10:00:00Z",
+        expires_at: "2026-12-15T00:01:30Z",
+      },
+      nowMs,
+    });
+    expect(dailyBlacklisted.exclusionKind).toBe("blacklisted");
+    expect(dailyBlacklisted.blacklistModel).toBe("deepseek-v4.1-flash-free");
+    expect(dailyBlacklisted.blacklistHits).toBe(2);
+    expect(dailyBlacklisted.checkDead).toBe(false);
+    expect(dailyBlacklisted.isAvailable).toBe(false);
+
+    // 2. Short 429 cooldown from runtime monitor
+    const cooling = resolveProxyOperationalInfo({
+      checkState: "unchecked",
+      runtimeStatus: {
+        id: "fp2",
+        index: 1,
+        address: "http://***@2.2.2.2:8080",
+        healthy: true,
+        checking: false,
+        zen_keys: 0,
+        go_keys: 0,
+        anonymous: true,
+        rate_limit_tier: "cooldown",
+        rate_limited_until: "2026-12-14T11:15:00Z",
+        rate_limit_reason: "429_burst_stage1",
+      },
+      nowMs,
+    });
+    expect(cooling.exclusionKind).toBe("cooldown");
+    expect(cooling.isAvailable).toBe(false);
+    expect(cooling.checkDead).toBe(false);
+
+    // 3. Expired blacklist/cooldown must be ignored
+    const expired = resolveProxyOperationalInfo({
+      checkState: "unchecked",
+      blacklistEntry: {
+        id: "fp3",
+        proxy: "http://***@3.3.3.3:8080",
+        host: "3.3.3.3",
+        reason: "header:retry-after",
+        day: "2026-12-14",
+        hits: 1,
+        blacklisted_at: "2026-12-14T09:00:00Z",
+        expires_at: "2026-12-14T10:59:00Z",
+      },
+      runtimeStatus: {
+        id: "fp3",
+        index: 2,
+        address: "http://***@3.3.3.3:8080",
+        healthy: true,
+        checking: false,
+        zen_keys: 0,
+        go_keys: 0,
+        anonymous: true,
+      },
+      nowMs,
+    });
+    expect(expired.exclusionKind).toBeNull();
+    expect(expired.isAvailable).toBe(true);
+
+    // 4. 403 free-tier IP block from runtime (including simultaneous 429 blacklist + 403 block)
+    const blocked403 = resolveProxyOperationalInfo({
+      runtimeStatus: {
+        id: "fp4",
+        index: 3,
+        address: "http://***@4.4.4.4:8080",
+        healthy: true,
+        checking: false,
+        zen_keys: 0,
+        go_keys: 0,
+        anonymous: true,
+        rate_limit_tier: "daily",
+        rate_limited_until: "2026-12-15T00:00:00Z",
+        blocked_until: "2026-12-14T11:30:00Z",
+      },
+      nowMs,
+    });
+    expect(blocked403.exclusionKind).toBe("blacklisted");
+    expect(blocked403.blocked403).toBe(true);
+    expect(blocked403.canClearBlacklist).toBe(true);
+    expect(blocked403.isAvailable).toBe(false);
+
+    // 4b. Local check returning 'limited' does NOT set canClearBlacklist
+    const localLimited = resolveProxyOperationalInfo({ checkState: "limited", nowMs });
+    expect(localLimited.exclusionKind).toBeNull();
+    expect(localLimited.checkLimited).toBe(true);
+    expect(localLimited.canClearBlacklist).toBe(false);
+    expect(localLimited.isAvailable).toBe(false);
+
+    // 5. Check-die states: unavailable, inconclusive (timeout), rejected, or unchecked runtime healthy=false
+    for (const deadState of ["unavailable", "inconclusive", "rejected"] as const) {
+      const deadInfo = resolveProxyOperationalInfo({ checkState: deadState, nowMs });
+      expect(deadInfo.checkDead).toBe(true);
+      expect(deadInfo.isAvailable).toBe(false);
+    }
+    const runtimeDead = resolveProxyOperationalInfo({
+      checkState: "unchecked",
+      runtimeStatus: {
+        id: "fp5",
+        index: 4,
+        address: "http://***@5.5.5.5:8080",
+        healthy: false,
+        checking: false,
+        zen_keys: 0,
+        go_keys: 0,
+        anonymous: true,
+      },
+      nowMs,
+    });
+    expect(runtimeDead.checkDead).toBe(true);
+    expect(runtimeDead.isAvailable).toBe(false);
+
+    // 6. Fresh local check passing ('available') clears stale runtime healthy=false, while preserving 429 blacklist
+    const recoveredCheck = resolveProxyOperationalInfo({
+      checkState: "available",
+      runtimeStatus: {
+        id: "fp6",
+        index: 5,
+        address: "http://***@6.6.6.6:8080",
+        healthy: false,
+        checking: false,
+        zen_keys: 0,
+        go_keys: 0,
+        anonymous: true,
+        rate_limit_tier: "daily",
+        rate_limited_until: "2026-12-15T00:00:00Z",
+      },
+      nowMs,
+    });
+    expect(recoveredCheck.checkDead).toBe(false);
+    expect(recoveredCheck.exclusionKind).toBe("blacklisted");
+    expect(recoveredCheck.canClearBlacklist).toBe(true);
+    expect(recoveredCheck.isAvailable).toBe(false);
+  });
+
+  it("matchesProxyPoolFilter, summarizeProxyPoolCounts, and normalizeProxyLookupKey handle edge cases accurately", () => {
+    const nowMs = Date.parse("2026-12-14T11:00:00Z");
+    const items = [
+      resolveProxyOperationalInfo({ checkState: "available", nowMs }),
+      resolveProxyOperationalInfo({
+        checkState: "unchecked",
+        runtimeStatus: {
+          id: "b1",
+          index: 1,
+          address: "http://***@1.1.1.2:80",
+          healthy: true,
+          checking: false,
+          zen_keys: 0,
+          go_keys: 0,
+          anonymous: true,
+          rate_limit_tier: "daily",
+          rate_limited_until: "2026-12-15T00:00:00Z",
+          blocked_until: "2026-12-14T11:30:00Z",
+        },
+        nowMs,
+      }),
+      resolveProxyOperationalInfo({ checkState: "limited", nowMs }),
+      resolveProxyOperationalInfo({ checkState: "inconclusive", nowMs }),
+      resolveProxyOperationalInfo({ checkState: "unavailable", nowMs }),
+    ];
+
+    expect(summarizeProxyPoolCounts(items)).toEqual({
+      all: 5,
+      available: 1,
+      blacklisted: 2,
+      dailyBlacklisted: 1,
+      cooldown: 1,
+      blocked: 1,
+      dead: 2,
+    });
+    expect(items.filter((x) => matchesProxyPoolFilter(x, "all"))).toHaveLength(5);
+    expect(items.filter((x) => matchesProxyPoolFilter(x, "available"))).toHaveLength(1);
+    expect(items.filter((x) => matchesProxyPoolFilter(x, "blacklisted"))).toHaveLength(2);
+    expect(items.filter((x) => matchesProxyPoolFilter(x, "dead"))).toHaveLength(2);
+
+    expect(normalizeProxyLookupKey("http://***@1.2.3.4:80")).toBe("http://***@1.2.3.4");
+    expect(normalizeProxyLookupKey("HTTPS://***@Example.com:443#pool")).toBe(
+      "https://***@example.com#pool",
+    );
+  });
+
+  it("localizeRateLimitReason localizes known backend reasons without leaking raw snake_case", () => {
+    const tVi = (k: string) => (opencodeVi as Record<string, string>)[k] ?? k;
+    const tEn = (k: string) => (opencodeEn as Record<string, string>)[k] ?? k;
+    for (const reason of [
+      "body:daily_limit",
+      "429_escalated_daily",
+      "429_burst_stage1",
+      "header:retry-after",
+      "header:retry-after-ms",
+      "rate_limited",
+    ]) {
+      const viText = localizeRateLimitReason(reason, tVi);
+      const enText = localizeRateLimitReason(reason, tEn);
+      expect(viText).not.toContain("_");
+      expect(enText).not.toContain("_");
+      expect(viText.length).toBeGreaterThan(0);
+      expect(enText.length).toBeGreaterThan(0);
     }
   });
 });

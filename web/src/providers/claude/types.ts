@@ -14,6 +14,7 @@ export interface ClaudeAccountModel {
 export interface ClaudeAccount {
   email: string;
   org_uuid: string;
+  proxy_id?: string;
   status: string;
   subscription_plan: string;
   created_at: string;
@@ -99,6 +100,10 @@ export interface ClaudeConfigView {
 export interface ClaudePoolListResponse {
   accounts: ClaudeAccount[];
   current?: string;
+  mirror_enabled?: boolean;
+  mirror_listen?: string;
+  mirror_listening?: boolean;
+  restart_required?: boolean;
 }
 
 export interface ClaudeConfigSaveResponse {
