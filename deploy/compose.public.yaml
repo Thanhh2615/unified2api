@@ -1,0 +1,31 @@
+# Public HTTPS edge for VPS / self-hosted Docker deployments.
+#
+# Layer it on top of the base file so the gateway stays private and only Caddy
+# is published:
+#   U2A_DOMAIN=api.example.com docker compose \
+#     -f compose.yaml -f deploy/compose.public.yaml up -d
+#
+# Bridge networking (the Compose default) is deliberate: Caddy resolves the
+# `unified2api` service name on the Compose network, so this override behaves
+# identically on a Linux server and on Docker Desktop. Only the gateway port is
+# proxied; the WebUI and the Claude mirror keep their base-file loopback host
+# bindings and stay unreachable from the internet.
+services:
+  gateway-proxy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      - unified2api
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      U2A_DOMAIN: ${U2A_DOMAIN:?set U2A_DOMAIN}
+    volumes:
+      - ./deploy/Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+
+volumes:
+  caddy_data:
+  caddy_config:

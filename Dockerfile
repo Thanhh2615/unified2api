@@ -13,6 +13,7 @@ RUN npm run build
 FROM golang:1.25-alpine AS go-builder
 
 ARG VERSION=dev
+ARG CHANNEL=production
 
 WORKDIR /src
 
@@ -24,7 +25,7 @@ RUN rm -rf ./web/dist
 COPY --from=web-builder /src/web/dist ./web/dist
 
 RUN CGO_ENABLED=0 go build -trimpath \
-    -ldflags "-s -w -X unified2api/internal/buildinfo.Version=${VERSION}" \
+    -ldflags "-s -w -X unified2api/internal/buildinfo.Version=${VERSION} -X unified2api/internal/buildinfo.Channel=${CHANNEL}" \
     -o /out/unified2api ./cmd/unified2api
 
 # Stage 3: Minimal non-root runtime image

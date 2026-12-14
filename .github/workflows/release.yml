@@ -1,0 +1,130 @@
+# PRE-RELEASE LICENSE BLOCKER (DO NOT DISTRIBUTE PUBLIC BINARIES YET):
+# Root repository license is GNU GPL v3.0 (aligned with embedded opencode2api).
+# However, internal/providers/cmdcode is adapted from peach0x33a/cmdcode2api,
+# which declares no upstream LICENSE or SPDX identifier (all rights reserved
+# upstream) and is explicitly excluded from the root GPL-3.0 grant.
+# Do NOT push public v* release tags or distribute public release binaries until
+# explicit upstream licensing permission is obtained from peach0x33a or
+# internal/providers/cmdcode is removed/reimplemented cleanly.
+# See THIRD_PARTY_LICENSES.md and docs/PUBLISHING.md (#8).
+
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions: {}
+
+jobs:
+  build-and-verify:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      is_prerelease: ${{ steps.tag.outputs.is_prerelease }}
+      make_latest: ${{ steps.tag.outputs.make_latest }}
+    steps:
+      - name: Validate semver tag and release channel
+        id: tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "Error: tag '${TAG}' is not a valid semver release tag (expected vX.Y.Z or vX.Y.Z-<prerelease>)." >&2
+            exit 1
+          fi
+          if [[ "${TAG}" == *-* ]]; then
+            echo "is_prerelease=true" >> "${GITHUB_OUTPUT}"
+            echo "make_latest=false" >> "${GITHUB_OUTPUT}"
+          else
+            echo "is_prerelease=false" >> "${GITHUB_OUTPUT}"
+            echo "make_latest=true" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "24"
+          cache: "npm"
+          cache-dependency-path: "web/package-lock.json"
+
+      - name: Setup Go
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
+        with:
+          go-version: "1.25"
+
+      - name: Install, typecheck, test, and build frontend
+        working-directory: web
+        run: |
+          npm ci
+          npm run typecheck
+          npm test
+          npm run build
+
+      - name: Vet and test Go packages
+        env:
+          CGO_ENABLED: "0"
+        run: |
+          go vet ./...
+          go test -count=1 ./...
+
+      - name: Build stamped Windows amd64 release binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          mkdir -p dist
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -trimpath \
+            -ldflags "-s -w -X unified2api/internal/buildinfo.Version=${TAG} -X unified2api/internal/buildinfo.Channel=production" \
+            -o dist/unified2api-windows-amd64.exe ./cmd/unified2api
+
+      - name: Generate SHA-256 checksums
+        working-directory: dist
+        shell: bash
+        run: sha256sum unified2api-windows-amd64.exe > SHA256SUMS.txt
+
+      - name: Upload release dist artifacts
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-dist
+          path: |
+            dist/unified2api-windows-amd64.exe
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
+          retention-days: 1
+
+  publish:
+    needs: build-and-verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download verified release artifacts
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Verify SHA-256 checksums before publish
+        working-directory: dist
+        shell: bash
+        run: sha256sum -c SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
+        with:
+          files: |
+            dist/unified2api-windows-amd64.exe
+            dist/SHA256SUMS.txt
+          fail_on_unmatched_files: true
+          prerelease: ${{ needs.build-and-verify.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.build-and-verify.outputs.make_latest }}
+          generate_release_notes: true

@@ -1,0 +1,12 @@
+# Public HTTPS edge for the unified2api gateway (used by deploy/compose.public.yaml).
+#
+# Only the gateway listener is proxied. The Admin WebUI and the Claude mirror
+# listeners must never be reachable through this proxy.
+#
+# No global `encode` directive on purpose: response compression buffers
+# `text/event-stream` and breaks incremental SSE token delivery.
+{$U2A_DOMAIN} {
+	reverse_proxy unified2api:8080 {
+		flush_interval -1
+	}
+}

@@ -1,6 +1,7 @@
 param(
     [string]$Version = "dev",
-    [string]$Output = "unified2api.exe"
+    [string]$Output = "unified2api.exe",
+    [ValidateSet("dev", "production")][string]$Channel = "dev"
 )
 
 $ErrorActionPreference = "Stop"
@@ -23,7 +24,7 @@ if (Test-Path $webPkg) {
     }
 }
 
-$ldflags = "-s -w -X unified2api/internal/buildinfo.Version=$Version"
+$ldflags = "-s -w -X unified2api/internal/buildinfo.Version=$Version -X unified2api/internal/buildinfo.Channel=$Channel"
 $goCmd = Get-Command go -ErrorAction SilentlyContinue
 if ($null -ne $goCmd) {
     $env:GOOS = "windows"
