@@ -82,12 +82,54 @@ flowchart TD
 
 ## Khởi chạy nhanh
 
-### Yêu cầu khi build từ mã nguồn
+### 1. Chạy bằng bản build sẵn (không cần `git clone`, Go hay Node.js)
+
+Tải bản binary Windows chính thức mới nhất từ GitHub Releases:
+
+1. Tải `unified2api-windows-amd64.exe` và `SHA256SUMS.txt` tại [Releases](https://github.com/Thanhh2615/unified2api/releases/latest).
+2. Kiểm tra mã băm SHA-256 trước khi chạy (PowerShell 5.1):
+
+```powershell
+$expected = (Get-Content .\SHA256SUMS.txt).Trim().Split()[0].ToLowerInvariant()
+$actual = (Get-FileHash .\unified2api-windows-amd64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actual -ne $expected) { throw "Checksum mismatch: $actual != $expected" }
+"SHA-256 OK: $actual"
+```
+
+3. Tạo `config.json` tối thiểu cạnh file thực thi (không cần clone repo):
+
+```json
+{
+  "version": 1,
+  "hub": {
+    "data_dir": "./data",
+    "gateway_listen": "127.0.0.1:8080",
+    "webui_listen": "127.0.0.1:8081",
+    "webui_enabled": true,
+    "auth": {
+      "username": "admin",
+      "password": "DOI_MAT_KHAU_MANH_CUA_BAN",
+      "session_ttl_minutes": 720
+    }
+  },
+  "providers": {}
+}
+```
+
+4. Khởi chạy `unified2api-windows-amd64.exe -config .\config.json` rồi mở `http://127.0.0.1:8081` để cấu hình provider, API key và proxy trực tiếp trên WebUI.
+
+5. **Cập nhật & cờ CLI:**
+   - **Trên WebUI:** bấm nút Cập nhật ở thanh tiện ích trên cùng (bản production kiểm tra GitHub Releases và hỗ trợ tự cập nhật Windows 1 chạm có xác minh SHA-256 qua `POST /api/hub/updates/apply`).
+   - **Kiểm tra bằng CLI:** `.\unified2api-windows-amd64.exe -config .\config.json -check-update`
+   - **Cập nhật bằng CLI (Windows):** `.\unified2api-windows-amd64.exe -config .\config.json -update` (tải về, xác minh SHA-256, thay binary nguyên tử rồi thoát; khởi động lại tiến trình hoặc để PM2/systemd tự khởi động lại). Các nền tảng khác nhận hướng dẫn cập nhật thủ công.
+   - Hai cờ CLI không dùng chung và chỉ chạy ở kênh `production`. Nếu kênh hiện tại là `dev`, thêm `-release-channel production` để chủ động chọn bản phát hành. Không bắt buộc có tệp cấu hình; nếu có thì chỉ đọc cài đặt cập nhật, không chạy import hay ghi lại mật khẩu. `-check-update` không tạo thư mục dữ liệu hoặc thay binary.
+
+### 2. Build từ mã nguồn
+
+#### Yêu cầu khi build từ mã nguồn
 
 - **Go 1.25+** (hoặc Docker image `golang:1.25-alpine`)
 - **Node.js 24+** (chỉ cần lúc build `web/dist`; khi chạy file nhị phân không cần Node.js)
-
-### 1. Build từ mã nguồn
 
 <details open>
 <summary><strong>Windows (PowerShell 5.1)</strong></summary>
@@ -97,7 +139,7 @@ git clone https://github.com/Thanhh2615/unified2api.git
 Set-Location unified2api
 
 Push-Location .\web; npm ci; Pop-Location
-powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Version v1.0.0
+powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Version v1.1.0 -Channel production
 
 Copy-Item .\config.example.json .\config.json
 # Sửa config.json: đổi mật khẩu hub.auth.password, bật webui_enabled nếu cần và điền cấu hình provider
@@ -118,7 +160,7 @@ npm ci
 npm run build
 cd ..
 
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X unified2api/internal/buildinfo.Version=v1.0.0" -o unified2api ./cmd/unified2api
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X unified2api/internal/buildinfo.Version=v1.1.0 -X unified2api/internal/buildinfo.Channel=production" -o unified2api ./cmd/unified2api
 
 cp config.example.json config.json
 ./unified2api -config config.json
@@ -126,7 +168,7 @@ cp config.example.json config.json
 
 </details>
 
-### 2. Chạy bộ kiểm thử
+### 3. Chạy bộ kiểm thử
 
 ```powershell
 # Kiểm tra TypeScript + Vitest + Vite build
@@ -138,7 +180,7 @@ Set-Location ..
 powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1
 ```
 
-### 3. Chạy bằng Docker Compose
+### 4. Chạy bằng Docker Compose
 
 Sử dụng [`Dockerfile`](Dockerfile) và [`compose.yaml`](compose.yaml):
 
@@ -184,6 +226,8 @@ Khi cần công khai riêng gateway qua HTTPS — từ máy local bằng bảng 
 | `-import-only` | `false` | Chạy nhập dữ liệu vào `config.json` / `hub.data_dir` rồi thoát ngay |
 | `-release-channel` | `auto` | Ghi đè kênh cập nhật (`auto`, `dev`, `production`; biến môi trường `UNIFIED2API_CHANNEL`) |
 | `-release-repo` | `Thanhh2615/unified2api` | Ghi đè repo GitHub phát hành dạng `owner/repo` (biến môi trường `UNIFIED2API_RELEASE_REPO`) |
+| `-check-update` | `false` | Kiểm tra GitHub Release production mới nhất, in kết quả và thoát mà không thay đổi dữ liệu cục bộ |
+| `-update [version]` | `false` | Xác minh SHA-256 và áp dụng bản production mới nhất trên Windows; có thể yêu cầu khớp phiên bản chỉ định |
 | `-version` | `false` | In phiên bản nhúng sẵn và thoát |
 
 ---
@@ -275,7 +319,7 @@ Khi chuyển đổi chính thức sang PM2 sau khi tắt các tiến trình cũ,
 
 `unified2api` tách biệt luồng cập nhật dành cho máy chủ repo (`dev`) và bản cài cho người dùng cuối (`production`):
 
-- **Thứ tự ưu tiên phân giải kênh:** `-release-channel` / `UNIFIED2API_CHANNEL` > `hub.updates.channel` > nhãn build (`buildinfo.Channel`) kèm cơ chế tự hạ về `dev` trên máy chủ repo (`gh api user` khớp chủ sở hữu `release_repo`) > `dev`.
+- **Thứ tự ưu tiên xác định kênh:** `-release-channel` / `UNIFIED2API_CHANNEL` > `hub.updates.channel` > nhãn build (`buildinfo.Channel`) > `dev`. Bản build production không có cấu hình ghi đè sẽ chuyển về `dev` nếu tài khoản GitHub CLI đang dùng là chủ sở hữu `release_repo`. Ứng dụng đọc `hosts.yml` trước, không cần mạng; chỉ dùng `gh api user --jq .login` khi không có tài khoản cục bộ hoặc có token ghi đè.
 - **Chế độ Dev (`channel=dev`):** giữ nguyên modal so sánh 6 repo upstream gốc (`GET /api/hub/updates`, `POST /api/hub/updates/check`) và chặn tự cập nhật (`403`).
 - **Chế độ Production (`channel=production`):** kiểm tra bản GitHub Release chính thức mới nhất của `Thanhh2615/unified2api`, hiển thị số phiên bản thật trên sidebar, và hỗ trợ tải + xác minh SHA-256 + thay binary tự động trên Windows qua `POST /api/hub/updates/apply` (chỉ nhận HTTPS khớp tiền tố `https://github.com/<repo>/releases/download/` và chuyển hướng tới `objects.githubusercontent.com` / `release-assets.githubusercontent.com`, giới hạn 200 MiB, đổi tên nguyên tử có dự phòng `.old`, tự tắt tiến trình sạch và theo dõi `GET /api/hub/healthz` khi chạy dưới PM2/systemd/`UNIFIED2API_SUPERVISED=1`, hoặc thông báo khởi động lại thủ công khi chạy độc lập trên Windows). Môi trường Docker/Linux nhận hướng dẫn cập nhật thủ công.
 - **Đóng gói và phát hành:**

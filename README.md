@@ -82,12 +82,54 @@ flowchart TD
 
 ## Quickstart
 
-### Prerequisites
+### 1. Run Pre-Built Release (No `git clone`, Go, or Node.js Required)
+
+Download the latest official Windows binary from GitHub Releases:
+
+1. Download `unified2api-windows-amd64.exe` and `SHA256SUMS.txt` from [Releases](https://github.com/Thanhh2615/unified2api/releases/latest).
+2. Verify the SHA-256 checksum before running (PowerShell 5.1):
+
+```powershell
+$expected = (Get-Content .\SHA256SUMS.txt).Trim().Split()[0].ToLowerInvariant()
+$actual = (Get-FileHash .\unified2api-windows-amd64.exe -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actual -ne $expected) { throw "Checksum mismatch: $actual != $expected" }
+"SHA-256 OK: $actual"
+```
+
+3. Create a minimal `config.json` next to the executable (no repo clone required):
+
+```json
+{
+  "version": 1,
+  "hub": {
+    "data_dir": "./data",
+    "gateway_listen": "127.0.0.1:8080",
+    "webui_listen": "127.0.0.1:8081",
+    "webui_enabled": true,
+    "auth": {
+      "username": "admin",
+      "password": "CHANGE_ME_STRONG_PASSWORD",
+      "session_ttl_minutes": 720
+    }
+  },
+  "providers": {}
+}
+```
+
+4. Start `unified2api-windows-amd64.exe -config .\config.json` and open `http://127.0.0.1:8081`. Configure providers, API keys, and proxies directly in the WebUI.
+
+5. **Updates & CLI flags:**
+   - **WebUI:** open the Updates button in the top utility bar (production builds check GitHub Releases and support SHA-256 verified one-click Windows self-update via `POST /api/hub/updates/apply`).
+   - **CLI check:** `.\unified2api-windows-amd64.exe -config .\config.json -check-update`
+   - **CLI update (Windows):** `.\unified2api-windows-amd64.exe -config .\config.json -update` (downloads, verifies SHA-256, atomically swaps the executable, and exits; restart your process or let PM2/systemd restart it). Other platforms report manual update instructions.
+   - The two CLI flags are mutually exclusive and use the `production` channel. If the resolved channel is `dev`, pass `-release-channel production` to opt in. The config may be absent; if present it is read for release settings without applying imports or migrating credentials. `-check-update` does not create a data directory or swap the executable.
+
+### 2. Build from Source
+
+#### Prerequisites
 
 - **Go 1.25+** (or Docker with `golang:1.25-alpine`)
 - **Node.js 24+** (only required at build time to compile `web/dist`; not required at runtime)
-
-### 1. Build from Source
 
 <details open>
 <summary><strong>Linux / macOS (Bash)</strong></summary>
@@ -103,7 +145,7 @@ npm run build
 cd ..
 
 # 2. Build static Go binary (CGO_ENABLED=0)
-CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X unified2api/internal/buildinfo.Version=v1.0.0" -o unified2api ./cmd/unified2api
+CGO_ENABLED=0 go build -trimpath -ldflags "-s -w -X unified2api/internal/buildinfo.Version=v1.1.0 -X unified2api/internal/buildinfo.Channel=production" -o unified2api ./cmd/unified2api
 
 # 3. Configure and start
 cp config.example.json config.json
@@ -122,7 +164,7 @@ Set-Location unified2api
 
 # Build frontend + static Windows binary (falls back to Docker golang:1.25-alpine if local go is absent)
 Push-Location .\web; npm ci; Pop-Location
-powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Version v1.0.0
+powershell -ExecutionPolicy Bypass -File .\scripts\build.ps1 -Version v1.1.0 -Channel production
 
 Copy-Item .\config.example.json .\config.json
 # Edit config.json: replace hub.auth.password, enable WebUI if desired, and configure providers
@@ -131,7 +173,7 @@ Copy-Item .\config.example.json .\config.json
 
 </details>
 
-### 2. Run Automated Tests
+### 3. Run Automated Tests
 
 ```powershell
 # Frontend typecheck + Vitest suite + Vite production build
@@ -143,7 +185,7 @@ Set-Location ..
 powershell -ExecutionPolicy Bypass -File .\scripts\test.ps1
 ```
 
-### 3. Docker & Compose
+### 4. Docker & Compose
 
 Build and start using [`Dockerfile`](Dockerfile) and [`compose.yaml`](compose.yaml):
 
@@ -191,6 +233,8 @@ Start from [`config.example.json`](config.example.json). Config files allow `//`
 | `-import-only` | `false` | Execute migration into `config.json` / `hub.data_dir` and exit |
 | `-release-channel` | `auto` | Override update channel (`auto`, `dev`, `production`; env `UNIFIED2API_CHANNEL`) |
 | `-release-repo` | `Thanhh2615/unified2api` | Override GitHub release repository `owner/repo` (env `UNIFIED2API_RELEASE_REPO`) |
+| `-check-update` | `false` | Check latest production GitHub release without changing local state, print result, and exit |
+| `-update [version]` | `false` | Verify SHA-256 and apply the latest production release on Windows, optionally requiring the given version |
 | `-version` | `false` | Print embedded version string and exit |
 
 ### Local Run & Operations
@@ -335,7 +379,7 @@ For production PM2 cutover after side-by-side verification and stopping legacy s
 
 `unified2api` separates maintainer development updates from end-user production releases:
 
-- **Channel resolution precedence:** `-release-channel` / `UNIFIED2API_CHANNEL` > `hub.updates.channel` > link-time build stamp (`buildinfo.Channel`) with automatic maintainer workstation downgrade (`gh api user` matching the `release_repo` owner) > `dev`.
+- **Channel resolution precedence:** `-release-channel` / `UNIFIED2API_CHANNEL` > `hub.updates.channel` > link-time build stamp (`buildinfo.Channel`) > `dev`. For a production build with no override, the app switches to `dev` if the active GitHub CLI login matches the `release_repo` owner. It reads `hosts.yml` offline first, then falls back to `gh api user --jq .login` when no local login is available or a token overrides it.
 - **Dev channel (`channel=dev`):** keeps the 6-provider upstream repository comparison (`GET /api/hub/updates`, `POST /api/hub/updates/check`). Self-update apply is disabled (`403`).
 - **Production channel (`channel=production`):** queries the latest official GitHub Release of `Thanhh2615/unified2api`, renders a dedicated release modal in the WebUI, and supports SHA-256 verified Windows self-update via `POST /api/hub/updates/apply` (HTTPS + `https://github.com/<repo>/releases/download/` initial URL prefix + `objects.githubusercontent.com` / `release-assets.githubusercontent.com` redirect allowlist, 200 MiB cap, atomic binary swap with `.old` rollback, automatic graceful shutdown + same-origin `GET /api/hub/healthz` polling under PM2/systemd/`UNIFIED2API_SUPERVISED=1`, or a manual-restart notice on standalone Windows runs). Docker and non-Windows runtimes receive manual update guidance.
 - **Stamped release builds:**

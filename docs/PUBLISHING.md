@@ -29,7 +29,7 @@ Why it is shaped this way:
 
 1. Start the service and open the WebUI at `http://127.0.0.1:8081`.
 2. Go to **API Keys** and create a key — optionally scoped to specific providers, accounts or plans.
-3. Copy it once (`sk-u2a-...`); only the hash is stored.
+3. Copy the new key (`sk-u2a-...`) and store it securely. The list masks keys; to copy an existing key, use **Copy API Key** and confirm the Hub admin password.
 
 Clients authenticate with either header:
 

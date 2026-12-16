@@ -74,7 +74,7 @@ SOFTWARE.
 
 ## gemini-web2api-go
 
-- Source: [`zexadev/gemini-web2api-go`](https://github.com/zexadev/gemini-web2api-go) (version `v4.34.1`, commit `579d5d666378bcf4bf2747de8889b91d8995b698`)
+- Source: [`zexadev/gemini-web2api-go`](https://github.com/zexadev/gemini-web2api-go) (version `v4.35.0`, commit `325faba1732658d86664843c525b43b1d0677639`)
 - Adapted location: `internal/providers/gemini/engine`
 - License: MIT
 - Modification Notice: Modified and adapted for embedded multi-provider hub operation in `unified2api` (2026-12-12), including:
@@ -112,7 +112,7 @@ SOFTWARE.
 ## codebuddy2api
 
 - Sources:
-  - [`orangeboyChen/codebuddy2api`](https://github.com/orangeboyChen/codebuddy2api) (MIT)
+  - [`orangeboyChen/codebuddy2api`](https://github.com/orangeboyChen/codebuddy2api) (`v1.4.3`, commit `2e15ef2b255b80d4f555a043067212ca3803f3c0`, MIT)
   - [`maiphucgiang/codebuddy2api`](https://github.com/maiphucgiang/codebuddy2api) (MIT)
   - Protocol and prompt-sanitization patterns referenced from [`OmniRoute`](https://github.com/diegosouzapw/OmniRoute) (MIT)
 - Adapted location: `internal/providers/codebuddy`
@@ -150,7 +150,7 @@ SOFTWARE.
 
 ## chatgpt2api
 
-- Source: [`basketikun/chatgpt2api`](https://github.com/basketikun/chatgpt2api) (commit `4b99d6435bcad15217e8a4dc5e5764b9aa30b3d7`)
+- Source: [`basketikun/chatgpt2api`](https://github.com/basketikun/chatgpt2api) (version `v2.1.0`, commit `4b99d6435bcad15217e8a4dc5e5764b9aa30b3d7`)
 - Adapted location: `internal/providers/chatgpt`
 - License: MIT
 - Modification Notice: Modified and adapted for embedded text/chat-only multi-provider hub operation in `unified2api` (2026-12-13), including:
