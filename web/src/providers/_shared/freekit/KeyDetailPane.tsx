@@ -23,6 +23,7 @@ import {
   isMaskedProxyUrl,
   findUniqueProxyMatch,
 } from "../../../lib/format";
+import { formatIPv6CompatibilityWarning, formatProxyIntelCompact } from "../../../lib/proxyIntel";
 import { formatClaudePlan } from "../../claude/helpers";
 import type { ClaudeAccount } from "../../claude/types";
 import type { GeminiCookieAccount, GeminiProxyItem } from "../../gemini/types";
@@ -148,7 +149,17 @@ export function KeyDetailPane({
   onJumpLogs?: (providerId: FreeMirrorProviderId) => void;
   onJumpWorkspace?: (section: "codebuddy" | "chatgpt", tab?: string) => void;
 }) {
-  const { t, locale } = useFreeKitI18n();
+  const { t, lang, locale } = useFreeKitI18n();
+  const formatSharedProxyOption = (px: SharedProxyProfile): string => {
+    const meta = formatProxyIntelCompact(px, lang);
+    const trashTag = px.trashed ? (lang === "en" ? " [Trash]" : " [Thùng rác]") : "";
+    return `${px.name} (${formatProxyDisplay(px.masked_url ?? px.url)})${meta ? ` · ${meta}` : ""}${trashTag}`;
+  };
+  const formatGeminiProxyOption = (px: GeminiProxyItem): string => {
+    const meta = formatProxyIntelCompact(px.intel, lang);
+    const trashTag = px.trashed ? (lang === "en" ? " [Trash]" : " [Thùng rác]") : "";
+    return `${px.name} (${formatProxyDisplay(px.url)})${meta ? ` · ${meta}` : ""}${trashTag}`;
+  };
   const [quotaGroup, setQuotaGroup] = useState("");
   const [accountId, setAccountId] = useState("");
   const [authType, setAuthType] = useState("bearer");
@@ -345,11 +356,13 @@ export function KeyDetailPane({
               className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               <option value="">{t("freekit.keys.claudeProxyDefault")}</option>
-              {proxies.map((px) => (
-                <option key={px.id} value={px.id}>
-                  {px.name} ({formatProxyDisplay(px.masked_url ?? px.url)})
-                </option>
-              ))}
+              {proxies
+                .filter((px) => !px.trashed || claudeProxyId === px.id)
+                .map((px) => (
+                  <option key={px.id} value={px.id}>
+                    {formatSharedProxyOption(px)}
+                  </option>
+                ))}
             </select>
           </label>
 
@@ -538,13 +551,24 @@ export function KeyDetailPane({
                 className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               >
                 <option value="">{t("freekit.keys.codebuddyProxyDefault")}</option>
-                {proxies.map((px) => (
-                  <option key={px.id} value={px.id}>
-                    {px.name} ({formatProxyDisplay(px.masked_url ?? px.url)})
-                  </option>
-                ))}
+                {proxies
+                  .filter((px) => !px.trashed || cbProxyPoolId === px.id)
+                  .map((px) => (
+                    <option key={px.id} value={px.id}>
+                      {formatSharedProxyOption(px)}
+                    </option>
+                  ))}
               </select>
             )}
+            {(() => {
+              const picked = proxies.find((px) => px.id === cbProxyPoolId);
+              if (!picked || (picked.ip_version ?? "").toLowerCase() !== "ipv6") return null;
+              return (
+                <div className="rounded-[var(--r-sm)] border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-1.5 text-[11px] text-[var(--warn)]">
+                  {formatIPv6CompatibilityWarning(lang)}
+                </div>
+              );
+            })()}
             <input
               type="text"
               value={cbProxyPoolId ? "" : cbProxy}
@@ -781,11 +805,13 @@ export function KeyDetailPane({
                   className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                 >
                   <option value="">{t("freekit.keys.chatgptProxyDefault")}</option>
-                  {proxies.map((px) => (
-                    <option key={px.id} value={px.id}>
-                      {px.name} ({formatProxyDisplay(px.masked_url ?? px.url)})
-                    </option>
-                  ))}
+                  {proxies
+                    .filter((px) => !px.trashed || cgProxyPoolId === px.id)
+                    .map((px) => (
+                      <option key={px.id} value={px.id}>
+                        {formatSharedProxyOption(px)}
+                      </option>
+                    ))}
                 </select>
               )}
               <input
@@ -1005,11 +1031,13 @@ export function KeyDetailPane({
                 className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               >
                 <option value={0}>{t("freekit.keys.detail.proxyDirect")}</option>
-                {geminiProxies.map((px) => (
-                  <option key={px.id} value={px.id}>
-                    {px.name} ({formatProxyDisplay(px.url)})
-                  </option>
-                ))}
+                {geminiProxies
+                  .filter((px) => !px.trashed || geminiProxyId === px.id)
+                  .map((px) => (
+                    <option key={px.id} value={px.id}>
+                      {formatGeminiProxyOption(px)}
+                    </option>
+                  ))}
               </select>
             </label>
 
@@ -1289,11 +1317,13 @@ export function KeyDetailPane({
               className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               <option value="">{t("freekit.keys.detail.proxyDirect")}</option>
-              {proxies.map((px) => (
-                <option key={px.id} value={px.id}>
-                  {px.name} ({formatProxyDisplay(px.masked_url ?? px.url)})
-                </option>
-              ))}
+              {proxies
+                .filter((px) => !px.trashed || proxyId === px.id)
+                .map((px) => (
+                  <option key={px.id} value={px.id}>
+                    {formatSharedProxyOption(px)}
+                  </option>
+                ))}
             </select>
           </label>
 

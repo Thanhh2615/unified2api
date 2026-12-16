@@ -13,8 +13,13 @@ import (
 
 // AdminCallbacks injects Hub security/redaction hooks without importing internal/hub.
 type AdminCallbacks struct {
-	VerifyPassword func(password string) bool
-	RefreshSecrets func()
+	VerifyPassword         func(password string) bool
+	RequireReauthForReveal func() bool
+	RefreshSecrets         func()
+}
+
+func (cb AdminCallbacks) shouldRequireRevealReauth() bool {
+	return cb.RequireReauthForReveal == nil || cb.RequireReauthForReveal()
 }
 
 type adminOverviewUsage struct {
@@ -491,13 +496,15 @@ func (rt *Runtime) handleAdminAccountReveal(cb AdminCallbacks) http.HandlerFunc 
 			writeAdminError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if len(body.Password) > 4096 {
-			writeAdminError(w, http.StatusBadRequest, "password is too long")
-			return
-		}
-		if cb.VerifyPassword == nil || !cb.VerifyPassword(body.Password) {
-			writeAdminError(w, http.StatusForbidden, "invalid admin password")
-			return
+		if cb.shouldRequireRevealReauth() {
+			if len(body.Password) > 4096 {
+				writeAdminError(w, http.StatusBadRequest, "password is too long")
+				return
+			}
+			if cb.VerifyPassword == nil || !cb.VerifyPassword(body.Password) {
+				writeAdminError(w, http.StatusForbidden, "invalid admin password")
+				return
+			}
 		}
 		acct := rt.pool.Get(strings.TrimSpace(r.PathValue("id")))
 		if acct == nil {

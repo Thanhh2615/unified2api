@@ -6,6 +6,8 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 
 	"unified2api/internal/security"
@@ -156,4 +158,87 @@ func loginReauthTestAdmin(t *testing.T, h http.Handler, password string) (*http.
 		t.Fatal("missing session cookie or CSRF token")
 	}
 	return cookies[0], payload.CSRFToken
+}
+
+func TestHubReauthRateLimitConcurrentBurst(t *testing.T) {
+	const adminPass = "concurrent-burst-admin-pass-77"
+	dir := t.TempDir()
+	store, err := SaveInitialConfig(filepath.Join(dir, "config.json"), RootConfig{
+		Version: 1,
+		Hub: HubConfig{
+			DataDir: dir,
+			Auth:    AuthConfig{Username: "admin", Password: adminPass, SessionTTLMinutes: 60},
+		},
+	}, security.NewRedactor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	auth := NewAuthManager(store, nil)
+	srv, err := NewAdminServer(AdminServerOptions{
+		Store:    store,
+		Registry: NewRegistry(),
+		Auth:     auth,
+		Keys:     NewKeyStore(store),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	cookie, csrf := loginReauthTestAdmin(t, h, adminPass)
+
+	const totalGoroutines = 20
+	start := make(chan struct{})
+	var (
+		wg       sync.WaitGroup
+		got403   atomic.Int32
+		got429   atomic.Int32
+		gotOther atomic.Int32
+		badRetry atomic.Int32
+	)
+	for i := 0; i < totalGoroutines; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+			body := `{"password":"wrong-burst-password","require_reauth_for_reveal":false}`
+			req := httptest.NewRequest(http.MethodPut, "/api/hub/auth/reveal-policy", strings.NewReader(body))
+			req.AddCookie(cookie)
+			req.Header.Set("X-CSRF-Token", csrf)
+			req.Header.Set("Content-Type", "application/json")
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			switch rec.Code {
+			case http.StatusForbidden:
+				got403.Add(1)
+			case http.StatusTooManyRequests:
+				got429.Add(1)
+				if !strings.Contains(rec.Body.String(), "rate_limited") || rec.Header().Get("Retry-After") == "" {
+					badRetry.Add(1)
+				}
+			default:
+				gotOther.Add(1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+
+	if gotOther.Load() != 0 {
+		t.Fatalf("unexpected status codes in burst: other=%d (403=%d 429=%d)", gotOther.Load(), got403.Load(), got429.Load())
+	}
+	if got403.Load() > maxReauthFailures {
+		t.Fatalf("TOCTOU leak: %d wrong-password attempts reached Argon2id (403), max allowed=%d (429=%d)", got403.Load(), maxReauthFailures, got429.Load())
+	}
+	if got403.Load() != maxReauthFailures || got429.Load() != totalGoroutines-maxReauthFailures {
+		t.Fatalf("expected exactly %d 403 and %d 429 responses, got 403=%d 429=%d", maxReauthFailures, totalGoroutines-maxReauthFailures, got403.Load(), got429.Load())
+	}
+	if badRetry.Load() != 0 {
+		t.Fatalf("%d rate-limited responses lacked rate_limited error code or Retry-After header", badRetry.Load())
+	}
+	auth.mu.Lock()
+	inFlight := auth.reauthInFlight
+	auth.mu.Unlock()
+	if inFlight != 0 {
+		t.Fatalf("reauthInFlight leaked: got %d, want 0", inFlight)
+	}
 }

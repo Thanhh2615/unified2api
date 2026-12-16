@@ -12,6 +12,7 @@ import {
   buildAnonymousBackoffPayload,
   isEmbeddedConfig,
   normalizePromptEnvironmentPayload,
+  persistOpenCodeProxyTrashMutation,
   persistSavedSecretRemoval,
   toSecretInputs,
 } from "../helpers";
@@ -26,12 +27,14 @@ import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
 import { Modal } from "../../../components/Modal";
 import { useToast } from "../../../components/Toast";
 import { copyText } from "../../../lib/format";
+import { isReauthRequiredError, useSecurityPolicy } from "../../../lib/securityPolicy";
 
 type ConfigTab = "service" | "proxies" | "upstream" | "performance";
 
 export function OpenCodeConfigPage() {
   const { t } = useI18n();
   const { pushToast } = useToast();
+  const { requireReauthForReveal, setRequireReauthForReveal } = useSecurityPolicy();
 
   const [tab, setTab] = useState<ConfigTab>("service");
   const pendingInvalidFieldRef = useRef<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement | null>(null);
@@ -309,6 +312,7 @@ export function OpenCodeConfigPage() {
           source_ipv6: warp.source_ipv6.trim(),
         },
         proxies: proxyInputs,
+        trashed_proxies: toSecretInputs(config.trashed_proxies),
         proxyfile: proxyfile.trim(),
         proxy_bindings: parsedBindings,
         prefer,
@@ -398,16 +402,30 @@ export function OpenCodeConfigPage() {
   };
 
   const handleRevealSubmit = async (password: string) => {
+    const usedBypass = password === "" && !requireReauthForReveal;
     setRevealing(true);
     try {
       const secrets = await opencodeApi.revealSecrets(password);
       setRevealPromptOpen(false);
       setRevealedData(secrets);
     } catch (err) {
+      if (usedBypass && isReauthRequiredError(err)) {
+        setRequireReauthForReveal(true);
+        setRevealPromptOpen(true);
+      }
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
       setRevealing(false);
     }
+  };
+
+  const handleRequestReveal = () => {
+    if (revealing) return;
+    if (!requireReauthForReveal) {
+      void handleRevealSubmit("");
+      return;
+    }
+    setRevealPromptOpen(true);
   };
 
   const handleCopyRevealedList = async (items: readonly string[]) => {
@@ -426,14 +444,14 @@ export function OpenCodeConfigPage() {
     return t("oc.cfg.serverKeys");
   };
 
-  const handleDeleteSavedProxies = useCallback(
-    async (ids: string[]): Promise<boolean> => {
+  const handleMutateTrashedProxies = useCallback(
+    async (action: "trash" | "restore" | "delete_forever", ids: string[]): Promise<boolean> => {
       if (ids.length === 0 || mutating) return false;
       setMutating(true);
       try {
-        const res = await persistSavedSecretRemoval({
-          bucket: "proxies",
-          removeIds: ids,
+        const res = await persistOpenCodeProxyTrashMutation({
+          action,
+          ids,
           getConfig: () => opencodeApi.getConfig(),
           putConfig: (payload) => opencodeApi.putConfig(payload),
         });
@@ -445,6 +463,10 @@ export function OpenCodeConfigPage() {
             t("oc.cfg.savedRestart", res.result.restart_fields.join(", ")),
             "info",
           );
+        } else if (action === "trash") {
+          pushToast(t("oc.proxy.trashed", ids.length), "ok");
+        } else if (action === "restore") {
+          pushToast(t("oc.proxy.restored", ids.length), "ok");
         } else {
           pushToast(t("oc.proxy.removed", ids.length), "ok");
         }
@@ -775,8 +797,8 @@ export function OpenCodeConfigPage() {
 
           <button
             type="button"
-            disabled={mutating || loading}
-            onClick={() => setRevealPromptOpen(true)}
+            disabled={mutating || loading || revealing}
+            onClick={handleRequestReveal}
             className="btn-soft-blue inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
           >
             <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -958,7 +980,7 @@ export function OpenCodeConfigPage() {
         onProxyBindingsChange={setProxyBindingsText}
         onWarpChange={setWarp}
         onProxyInputsChange={setProxyInputs}
-        onDeleteSavedProxies={handleDeleteSavedProxies}
+        onMutateTrashedProxies={handleMutateTrashedProxies}
         onProxyDraftDirtyChange={setHasProxyDrafts}
         onReloadConfig={loadConfig}
       />

@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"unified2api/internal/buildinfo"
+	"unified2api/internal/compression"
 	"unified2api/internal/freekit"
 	"unified2api/internal/hub"
 	"unified2api/internal/providers/chatgpt"
@@ -30,6 +31,7 @@ import (
 	"unified2api/internal/providers/nvidianim"
 	"unified2api/internal/providers/opencode"
 	"unified2api/internal/providers/openrouter"
+	"unified2api/internal/proxyintel"
 	"unified2api/internal/security"
 	"unified2api/internal/webtools"
 )
@@ -225,7 +227,13 @@ func run(args []string) error {
 	}
 	defer sharedHub.Close()
 
-	registry, poolBackend, err := registerAllProviders(store, sharedHub, logger)
+	intelStore := proxyintel.NewStore(proxyintel.Options{
+		CachePath: filepath.Join(store.DataDir(), "proxy-intel-cache.json"),
+		Scrub:     redactor.Scrub,
+	})
+	sharedHub.SetIntelStore(intelStore)
+
+	registry, poolBackend, err := registerAllProviders(store, sharedHub, intelStore, logger)
 	if err != nil {
 		return err
 	}
@@ -278,14 +286,24 @@ func run(args []string) error {
 	mirrorBroker := hub.NewMirrorBroker(auth.VerifyAdminPassword)
 	searchSvc := hub.NewSearchService(store, registry)
 	fetcher := &webtools.Fetcher{}
+	compSvc, err := compression.NewService(store.DataDir(), store.CompressionConfig, logger)
+	if err != nil {
+		return fmt.Errorf("initialize compression service: %w", err)
+	}
+	defer func() {
+		if closeErr := compSvc.Close(); closeErr != nil {
+			logger.Warn("compression service did not close cleanly", "error", closeErr)
+		}
+	}()
 	if p, ok := registry.Get("codebuddy"); ok {
 		if cb, ok := p.(*codebuddy.Provider); ok {
 			cb.SetWebTools(searchSvc, fetcher)
 		}
 	}
 	gatewayHandler := hub.NewGatewayRouterWithExtras(store, registry, keys, logger, hub.GatewayExtras{
-		Search: searchSvc,
-		Fetch:  fetcher,
+		Search:      searchSvc,
+		Fetch:       fetcher,
+		Compression: compSvc,
 	})
 
 	effectiveGateway := strings.TrimSpace(gatewayListen)
@@ -378,6 +396,7 @@ func run(args []string) error {
 		Tunnel:         tunnelSvc,
 		Gateway:        gatewayHandler,
 		Pool:           poolBackend,
+		Compression:    compSvc,
 		Logger:         logger,
 		Effective: hub.EffectiveListeners{
 			GatewayListen: effectiveGateway,
@@ -663,7 +682,7 @@ func buildSharedHubFromConfig(cfg *hub.SharedPoolConfig) (*freekit.SharedHub, er
 	return freekit.NewSharedHub(convertSharedProxies(cfg.Proxies), convertSharedResilience(cfg.Resilience))
 }
 
-func registerAllProviders(store *hub.ConfigStore, sharedHub *freekit.SharedHub, logger *slog.Logger) (*hub.Registry, hub.PoolAdminBackend, error) {
+func registerAllProviders(store *hub.ConfigStore, sharedHub *freekit.SharedHub, intelStore *proxyintel.Store, logger *slog.Logger) (*hub.Registry, hub.PoolAdminBackend, error) {
 	registry := hub.NewRegistry()
 	backend := &poolAdminAdapter{
 		sh:  sharedHub,
@@ -681,6 +700,9 @@ func registerAllProviders(store *hub.ConfigStore, sharedHub *freekit.SharedHub, 
 	opencodeProv, err := opencode.NewProvider(store)
 	if err != nil {
 		return nil, nil, fmt.Errorf("initialize opencode provider: %w", err)
+	}
+	if intelStore != nil {
+		opencodeProv.SetProxyIntelStore(intelStore)
 	}
 	if err := registry.Register(opencodeProv); err != nil {
 		return nil, nil, err
@@ -715,6 +737,9 @@ func registerAllProviders(store *hub.ConfigStore, sharedHub *freekit.SharedHub, 
 	if err != nil {
 		_ = registry.ShutdownAll(context.Background())
 		return nil, nil, fmt.Errorf("initialize gemini provider: %w", err)
+	}
+	if intelStore != nil {
+		geminiProv.SetProxyIntelStore(intelStore)
 	}
 	if err := registry.Register(geminiProv); err != nil {
 		_ = registry.ShutdownAll(context.Background())
@@ -794,11 +819,13 @@ func convertSharedProxies(src []hub.SharedProxyConfig) []freekit.ProxyProfile {
 	out := make([]freekit.ProxyProfile, 0, len(src))
 	for _, p := range src {
 		out = append(out, freekit.ProxyProfile{
-			ID:      p.ID,
-			Name:    p.Name,
-			URL:     p.URL,
-			Enabled: p.Enabled,
-			Paused:  p.Paused,
+			ID:        p.ID,
+			Name:      p.Name,
+			URL:       p.URL,
+			Enabled:   p.Enabled,
+			Paused:    p.Paused,
+			Trashed:   p.Trashed,
+			TrashedAt: p.TrashedAt,
 		})
 	}
 	return out
@@ -973,7 +1000,7 @@ func (a *poolAdminAdapter) ProxySnapshots() []hub.PoolProxyView {
 	if a.sh == nil {
 		return []hub.PoolProxyView{}
 	}
-	return a.enrichProxySnapshots(convertProxySnapshots(a.sh.ProxySnapshots(), nil))
+	return a.enrichProxySnapshots(convertProxySnapshots(a.sh.ProxySnapshots()))
 }
 
 func (a *poolAdminAdapter) UpdateProxies(proxies []hub.SharedProxyConfig) error {
@@ -987,17 +1014,8 @@ func (a *poolAdminAdapter) ProbeProxies(ctx context.Context, ids []string) ([]hu
 	if a.sh == nil {
 		return []hub.PoolProxyView{}, nil
 	}
-	snaps := a.sh.ProbeProxies(ctx, 4)
-	var filter map[string]struct{}
-	if len(ids) > 0 {
-		filter = make(map[string]struct{}, len(ids))
-		for _, id := range ids {
-			if id != "" {
-				filter[id] = struct{}{}
-			}
-		}
-	}
-	return a.enrichProxySnapshots(convertProxySnapshots(snaps, filter)), nil
+	snaps := a.sh.ProbeProxyIDs(ctx, ids, 12)
+	return a.enrichProxySnapshots(convertProxySnapshots(snaps)), nil
 }
 
 func (a *poolAdminAdapter) AssignProxies(_ context.Context, req hub.ProxyAssignRequest) (hub.ProxyAssignResponse, error) {
@@ -1025,6 +1043,9 @@ func (a *poolAdminAdapter) AssignProxies(_ context.Context, req hub.ProxyAssignR
 	// Build candidate list in requested order when ProxyIDs is supplied, or all shared proxies otherwise.
 	candidates := make([]hub.ProxyAssignCandidate, 0, len(allSnapshots))
 	appendCandidate := func(s hub.PoolProxyView) {
+		if s.Trashed {
+			return
+		}
 		candidates = append(candidates, hub.ProxyAssignCandidate{
 			ID:          s.ID,
 			Name:        s.Name,
@@ -1492,14 +1513,9 @@ func (a *poolAdminAdapter) Secrets() []string {
 	return a.sh.Secrets()
 }
 
-func convertProxySnapshots(snaps []freekit.ProxySnapshot, filter map[string]struct{}) []hub.PoolProxyView {
+func convertProxySnapshots(snaps []freekit.ProxySnapshot) []hub.PoolProxyView {
 	out := make([]hub.PoolProxyView, 0, len(snaps))
 	for _, s := range snaps {
-		if len(filter) > 0 {
-			if _, ok := filter[s.ID]; !ok {
-				continue
-			}
-		}
 		red := security.RedactURL(s.URL)
 		checkedAt := ""
 		if s.LastProbedAt != nil {
@@ -1514,9 +1530,31 @@ func convertProxySnapshots(snaps []freekit.ProxySnapshot, filter map[string]stru
 			Type:                s.Kind,
 			Enabled:             s.Enabled,
 			Paused:              s.Paused,
+			Trashed:             s.Trashed,
+			TrashedAt:           s.TrashedAt,
 			ConsecutiveFailures: s.ConsecutiveFailures,
 			LatencyMS:           s.LatencyMS,
 			ExitIP:              s.ExitIP,
+			ExitIPv4:            s.ExitIPv4,
+			ExitIPv6:            s.ExitIPv6,
+			IPVersion:           s.IPVersion,
+			CountryCode:         s.CountryCode,
+			Country:             s.Country,
+			Region:              s.Region,
+			City:                s.City,
+			Timezone:            s.Timezone,
+			ISP:                 s.ISP,
+			Org:                 s.Org,
+			ASN:                 s.ASN,
+			IPType:              s.IPType,
+			CleanScore:          s.CleanScore,
+			CleanLevel:          s.CleanLevel,
+			RiskFlags:           s.RiskFlags,
+			IPv4LatencyMS:       s.IPv4LatencyMS,
+			IPv6LatencyMS:       s.IPv6LatencyMS,
+			SpeedTier:           s.SpeedTier,
+			IntelSource:         s.IntelSource,
+			IntelCheckedAt:      s.IntelCheckedAt,
 			LastProbedAt:        s.LastProbedAt,
 			LastCheckedAt:       checkedAt,
 			LastError:           s.LastError,

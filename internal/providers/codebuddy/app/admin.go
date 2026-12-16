@@ -15,8 +15,13 @@ import (
 
 // AdminCallbacks injects Hub security/redaction hooks without importing internal/hub.
 type AdminCallbacks struct {
-	VerifyPassword func(password string) bool
-	RefreshSecrets func()
+	VerifyPassword         func(password string) bool
+	RequireReauthForReveal func() bool
+	RefreshSecrets         func()
+}
+
+func (cb AdminCallbacks) shouldRequireRevealReauth() bool {
+	return cb.RequireReauthForReveal == nil || cb.RequireReauthForReveal()
 }
 
 // AdminHandler returns the complete CodeBuddy Admin HTTP mux mounted under /api/providers/codebuddy/*.
@@ -372,9 +377,11 @@ func (rt *Runtime) handleAdminAccountsExport(cb AdminCallbacks) http.HandlerFunc
 			writeAdminError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if cb.VerifyPassword == nil || !cb.VerifyPassword(body.Password) {
-			writeAdminError(w, http.StatusForbidden, "invalid admin password")
-			return
+		if cb.shouldRequireRevealReauth() {
+			if cb.VerifyPassword == nil || !cb.VerifyPassword(body.Password) {
+				writeAdminError(w, http.StatusForbidden, "invalid admin password")
+				return
+			}
 		}
 		filter := make(map[string]struct{}, len(body.IDs))
 		for _, rawID := range body.IDs {
@@ -486,9 +493,11 @@ func (rt *Runtime) handleAdminAccountReveal(cb AdminCallbacks) http.HandlerFunc 
 			writeAdminError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if cb.VerifyPassword == nil || !cb.VerifyPassword(body.Password) {
-			writeAdminError(w, http.StatusForbidden, "invalid admin password")
-			return
+		if cb.shouldRequireRevealReauth() {
+			if cb.VerifyPassword == nil || !cb.VerifyPassword(body.Password) {
+				writeAdminError(w, http.StatusForbidden, "invalid admin password")
+				return
+			}
 		}
 		acct, ok := rt.pool.Get(strings.TrimSpace(r.PathValue("id")))
 		if !ok {

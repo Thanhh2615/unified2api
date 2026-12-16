@@ -25,6 +25,7 @@ import {
 import type { CmdCodeAccount, CmdCodeModelItem, CmdCodeRevealResult } from "../types";
 import { useI18n } from "../../../i18n";
 import { formatNumber } from "../../../lib/format";
+import { isReauthRequiredError, useSecurityPolicy } from "../../../lib/securityPolicy";
 import { Badge } from "../../../components/Badge";
 import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
 import { SegmentedMeter, type SegmentedTone } from "../../../components/SegmentedMeter";
@@ -48,6 +49,7 @@ function readStoredSelectedId(): string {
 export function CmdCodeAccountsPage() {
   const { t, locale } = useI18n();
   const { pushToast } = useToast();
+  const { requireReauthForReveal, setRequireReauthForReveal } = useSecurityPolicy();
   const [accounts, setAccounts] = useState<CmdCodeAccount[]>([]);
   const [modelCatalog, setModelCatalog] = useState<CmdCodeModelItem[]>([]);
   const [loading, setLoading] = useState(true);
@@ -275,18 +277,36 @@ export function CmdCodeAccountsPage() {
     }
   };
 
-  const handleRevealSubmit = async (password: string) => {
-    if (!revealPromptTarget) return;
+  const executeRevealKey = async (target: CmdCodeAccount, password: string) => {
+    const usedBypass = password === "" && !requireReauthForReveal;
     setRevealing(true);
     try {
-      const res = await cmdcodeApi.revealAccountKey(revealPromptTarget.id, password);
+      const res = await cmdcodeApi.revealAccountKey(target.id, password);
       setRevealPromptTarget(null);
       setRevealedKey(res);
     } catch (err) {
+      if (usedBypass && isReauthRequiredError(err)) {
+        setRequireReauthForReveal(true);
+        setRevealPromptTarget(target);
+      }
       pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
     } finally {
       setRevealing(false);
     }
+  };
+
+  const handleRequestRevealKey = (target: CmdCodeAccount) => {
+    if (revealing) return;
+    if (!requireReauthForReveal) {
+      void executeRevealKey(target, "");
+      return;
+    }
+    setRevealPromptTarget(target);
+  };
+
+  const handleRevealSubmit = async (password: string) => {
+    if (!revealPromptTarget) return;
+    await executeRevealKey(revealPromptTarget, password);
   };
 
   const handleDeleteConfirm = async () => {
@@ -566,7 +586,7 @@ export function CmdCodeAccountsPage() {
                 onToggleEnabled={() => void handleToggleEnabled(selectedAccount)}
                 onEdit={() => setEditTarget(selectedAccount)}
                 onAdjustPauseFloor={() => setAdjustFloorTarget(selectedAccount)}
-                onRevealKey={() => setRevealPromptTarget(selectedAccount)}
+                onRevealKey={() => handleRequestRevealKey(selectedAccount)}
                 onDelete={() => setDeleteTarget(selectedAccount)}
               />
             )}

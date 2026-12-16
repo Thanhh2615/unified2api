@@ -1,3 +1,5 @@
+import type { KeyCompressionOverride } from "./compression";
+
 export type ProviderHealthState = "ok" | "degraded" | "disabled" | "error";
 
 export interface ListenerSummary {
@@ -18,6 +20,7 @@ export interface SessionInfo {
   version: string;
   channel?: ReleaseChannel;
   restart_supported?: boolean;
+  require_reauth_for_reveal?: boolean;
   listeners: ListenerSummary;
 }
 
@@ -54,6 +57,7 @@ export interface HubSettingsView {
   webui_enabled: boolean;
   public_gateway_url?: string;
   data_dir?: string;
+  require_reauth_for_reveal?: boolean;
   routing: RoutingConfig;
   search: {
     enabled: boolean;
@@ -105,6 +109,7 @@ export interface APIKeyView {
   masked_key: string;
   scopes: string[];
   provider_scopes?: Record<string, ProviderKeyScope>;
+  compression?: KeyCompressionOverride;
   enabled: boolean;
   created_at?: string;
   usage: APIKeyUsage;
@@ -218,6 +223,7 @@ export interface PlaygroundRequest {
   temperature?: number;
   max_tokens?: number;
   stream?: boolean;
+  compression_mode?: string;
 }
 
 export interface PlaygroundToolCall {
@@ -235,6 +241,7 @@ export interface PlaygroundResponse {
   duration_ms: number;
   routed_provider: string;
   request_id?: string;
+  compression?: string;
   tool_calls?: PlaygroundToolCall[];
   response: unknown;
 }

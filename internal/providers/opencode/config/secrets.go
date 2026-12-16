@@ -99,7 +99,7 @@ func (r *Redactor) Replace(cfg Config) {
 			}
 		}
 	}
-	for _, value := range cfg.RuntimeProxies() {
+	for _, value := range append(append([]string(nil), cfg.RuntimeProxies()...), cfg.TrashedProxies...) {
 		if DirectNetwork(value) == "" {
 			clean, _ := ParseProxyEntry(value)
 			values = append(values, value, clean)

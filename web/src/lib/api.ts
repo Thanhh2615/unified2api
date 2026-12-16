@@ -714,3 +714,13 @@ export async function fetchGatewayPublishContext(): Promise<GatewayPublishContex
     activeTunnelUrl: tunnel?.running ? tunnel.public_url : undefined,
   };
 }
+
+export function updateRevealPolicy(payload: {
+  password: string;
+  require_reauth_for_reveal: boolean;
+}): Promise<{ require_reauth_for_reveal: boolean }> {
+  return apiRequest<{ require_reauth_for_reveal: boolean }>("/api/hub/auth/reveal-policy", {
+    method: "PUT",
+    body: JSON.stringify(payload),
+  });
+}

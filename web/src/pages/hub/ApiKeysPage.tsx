@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 import { Check, Copy, Eye, EyeOff, Pencil, Plus, RefreshCw, Search, Shield, Trash2, X } from "lucide-react";
 import { apiRequest, fetchGatewayPublishContext, resolveGatewayOrigin, type GatewayPublishContext } from "../../lib/api";
 import { copyText, formatDateTime, formatNumber } from "../../lib/format";
+import { isReauthRequiredError, useSecurityPolicy } from "../../lib/securityPolicy";
 import {
   buildMultiProviderScopesPayload,
   emptyChatGPTScopeDraft,
@@ -42,6 +43,18 @@ import type {
   CreatedAPIKeyResponse,
   ProviderSummary,
 } from "../../types/hub";
+import type {
+  CompressionCombo,
+  CompressionComboListResponse,
+  KeyCompressionMode,
+  KeyCompressionOverride,
+} from "../../types/compression";
+import {
+  buildKeyCompressionCreatePayload,
+  buildKeyCompressionPatchFields,
+  normalizeKeyCompressionOverride,
+  validateKeyCompressionOverride,
+} from "../compression/helpers";
 
 type ScopesModalState =
   | { mode: "create" }
@@ -51,12 +64,14 @@ type ScopesModalState =
 export function HubApiKeysPage() {
   const { t, locale } = useI18n();
   const { pushToast } = useToast();
+  const { requireReauthForReveal, setRequireReauthForReveal } = useSecurityPolicy();
   const [keys, setKeys] = useState<APIKeyView[]>([]);
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
   const [claudeAccounts, setClaudeAccounts] = useState<ClaudeScopeAccountOption[]>([]);
   const [cmdcodeAccounts, setCmdcodeAccounts] = useState<CmdCodeScopeAccountOption[]>([]);
   const [codebuddyAccounts, setCodebuddyAccounts] = useState<CodeBuddyScopeAccountOption[]>([]);
   const [chatgptAccounts, setChatgptAccounts] = useState<ChatGPTScopeAccountOption[]>([]);
+  const [compressionCombos, setCompressionCombos] = useState<CompressionCombo[]>([]);
   const [publishContext, setPublishContext] = useState<GatewayPublishContext>({ gatewayListen: ":8080" });
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState("");
@@ -70,6 +85,7 @@ export function HubApiKeysPage() {
   const [cmdcodeScopeDraft, setCmdcodeScopeDraft] = useState<CmdCodeScopeDraft>(emptyCmdCodeScopeDraft);
   const [codebuddyScopeDraft, setCodebuddyScopeDraft] = useState<CodeBuddyScopeDraft>(emptyCodeBuddyScopeDraft);
   const [chatgptScopeDraft, setChatgptScopeDraft] = useState<ChatGPTScopeDraft>(emptyChatGPTScopeDraft);
+  const [compressionDraft, setCompressionDraft] = useState<KeyCompressionOverride>({ mode: "inherit" });
   const [creating, setCreating] = useState(false);
 
   const [createdBanner, setCreatedBanner] = useState<{ rawKey: string; label: string } | null>(null);
@@ -94,6 +110,7 @@ export function HubApiKeysPage() {
         cmdcodeAcctsRes,
         codebuddyAcctsRes,
         chatgptAcctsRes,
+        compressionCombosRes,
       ] = await Promise.all([
         apiRequest<{ keys: APIKeyView[] }>("/api/hub/api-keys"),
         apiRequest<{ providers: ProviderSummary[] }>("/api/hub/providers"),
@@ -110,9 +127,14 @@ export function HubApiKeysPage() {
         apiRequest<{ accounts: ChatGPTAccount[] }>("/api/providers/chatgpt/accounts").catch(() => ({
           accounts: [],
         })),
+        apiRequest<CompressionComboListResponse>("/api/hub/compression/combos").catch(() => ({
+          combos: [],
+          active_combo_id: "",
+        })),
       ]);
       setKeys(keysRes.keys ?? []);
       setProviders(provRes.providers ?? []);
+      setCompressionCombos(compressionCombosRes.combos ?? []);
       setClaudeAccounts(claudeAcctsRes.accounts ?? []);
       setCmdcodeAccounts(
         (cmdcodeAcctsRes.accounts ?? []).map((acc) => ({
@@ -202,6 +224,10 @@ export function HubApiKeysPage() {
     () => new Map(chatgptAccounts.map((acc) => [acc.id, acc.name])),
     [chatgptAccounts],
   );
+  const compressionComboNameMap = useMemo(
+    () => new Map(compressionCombos.map((combo) => [combo.id, combo.name])),
+    [compressionCombos],
+  );
 
   const buildProviderScopesForDraft = useCallback(
     (
@@ -232,7 +258,9 @@ export function HubApiKeysPage() {
     [hasChatGPTProvider, hasClaudeProvider, hasCmdCodeProvider, hasCodeBuddyProvider],
   );
 
-  const createScopePreviewRow = useMemo<Pick<APIKeyView, "scopes" | "provider_scopes">>(
+  const createScopePreviewRow = useMemo<
+    Pick<APIKeyView, "scopes" | "provider_scopes" | "compression">
+  >(
     () => ({
       scopes,
       provider_scopes: buildProviderScopesForDraft(
@@ -245,6 +273,7 @@ export function HubApiKeysPage() {
         },
         false,
       ),
+      compression: buildKeyCompressionCreatePayload(compressionDraft),
     }),
     [
       buildProviderScopesForDraft,
@@ -252,6 +281,7 @@ export function HubApiKeysPage() {
       claudeScopeDraft,
       cmdcodeScopeDraft,
       codebuddyScopeDraft,
+      compressionDraft,
       scopes,
     ],
   );
@@ -275,7 +305,13 @@ export function HubApiKeysPage() {
       setScopesModalState({ mode: "create" });
       return;
     }
+    const compError = validateKeyCompressionOverride(compressionDraft);
+    if (compError) {
+      pushToast(t(compError), "bad");
+      return;
+    }
     const providerScopesPayload = buildProviderScopesForDraft(createDraft, false);
+    const compressionPayload = buildKeyCompressionCreatePayload(compressionDraft);
     setCreating(true);
     try {
       const res = await apiRequest<CreatedAPIKeyResponse>("/api/hub/api-keys", {
@@ -285,6 +321,7 @@ export function HubApiKeysPage() {
           key: trimmedCustomKey,
           scopes,
           ...(providerScopesPayload ? { provider_scopes: providerScopesPayload } : {}),
+          ...(compressionPayload ? { compression: compressionPayload } : {}),
         }),
       });
       setCreatedBanner({
@@ -299,6 +336,7 @@ export function HubApiKeysPage() {
       setCmdcodeScopeDraft(emptyCmdCodeScopeDraft());
       setCodebuddyScopeDraft(emptyCodeBuddyScopeDraft());
       setChatgptScopeDraft(emptyChatGPTScopeDraft());
+      setCompressionDraft({ mode: "inherit" });
       pushToast(t("hub.keys.created"), "ok");
       await load();
     } catch (err) {
@@ -350,6 +388,12 @@ export function HubApiKeysPage() {
       setCmdcodeScopeDraft(next.cmdcode);
       setCodebuddyScopeDraft(next.codebuddy);
       setChatgptScopeDraft(next.chatgpt);
+      const nextComp = normalizeKeyCompressionOverride(next.compression);
+      setCompressionDraft(
+        nextComp.mode === "combo"
+          ? { mode: "combo", combo_id: nextComp.combo_id }
+          : { mode: nextComp.mode },
+      );
       setScopesModalState(null);
       return;
     }
@@ -359,6 +403,7 @@ export function HubApiKeysPage() {
       true,
       target.provider_scopes,
     );
+    const compressionPatchFields = buildKeyCompressionPatchFields(next.compression);
     setBusyId(target.id);
     try {
       await apiRequest(`/api/hub/api-keys/${encodeURIComponent(target.id)}`, {
@@ -366,6 +411,7 @@ export function HubApiKeysPage() {
         body: JSON.stringify({
           scopes: next.scopes,
           ...(providerScopesPayload !== undefined ? { provider_scopes: providerScopesPayload } : {}),
+          ...compressionPatchFields,
         }),
       });
       setScopesModalState(null);
@@ -419,13 +465,13 @@ export function HubApiKeysPage() {
     }
   };
 
-  const handleCopyRowSubmit = async (password: string) => {
-    if (!copyTarget) return;
+  const executeCopyRow = async (target: APIKeyView, password: string) => {
+    const usedBypass = password === "" && !requireReauthForReveal;
     setManualCopyKey("");
     setCopyingKey(true);
     try {
       const res = await apiRequest<{ id: string; raw_key: string }>(
-        `/api/hub/api-keys/${encodeURIComponent(copyTarget.id)}/reveal`,
+        `/api/hub/api-keys/${encodeURIComponent(target.id)}/reveal`,
         {
           method: "POST",
           body: JSON.stringify({ password }),
@@ -440,10 +486,28 @@ export function HubApiKeysPage() {
         pushToast(t("common.copyFailed"), "bad");
       }
     } catch (err) {
+      if (usedBypass && isReauthRequiredError(err)) {
+        setRequireReauthForReveal(true);
+        setCopyTarget(target);
+      }
       pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
     } finally {
       setCopyingKey(false);
     }
+  };
+
+  const handleRequestCopyRow = (target: APIKeyView) => {
+    if (copyingKey) return;
+    if (!requireReauthForReveal) {
+      void executeCopyRow(target, "");
+      return;
+    }
+    setCopyTarget(target);
+  };
+
+  const handleCopyRowSubmit = async (password: string) => {
+    if (!copyTarget) return;
+    await executeCopyRow(copyTarget, password);
   };
 
   const enabledCount = keys.filter((k) => k.enabled).length;
@@ -473,6 +537,7 @@ export function HubApiKeysPage() {
           cmdcodeAccountNameMap={cmdcodeAccountNameMap}
           codebuddyAccountNameMap={codebuddyAccountNameMap}
           chatgptAccountNameMap={chatgptAccountNameMap}
+          compressionComboNameMap={compressionComboNameMap}
         />
       ),
     },
@@ -550,8 +615,8 @@ export function HubApiKeysPage() {
             </button>
             <button
               type="button"
-              disabled={isBusy}
-              onClick={() => setCopyTarget(r)}
+              disabled={isBusy || copyingKey}
+              onClick={() => handleRequestCopyRow(r)}
               className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs"
               title={t("hub.keys.copyRowTitle")}
             >
@@ -774,6 +839,7 @@ export function HubApiKeysPage() {
               cmdcodeAccountNameMap={cmdcodeAccountNameMap}
               codebuddyAccountNameMap={codebuddyAccountNameMap}
               chatgptAccountNameMap={chatgptAccountNameMap}
+              compressionComboNameMap={compressionComboNameMap}
             />
 
             {!createScopePreviewRow.provider_scopes && (
@@ -782,6 +848,57 @@ export function HubApiKeysPage() {
                   ? t("hub.keys.scopeSummaryAll")
                   : t("hub.keys.scopeSummaryProvidersOnly")}
               </p>
+            )}
+          </div>
+
+          <div className="space-y-2 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] p-2.5">
+            <label className="block space-y-1">
+              <span className="block text-xs font-medium text-[var(--text-2)]">
+                {t("hub.keys.compression")}
+              </span>
+              <select
+                value={normalizeKeyCompressionOverride(compressionDraft).mode}
+                onChange={(e) => {
+                  const nextMode = e.target.value as KeyCompressionMode;
+                  setCompressionDraft(
+                    nextMode === "combo"
+                      ? {
+                          mode: "combo",
+                          combo_id:
+                            compressionDraft.combo_id || compressionCombos[0]?.id || "",
+                        }
+                      : { mode: nextMode },
+                  );
+                }}
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              >
+                <option value="inherit">{t("hub.keys.compressionMode.inherit")}</option>
+                <option value="off">{t("hub.keys.compressionMode.off")}</option>
+                <option value="safe">{t("hub.keys.compressionMode.safe")}</option>
+                <option value="combo">{t("hub.keys.compressionMode.combo")}</option>
+              </select>
+            </label>
+
+            {normalizeKeyCompressionOverride(compressionDraft).mode === "combo" && (
+              <label className="block space-y-1">
+                <span className="block text-[11px] font-medium text-[var(--text-2)]">
+                  {t("hub.keys.compressionCombo")}
+                </span>
+                <select
+                  value={compressionDraft.combo_id ?? ""}
+                  onChange={(e) =>
+                    setCompressionDraft({ mode: "combo", combo_id: e.target.value })
+                  }
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+                >
+                  <option value="">{t("hub.keys.compressionComboPlaceholder")}</option>
+                  {compressionCombos.map((combo) => (
+                    <option key={combo.id} value={combo.id}>
+                      {combo.name} ({combo.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
           </div>
 
@@ -898,6 +1015,7 @@ export function HubApiKeysPage() {
                 cmdcode: extractCmdCodeScopeDraft(scopesModalState.target.provider_scopes),
                 codebuddy: extractCodeBuddyScopeDraft(scopesModalState.target.provider_scopes),
                 chatgpt: extractChatGPTScopeDraft(scopesModalState.target.provider_scopes),
+                compression: normalizeKeyCompressionOverride(scopesModalState.target.compression),
               }
             : {
                 scopes,
@@ -905,6 +1023,7 @@ export function HubApiKeysPage() {
                 cmdcode: cmdcodeScopeDraft,
                 codebuddy: codebuddyScopeDraft,
                 chatgpt: chatgptScopeDraft,
+                compression: normalizeKeyCompressionOverride(compressionDraft),
               }
         }
         providers={providers}
@@ -912,6 +1031,7 @@ export function HubApiKeysPage() {
         cmdcodeAccounts={cmdcodeAccounts}
         codebuddyAccounts={codebuddyAccounts}
         chatgptAccounts={chatgptAccounts}
+        compressionCombos={compressionCombos}
         onClose={() => setScopesModalState(null)}
         onConfirm={handleScopesModalConfirm}
       />

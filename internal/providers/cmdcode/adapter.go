@@ -246,8 +246,9 @@ func (p *Provider) RegisterGatewayRoutes(mux *http.ServeMux) {
 
 func (p *Provider) AdminHandler(deps hub.AdminDeps) http.Handler {
 	return p.rt.AdminHandler(app.AdminCallbacks{
-		VerifyPassword: deps.VerifyPassword,
-		RefreshSecrets: deps.RefreshSecrets,
+		VerifyPassword:         deps.VerifyPassword,
+		RequireReauthForReveal: deps.RequireReauthForReveal,
+		RefreshSecrets:         deps.RefreshSecrets,
 	})
 }
 

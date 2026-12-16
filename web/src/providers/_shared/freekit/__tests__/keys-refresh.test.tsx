@@ -38,6 +38,13 @@ vi.mock("../../../../components/Toast", () => ({
   useToast: () => ({ pushToast }),
   ToastProvider: ({ children }: { children: React.ReactNode }) => children,
 }));
+vi.mock("../../../../lib/securityPolicy", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../../../lib/securityPolicy")>();
+  return {
+    ...original,
+    useSecurityPolicy: () => ({ requireReauthForReveal: true, setRequireReauthForReveal: () => {} }),
+  };
+});
 
 const stateSlots: unknown[] = [];
 const refSlots = new Map<number, { current: unknown }>();

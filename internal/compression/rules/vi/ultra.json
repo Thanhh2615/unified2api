@@ -1,0 +1,51 @@
+{
+  "language": "vi",
+  "category": "ultra",
+  "rules": [
+    {
+      "name": "vi_ultra_database",
+      "pattern": "cơ sở dữ liệu",
+      "replacement": "DB",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'cơ sở dữ liệu' to 'DB'."
+    },
+    {
+      "name": "vi_ultra_config",
+      "pattern": "tệp cấu hình",
+      "replacement": "config",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'tệp cấu hình' to 'config'."
+    },
+    {
+      "name": "vi_ultra_auth",
+      "pattern": "xác thực người dùng",
+      "replacement": "auth",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'xác thực người dùng' to 'auth'."
+    },
+    {
+      "name": "vi_ultra_dependency",
+      "pattern": "thư viện phụ thuộc",
+      "replacement": "deps",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'thư viện phụ thuộc' to 'deps'."
+    },
+    {
+      "name": "vi_ultra_verbose_step",
+      "pattern": "(?:chúng ta cần phải tiến hành|bạn cần phải tiến hành|hãy tiến hành việc)[ \\t]+",
+      "replacement": "",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "ultra",
+      "description": "Drop verbose Vietnamese procedural lead-ins at ultra intensity."
+    }
+  ]
+}

@@ -32,6 +32,8 @@ import { useI18n } from "../../../i18n";
 import { hubPoolApi } from "../../_shared/freekit/api";
 import type { SharedProxyProfile } from "../../_shared/freekit/types";
 import { copyText, formatCompact, formatDateTime, formatNumber, isMaskedProxyUrl, findUniqueProxyMatch } from "../../../lib/format";
+import { formatIPv6CompatibilityWarning } from "../../../lib/proxyIntel";
+import { isReauthRequiredError, useSecurityPolicy } from "../../../lib/securityPolicy";
 import { Badge } from "../../../components/Badge";
 import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
 import { Modal } from "../../../components/Modal";
@@ -40,8 +42,9 @@ import { StatusBar, StatusTag } from "../../../components/StatusIndicator";
 import { useToast } from "../../../components/Toast";
 
 export function CodeBuddyAccountsPage() {
-  const { t, locale } = useI18n();
+  const { t, lang, locale } = useI18n();
   const { pushToast } = useToast();
+  const { requireReauthForReveal, setRequireReauthForReveal } = useSecurityPolicy();
 
   const [accounts, setAccounts] = useState<CodeBuddyAccount[]>([]);
   const [sharedProxies, setSharedProxies] = useState<SharedProxyProfile[]>([]);
@@ -247,23 +250,42 @@ export function CodeBuddyAccountsPage() {
     }
   };
 
-  const handleRevealSubmit = async (password: string) => {
-    if (!selectedAccount || !password.trim()) return;
+  const executeRevealSecret = async (account: CodeBuddyAccount, password: string) => {
+    const usedBypass = password === "" && !requireReauthForReveal;
+    if (!usedBypass && !password.trim()) return;
     setRevealing(true);
     try {
-      const res = await codebuddyApi.revealAccountSecret(selectedAccount.id, password);
+      const res = await codebuddyApi.revealAccountSecret(account.id, password);
       const secret = res.api_key || res.access_token || res.refresh_token || "";
       setRevealPromptOpen(false);
       setRevealedSecret({
-        label: selectedAccount.name || selectedAccount.email || selectedAccount.id,
+        label: account.name || account.email || account.id,
         secret,
-        kind: selectedAccount.auth_kind,
+        kind: account.auth_kind,
       });
     } catch (err) {
+      if (usedBypass && isReauthRequiredError(err)) {
+        setRequireReauthForReveal(true);
+        setRevealPromptOpen(true);
+      }
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
       setRevealing(false);
     }
+  };
+
+  const handleRequestReveal = () => {
+    if (!selectedAccount || revealing) return;
+    if (!requireReauthForReveal) {
+      void executeRevealSecret(selectedAccount, "");
+      return;
+    }
+    setRevealPromptOpen(true);
+  };
+
+  const handleRevealSubmit = async (password: string) => {
+    if (!selectedAccount) return;
+    await executeRevealSecret(selectedAccount, password);
   };
 
   const handleCopySecret = async () => {
@@ -684,8 +706,9 @@ export function CodeBuddyAccountsPage() {
                         </span>
                         <button
                           type="button"
-                          onClick={() => setRevealPromptOpen(true)}
-                          className="btn-secondary inline-flex h-6 shrink-0 items-center gap-1 px-2 text-[11px] font-medium"
+                          disabled={revealing}
+                          onClick={handleRequestReveal}
+                          className="btn-secondary inline-flex h-6 shrink-0 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
                         >
                           <Eye className="h-3 w-3" strokeWidth={1.75} />
                           <span>{t("codebuddy.accounts.revealSecret")}</span>
@@ -707,11 +730,25 @@ export function CodeBuddyAccountsPage() {
                             className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                           >
                             <option value="">{t("codebuddy.accounts.proxyPoolDefault")}</option>
-                            {sharedProxies.map((proxy) => (
-                              <option key={proxy.id} value={proxy.id}>{formatCodeBuddyProxyOption(proxy)}</option>
-                            ))}
+                            {sharedProxies
+                              .filter((proxy) => !proxy.trashed || selectedPoolProxyId === proxy.id)
+                              .map((proxy) => (
+                                <option key={proxy.id} value={proxy.id}>
+                                  {formatCodeBuddyProxyOption(proxy, lang)}
+                                  {proxy.trashed ? (lang === "en" ? " [Trash]" : " [Thùng rác]") : ""}
+                                </option>
+                              ))}
                           </select>
                         )}
+                        {(() => {
+                          const picked = sharedProxies.find((p) => p.id === selectedPoolProxyId);
+                          if (!picked || (picked.ip_version ?? "").toLowerCase() !== "ipv6") return null;
+                          return (
+                            <div className="rounded-[var(--r-sm)] border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-1.5 text-[11px] text-[var(--warn)]">
+                              {formatIPv6CompatibilityWarning(lang)}
+                            </div>
+                          );
+                        })()}
                         <input
                           id="codebuddy-account-proxy"
                           type="text"

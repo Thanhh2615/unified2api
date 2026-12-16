@@ -11,8 +11,13 @@ import (
 )
 
 type AdminCallbacks struct {
-	VerifyPassword func(password string) bool
-	RefreshSecrets func()
+	VerifyPassword         func(password string) bool
+	RequireReauthForReveal func() bool
+	RefreshSecrets         func()
+}
+
+func (cb AdminCallbacks) shouldRequireRevealReauth() bool {
+	return cb.RequireReauthForReveal == nil || cb.RequireReauthForReveal()
 }
 
 func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
@@ -200,9 +205,15 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			writeAdminError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if cb.VerifyPassword == nil || !cb.VerifyPassword(body.Password) {
-			writeAdminError(w, http.StatusForbidden, "invalid admin password")
-			return
+		if cb.shouldRequireRevealReauth() {
+			if strings.TrimSpace(body.Password) == "" {
+				writeAdminError(w, http.StatusBadRequest, "admin password is required")
+				return
+			}
+			if cb.VerifyPassword == nil || !cb.VerifyPassword(body.Password) {
+				writeAdminError(w, http.StatusForbidden, "invalid admin password")
+				return
+			}
 		}
 		accts, err := rt.repo.ListAccounts(r.Context())
 		if err != nil {
@@ -385,9 +396,15 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			writeAdminError(w, http.StatusBadRequest, err.Error())
 			return
 		}
-		if cb.VerifyPassword == nil || !cb.VerifyPassword(body.Password) {
-			writeAdminError(w, http.StatusForbidden, "invalid admin password")
-			return
+		if cb.shouldRequireRevealReauth() {
+			if strings.TrimSpace(body.Password) == "" {
+				writeAdminError(w, http.StatusBadRequest, "admin password is required")
+				return
+			}
+			if cb.VerifyPassword == nil || !cb.VerifyPassword(body.Password) {
+				writeAdminError(w, http.StatusForbidden, "invalid admin password")
+				return
+			}
 		}
 		acct, err := rt.repo.GetAccount(r.Context(), r.PathValue("id"))
 		if errors.Is(err, ErrNotFound) {

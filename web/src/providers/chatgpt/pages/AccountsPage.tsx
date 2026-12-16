@@ -33,6 +33,8 @@ import {
   isMaskedProxyUrl,
   findUniqueProxyMatch,
 } from "../../../lib/format";
+import { formatProxyIntelCompact } from "../../../lib/proxyIntel";
+import { isReauthRequiredError, useSecurityPolicy } from "../../../lib/securityPolicy";
 import { Badge } from "../../../components/Badge";
 import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
 import { Modal } from "../../../components/Modal";
@@ -40,8 +42,9 @@ import { StatusBar, StatusTag } from "../../../components/StatusIndicator";
 import { useToast } from "../../../components/Toast";
 
 export function ChatGPTAccountsPage() {
-  const { t, locale } = useI18n();
+  const { t, lang, locale } = useI18n();
   const { pushToast } = useToast();
+  const { requireReauthForReveal, setRequireReauthForReveal } = useSecurityPolicy();
 
   const [accounts, setAccounts] = useState<ChatGPTAccount[]>([]);
   const [sources, setSources] = useState<ChatGPTImportSource[]>([]);
@@ -267,22 +270,41 @@ export function ChatGPTAccountsPage() {
     }
   };
 
-  const handleRevealSubmit = async (password: string) => {
-    if (!selectedAccount || !password.trim()) return;
+  const executeRevealSecret = async (account: ChatGPTAccount, password: string) => {
+    const usedBypass = password === "" && !requireReauthForReveal;
+    if (!usedBypass && !password.trim()) return;
     setRevealing(true);
     try {
-      const res = await chatgptApi.revealAccountSecret(selectedAccount.id, password);
+      const res = await chatgptApi.revealAccountSecret(account.id, password);
       setRevealPromptOpen(false);
       setRevealedSecret({
-        label: selectedAccount.email || selectedAccount.name || selectedAccount.id,
+        label: account.email || account.name || account.id,
         accessToken: res.access_token,
         refreshToken: res.refresh_token,
       });
     } catch (err) {
+      if (usedBypass && isReauthRequiredError(err)) {
+        setRequireReauthForReveal(true);
+        setRevealPromptOpen(true);
+      }
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
       setRevealing(false);
     }
+  };
+
+  const handleRequestReveal = () => {
+    if (!selectedAccount || revealing) return;
+    if (!requireReauthForReveal) {
+      void executeRevealSecret(selectedAccount, "");
+      return;
+    }
+    setRevealPromptOpen(true);
+  };
+
+  const handleRevealSubmit = async (password: string) => {
+    if (!selectedAccount) return;
+    await executeRevealSecret(selectedAccount, password);
   };
 
   const handleStartOAuth = async () => {
@@ -693,11 +715,19 @@ export function ChatGPTAccountsPage() {
                             className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                           >
                             <option value="">{t("chatgpt.accounts.proxySharedHint")}</option>
-                            {sharedProxies.map((px) => (
-                              <option key={px.id} value={px.id}>
-                                {px.name} ({formatProxyDisplay(px.masked_url ?? px.url)})
-                              </option>
-                            ))}
+                            {sharedProxies
+                              .filter((px) => !px.trashed || selectedPoolProxyId === px.id)
+                              .map((px) => {
+                                const meta = formatProxyIntelCompact(px, lang);
+                                const trashTag = px.trashed ? (lang === "en" ? " [Trash]" : " [Thùng rác]") : "";
+                                return (
+                                  <option key={px.id} value={px.id}>
+                                    {px.name} ({formatProxyDisplay(px.masked_url ?? px.url)})
+                                    {meta ? ` · ${meta}` : ""}
+                                    {trashTag}
+                                  </option>
+                                );
+                              })}
                           </select>
                         )}
                         <input
@@ -716,8 +746,9 @@ export function ChatGPTAccountsPage() {
                         </span>
                         <button
                           type="button"
-                          onClick={() => setRevealPromptOpen(true)}
-                          className="btn-secondary inline-flex h-6 shrink-0 items-center gap-1 px-2 text-[11px] font-medium"
+                          disabled={revealing}
+                          onClick={handleRequestReveal}
+                          className="btn-secondary inline-flex h-6 shrink-0 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
                         >
                           <Eye className="h-3 w-3" strokeWidth={1.75} />
                           <span>{t("chatgpt.accounts.revealSecret")}</span>

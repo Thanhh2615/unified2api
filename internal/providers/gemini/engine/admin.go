@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/subtle"
 	"encoding/hex"
@@ -423,13 +424,25 @@ func handleAdminProxyItem(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, 200, map[string]bool{"ok": true})
 		case "toggle":
-			// flip enabled
+			// flip enabled (refuse if proxy is in trash)
+			found := false
 			cur := false
+			trashed := false
 			for _, p := range listProxies() {
 				if p.ID == id {
+					found = true
 					cur = p.Enabled
+					trashed = p.Trashed
 					break
 				}
+			}
+			if !found {
+				writeJSON(w, 404, map[string]string{"error": "proxy not found"})
+				return
+			}
+			if trashed {
+				writeJSON(w, 400, map[string]string{"error": "proxy is in trash; restore it first"})
+				return
 			}
 			newVal := !cur
 			if err := proxyUpdate(id, "", "", &newVal, nil); err != nil {
@@ -437,6 +450,18 @@ func handleAdminProxyItem(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			writeJSON(w, 200, map[string]bool{"enabled": newVal})
+		case "trash":
+			if err := proxySetTrashed(id, true); err != nil {
+				writeJSON(w, 500, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, 200, map[string]bool{"trashed": true})
+		case "restore":
+			if err := proxySetTrashed(id, false); err != nil {
+				writeJSON(w, 500, map[string]string{"error": err.Error()})
+				return
+			}
+			writeJSON(w, 200, map[string]bool{"trashed": false})
 		default:
 			writeJSON(w, 400, map[string]string{"error": "unknown action"})
 		}
@@ -451,6 +476,14 @@ func handleAdminProxyItem(w http.ResponseWriter, r *http.Request) {
 		if err := json.Unmarshal(body, &p); err != nil {
 			writeJSON(w, 400, map[string]string{"error": "bad json"})
 			return
+		}
+		if p.Enabled != nil && *p.Enabled {
+			for _, cur := range listProxies() {
+				if cur.ID == id && cur.Trashed {
+					writeJSON(w, 400, map[string]string{"error": "proxy is in trash; restore it first"})
+					return
+				}
+			}
 		}
 		if err := proxyUpdate(id, p.Name, p.URL, p.Enabled, p.Weight); err != nil {
 			writeJSON(w, 500, map[string]string{"error": err.Error()})
@@ -564,7 +597,7 @@ func handleAdminTest(w http.ResponseWriter, r *http.Request) {
 	if proxyIDStr == "" {
 		// 自动模式：仿照 acquireSlot 优先代理池里第一个 enabled
 		for _, p := range listProxies() {
-			if p.Enabled && p.FailCount < 5 {
+			if p.Enabled && !p.Trashed && p.FailCount < 5 {
 				proxyURL = p.URL
 				proxyName = p.Name
 				proxyID = p.ID
@@ -589,6 +622,10 @@ func handleAdminTest(w http.ResponseWriter, r *http.Request) {
 			found := false
 			for _, p := range listProxies() {
 				if p.ID == proxyID {
+					if p.Trashed {
+						writeJSON(w, 400, map[string]string{"error": "proxy is in trash"})
+						return
+					}
 					proxyURL = p.URL
 					proxyName = p.Name
 					found = true
@@ -606,7 +643,25 @@ func handleAdminTest(w http.ResponseWriter, r *http.Request) {
 	}
 
 	t0 := time.Now()
+	var intelDone chan struct{}
+	if proxyURL != "" {
+		if store := proxyIntelStore.Load(); store != nil {
+			intelDone = make(chan struct{})
+			go func() {
+				defer close(intelDone)
+				intelCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+				defer cancel()
+				_ = store.Inspect(intelCtx, proxyURL)
+			}()
+		}
+	}
 	res := probeGemini(prompt, proxyURL)
+	if intelDone != nil {
+		select {
+		case <-intelDone:
+		case <-r.Context().Done():
+		}
+	}
 	res.TotalMs = time.Since(t0).Milliseconds()
 	res.ProxyID = proxyID
 	res.ProxyName = proxyName

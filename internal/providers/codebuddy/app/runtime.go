@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"unified2api/internal/proxyintel"
 	"unified2api/internal/security"
 )
 
@@ -149,6 +150,7 @@ func (rt *Runtime) rebuildClientsLocked(proxyURL string) {
 	if trimmed := NormalizeProxyURL(proxyURL); trimmed != "" {
 		transport.ForceAttemptHTTP2 = false
 		transport.Proxy = configuredProxy(trimmed)
+		proxyintel.AttachConnectDiagnostics(transport)
 	} else {
 		transport.Proxy = nil
 	}
@@ -221,6 +223,7 @@ func (rt *Runtime) httpClientForProxy(proxyURL string, timeout time.Duration) *h
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ForceAttemptHTTP2 = false
 	transport.Proxy = configuredProxy(norm)
+	proxyintel.AttachConnectDiagnostics(transport)
 	cl := &http.Client{Timeout: timeout, Transport: transport}
 	rt.proxyClients[key] = cl
 	return cl
@@ -883,6 +886,7 @@ func (rt *Runtime) TestProxyConnection(ctx context.Context, rawProxy string) map
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.ForceAttemptHTTP2 = false
 	transport.Proxy = http.ProxyURL(parsed)
+	proxyintel.AttachConnectDiagnostics(transport)
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Timeout: 8 * time.Second, Transport: transport}
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, EndpointIntlCLI, nil)

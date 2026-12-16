@@ -21,30 +21,32 @@ import (
 	"unified2api/internal/providers/opencode/httpx"
 	"unified2api/internal/providers/opencode/oauth"
 	"unified2api/internal/providers/opencode/telemetry"
+	"unified2api/internal/proxyintel"
 )
 
 // Server serves the management API and the embedded WebUI. All mutable state
 // here is guarded by mu; quotaCache has its own quotaMu because a quota
 // refresh holds it across network calls.
 type Server struct {
-	manager        *gateway.RuntimeController
-	monitor        *telemetry.Metrics
-	logs           *telemetry.LogBroker
-	logger         *slog.Logger
-	mu             sync.Mutex
-	embedded       bool
-	verifyPassword func(string) bool
-	sessions       map[string]adminSession
-	attempts       map[string]loginWindow
-	loginChecks    int
-	debugAttempts  map[string]loginWindow
-	lastInference  *DebugInferenceResult
-	quotaMu        sync.Mutex
-	quotaCache     map[string]quotaCacheEntry
-	oauthMu        sync.Mutex
-	oauth          map[oauthKey]*oauthAttempt
-	oauthClient    *oauth.Client
-	proxyChecks    chan struct{}
+	manager                *gateway.RuntimeController
+	monitor                *telemetry.Metrics
+	logs                   *telemetry.LogBroker
+	logger                 *slog.Logger
+	mu                     sync.Mutex
+	embedded               bool
+	verifyPassword         func(string) bool
+	requireReauthForReveal func() bool
+	sessions               map[string]adminSession
+	attempts               map[string]loginWindow
+	loginChecks            int
+	debugAttempts          map[string]loginWindow
+	lastInference          *DebugInferenceResult
+	quotaMu                sync.Mutex
+	quotaCache             map[string]quotaCacheEntry
+	oauthMu                sync.Mutex
+	oauth                  map[oauthKey]*oauthAttempt
+	oauthClient            *oauth.Client
+	proxyChecks            chan struct{}
 }
 
 // New returns a Server for manager, reporting to monitor and logs.
@@ -86,6 +88,7 @@ func (a *Server) APIHandler(deps hub.AdminDeps) http.Handler {
 	a.mu.Lock()
 	a.embedded = true
 	a.verifyPassword = deps.VerifyPassword
+	a.requireReauthForReveal = deps.RequireReauthForReveal
 	a.mu.Unlock()
 
 	passthrough := func(next http.Handler) http.Handler { return next }
@@ -161,34 +164,36 @@ func (a *Server) securityHeaders(next http.Handler) http.Handler {
 // fingerprint to send back when the value is unchanged, and the masked display
 // text.
 type SecretView struct {
-	ID      string `json:"id"`
-	Display string `json:"display"`
+	ID      string            `json:"id"`
+	Display string            `json:"display"`
+	Intel   *proxyintel.Intel `json:"intel,omitempty"`
 }
 
 // ConfigView is the configuration as GET /api/config returns it: every secret
 // masked, plus the listeners that are actually in effect and the fields whose
 // change needs a restart.
 type ConfigView struct {
-	Listen        string                   `json:"listen"`
-	ServerKeys    []SecretView             `json:"server_keys"`
-	ZenKeys       []SecretView             `json:"zen_keys"`
-	GoKeys        []SecretView             `json:"go_keys"`
-	Anonymous     bool                     `json:"anonymous"`
-	KeysDirect    bool                     `json:"keys_direct"`
-	Warp          config.WarpConfig        `json:"warp"`
-	Proxies       []SecretView             `json:"proxies"`
-	ProxyFile     string                   `json:"proxyfile"`
-	ProxyBindings map[string]string        `json:"proxy_bindings,omitempty"`
-	Upstream      config.UpstreamConfig    `json:"upstream"`
-	Retry         config.RetryConfig       `json:"retry"`
-	Models        config.ModelsConfig      `json:"models"`
-	Performance   config.PerformanceConfig `json:"performance"`
-	Logging       config.LoggingConfig     `json:"logging"`
-	Prefer        config.Tier              `json:"prefer"`
-	Reasoning     config.ReasoningConfig   `json:"reasoning"`
-	WebUI         WebUIView                `json:"webui"`
-	Effective     EffectiveView            `json:"effective"`
-	Restart       []string                 `json:"restart_required_fields,omitempty"`
+	Listen         string                   `json:"listen"`
+	ServerKeys     []SecretView             `json:"server_keys"`
+	ZenKeys        []SecretView             `json:"zen_keys"`
+	GoKeys         []SecretView             `json:"go_keys"`
+	Anonymous      bool                     `json:"anonymous"`
+	KeysDirect     bool                     `json:"keys_direct"`
+	Warp           config.WarpConfig        `json:"warp"`
+	Proxies        []SecretView             `json:"proxies"`
+	TrashedProxies []SecretView             `json:"trashed_proxies,omitempty"`
+	ProxyFile      string                   `json:"proxyfile"`
+	ProxyBindings  map[string]string        `json:"proxy_bindings,omitempty"`
+	Upstream       config.UpstreamConfig    `json:"upstream"`
+	Retry          config.RetryConfig       `json:"retry"`
+	Models         config.ModelsConfig      `json:"models"`
+	Performance    config.PerformanceConfig `json:"performance"`
+	Logging        config.LoggingConfig     `json:"logging"`
+	Prefer         config.Tier              `json:"prefer"`
+	Reasoning      config.ReasoningConfig   `json:"reasoning"`
+	WebUI          WebUIView                `json:"webui"`
+	Effective      EffectiveView            `json:"effective"`
+	Restart        []string                 `json:"restart_required_fields,omitempty"`
 }
 
 // EffectiveView is the set of listeners the running process actually bound,
@@ -281,22 +286,23 @@ type RetryUpdate struct {
 // value or the ID of the existing one. The WebUI username and password are
 // not changed here; they go through /api/account.
 type ConfigUpdate struct {
-	Listen        string                `json:"listen"`
-	ServerKeys    []SecretInput         `json:"server_keys"`
-	ZenKeys       []SecretInput         `json:"zen_keys"`
-	GoKeys        []SecretInput         `json:"go_keys"`
-	Anonymous     bool                  `json:"anonymous"`
-	KeysDirect    *bool                 `json:"keys_direct,omitempty"`
-	Warp          WarpUpdate            `json:"warp"`
-	Proxies       []SecretInput         `json:"proxies"`
-	ProxyFile     string                `json:"proxyfile"`
-	ProxyBindings map[string]string     `json:"proxy_bindings,omitempty"`
-	Upstream      config.UpstreamConfig `json:"upstream"`
-	Retry         RetryUpdate           `json:"retry"`
-	Models        ModelsUpdate          `json:"models"`
-	Performance   PerformanceUpdate     `json:"performance"`
-	Logging       LoggingUpdate         `json:"logging"`
-	Prefer        config.Tier           `json:"prefer"`
+	Listen         string                `json:"listen"`
+	ServerKeys     []SecretInput         `json:"server_keys"`
+	ZenKeys        []SecretInput         `json:"zen_keys"`
+	GoKeys         []SecretInput         `json:"go_keys"`
+	Anonymous      bool                  `json:"anonymous"`
+	KeysDirect     *bool                 `json:"keys_direct,omitempty"`
+	Warp           WarpUpdate            `json:"warp"`
+	Proxies        []SecretInput         `json:"proxies"`
+	TrashedProxies []SecretInput         `json:"trashed_proxies,omitempty"`
+	ProxyFile      string                `json:"proxyfile"`
+	ProxyBindings  map[string]string     `json:"proxy_bindings,omitempty"`
+	Upstream       config.UpstreamConfig `json:"upstream"`
+	Retry          RetryUpdate           `json:"retry"`
+	Models         ModelsUpdate          `json:"models"`
+	Performance    PerformanceUpdate     `json:"performance"`
+	Logging        LoggingUpdate         `json:"logging"`
+	Prefer         config.Tier           `json:"prefer"`
 	// A pointer distinguishes an omitted field (legacy clients should keep the
 	// current reasoning configuration) from an explicit empty object (clear it).
 	Reasoning *config.ReasoningConfig `json:"reasoning,omitempty"`
@@ -342,10 +348,21 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		writeAdminError(w, http.StatusBadRequest, "invalid_go_keys", err.Error())
 		return
 	}
-	proxies, err := resolveSecrets(update.Proxies, current.Proxies)
+	allKnownProxies := make([]string, 0, len(current.Proxies)+len(current.TrashedProxies))
+	allKnownProxies = append(allKnownProxies, current.Proxies...)
+	allKnownProxies = append(allKnownProxies, current.TrashedProxies...)
+	proxies, err := resolveSecrets(update.Proxies, allKnownProxies)
 	if err != nil {
 		writeAdminError(w, http.StatusBadRequest, "invalid_proxies", err.Error())
 		return
+	}
+	trashedProxies := append([]string(nil), current.TrashedProxies...)
+	if update.TrashedProxies != nil {
+		trashedProxies, err = resolveSecrets(update.TrashedProxies, allKnownProxies)
+		if err != nil {
+			writeAdminError(w, http.StatusBadRequest, "invalid_trashed_proxies", err.Error())
+			return
+		}
 	}
 	reasoning := current.Reasoning
 	if update.Reasoning != nil {
@@ -376,7 +393,7 @@ func (a *Server) handlePutConfig(w http.ResponseWriter, r *http.Request) {
 		Rotation:          current.Rotation,
 		GoOAuth:           current.GoOAuth,
 		ZenOAuth:          current.ZenOAuth,
-		Listen:            listen, ServerKeys: serverKeys, ZenKeys: zenKeys, GoKeys: goKeys, Anonymous: update.Anonymous, Warp: update.Warp.WarpConfig, Proxies: proxies, ProxyFile: update.ProxyFile,
+		Listen:            listen, ServerKeys: serverKeys, ZenKeys: zenKeys, GoKeys: goKeys, Anonymous: update.Anonymous, Warp: update.Warp.WarpConfig, Proxies: proxies, TrashedProxies: trashedProxies, ProxyFile: update.ProxyFile,
 		ProxyBindings: proxyBindings,
 		KeysDirect:    current.KeysDirect,
 		Upstream:      upstream, Retry: update.Retry.RetryConfig, Models: update.Models.ModelsConfig, Performance: update.Performance.PerformanceConfig, Logging: update.Logging.LoggingConfig, Prefer: update.Prefer,
@@ -519,17 +536,20 @@ func (a *Server) handleReveal(w http.ResponseWriter, r *http.Request) {
 	cfg := a.manager.Config()
 	a.mu.Lock()
 	verifyFn := a.verifyPassword
+	requireReauthFn := a.requireReauthForReveal
 	embedded := a.embedded
 	a.mu.Unlock()
-	verified := false
-	if verifyFn != nil {
-		verified = verifyFn(input.Password)
-	} else if !embedded {
-		verified = config.VerifyPassword(cfg.WebUI.PasswordHash, input.Password)
-	}
-	if !verified {
-		writeAdminError(w, http.StatusForbidden, "verification_failed", "password verification failed")
-		return
+	if requireReauthFn == nil || requireReauthFn() {
+		verified := false
+		if verifyFn != nil {
+			verified = verifyFn(input.Password)
+		} else if !embedded {
+			verified = config.VerifyPassword(cfg.WebUI.PasswordHash, input.Password)
+		}
+		if !verified {
+			writeAdminError(w, http.StatusForbidden, "verification_failed", "password verification failed")
+			return
+		}
 	}
 	w.Header().Set("Cache-Control", "no-store")
 	a.logger.Info("sensitive configuration revealed", "component", "auth", "event", "secrets_revealed", "client_ip", clientIP(r))
@@ -640,9 +660,23 @@ func (a *Server) configView() ConfigView {
 	upstream.PromptEnvironment = normalizeEmptyPromptEnvironment(upstream.PromptEnvironment)
 	models := cfg.Models
 	models.AnonymousBackoff = cloneAnonymousBackoff(cfg.Models.AnonymousBackoff)
+	proxies := maskSecrets(cfg.Proxies, true)
+	trashedProxies := maskSecrets(cfg.TrashedProxies, true)
+	if a.manager != nil {
+		for i, raw := range cfg.Proxies {
+			if i < len(proxies) {
+				proxies[i].Intel = a.manager.LookupProxyIntel(raw)
+			}
+		}
+		for i, raw := range cfg.TrashedProxies {
+			if i < len(trashedProxies) {
+				trashedProxies[i].Intel = a.manager.LookupProxyIntel(raw)
+			}
+		}
+	}
 	return ConfigView{
 		Listen: cfg.Listen, ServerKeys: maskSecrets(cfg.ServerKeys, false), ZenKeys: maskSecrets(cfg.ZenKeys, false), GoKeys: maskSecrets(cfg.GoKeys, false), Anonymous: cfg.Anonymous, Warp: cfg.Warp,
-		Proxies: maskSecrets(cfg.Proxies, true), ProxyFile: cfg.ProxyFile, ProxyBindings: proxyBindings, KeysDirect: cfg.KeysDirect, Upstream: upstream, Retry: cfg.Retry, Models: models,
+		Proxies: proxies, TrashedProxies: trashedProxies, ProxyFile: cfg.ProxyFile, ProxyBindings: proxyBindings, KeysDirect: cfg.KeysDirect, Upstream: upstream, Retry: cfg.Retry, Models: models,
 		Performance: cfg.Performance, Logging: cfg.Logging, Prefer: cfg.Prefer, Reasoning: cfg.Reasoning,
 		WebUI:     WebUIView{Enabled: cfg.WebUI.Enabled, Listen: cfg.WebUI.Listen, Username: cfg.WebUI.Username, SessionTTLMinutes: cfg.WebUI.SessionTTLMinutes},
 		Effective: EffectiveView{Listen: effective.API, WebUIListen: effective.WebUI, WebUIEnabled: effective.WebUIEnabled},

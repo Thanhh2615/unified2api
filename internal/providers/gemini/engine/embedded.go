@@ -5,15 +5,18 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 	"sync"
 	"time"
+
+	"unified2api/internal/proxyintel"
+	"unified2api/internal/security"
 )
 
 // Embedded façade for the ported gemini-web2api-go application.
@@ -304,21 +307,30 @@ func (e *Engine) AccountStats() (total, enabled, healthy, dead int) {
 	return total, enabled, healthy, dead
 }
 
-// ProxyCount reports how many proxies are in the pool.
+// ProxyCount reports how many active (non-trashed) proxies are in the pool.
 func (e *Engine) ProxyCount() int {
-	return len(listProxies())
+	n := 0
+	for _, p := range listProxies() {
+		if !p.Trashed {
+			n++
+		}
+	}
+	return n
 }
 
-// ProxyStats reports how many proxies exist and how many are usable right now
-// (enabled and not tripped the failure circuit breaker).
+// ProxyStats reports how many active (non-trashed) proxies exist and how many
+// are usable right now (enabled and not tripped the failure circuit breaker).
 func (e *Engine) ProxyStats() (total, healthy int) {
-	proxies := listProxies()
-	for _, p := range proxies {
+	for _, p := range listProxies() {
+		if p.Trashed {
+			continue
+		}
+		total++
 		if p.Enabled && p.FailCount < proxyFailThreshold {
 			healthy++
 		}
 	}
-	return len(proxies), healthy
+	return total, healthy
 }
 
 // EnsureProxyByURL idempotently ensures rawURL exists in Gemini's SQLite proxies table.
@@ -531,6 +543,8 @@ func adminRoute(path string) (rewritten string, handler http.HandlerFunc, write 
 		return rewritten, handleAdminCookies, true, true
 	case path == "/proxies":
 		return "/admin/api" + path, handleAdminProxiesEmbedded, true, true
+	case path == "/proxies/probe":
+		return "/admin/api" + path, handleAdminProxiesProbeEmbedded, false, true
 	case strings.HasPrefix(path, "/proxies/"):
 		return "/admin/api" + path, handleAdminProxyItem, true, true
 	}
@@ -573,30 +587,133 @@ func handleAdminModels(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// proxyUserinfoPattern matches the credential part of a URL's authority so
-// "scheme://user:pass@host" becomes "scheme://***@host". It also runs over
-// stored proxy errors, which often quote the proxy URL verbatim.
-var proxyUserinfoPattern = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.\-]*://)[^/@\s]+@`)
+var geminiProxyProbeSem = make(chan struct{}, 2)
 
 func maskProxyUserinfo(s string) string {
-	return proxyUserinfoPattern.ReplaceAllString(s, "${1}***@")
+	return security.ScrubURLCredentials(s)
+}
+
+func maskedGeminiProxiesWithIntel() []Proxy {
+	proxies := listProxies()
+	items := make([]Proxy, 0, len(proxies))
+	for _, p := range proxies {
+		p.Intel = lookupGeminiProxyIntel(p.URL)
+		p.URL = security.ScrubURLCredentials(p.URL)
+		p.LastError = security.ScrubURLCredentials(p.LastError)
+		items = append(items, p)
+	}
+	return items
 }
 
 // handleAdminProxiesEmbedded answers GET /proxies with proxy credentials masked;
 // every other method is delegated to the upstream handler unchanged.
 func handleAdminProxiesEmbedded(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	if r.Method != http.MethodGet {
 		handleAdminProxies(w, r)
 		return
 	}
-	proxies := listProxies()
-	items := make([]Proxy, 0, len(proxies))
-	for _, p := range proxies {
-		p.URL = maskProxyUserinfo(p.URL)
-		p.LastError = maskProxyUserinfo(p.LastError)
-		items = append(items, p)
+	writeJSON(w, http.StatusOK, map[string]interface{}{"items": maskedGeminiProxiesWithIntel()})
+}
+
+// handleAdminProxiesProbeEmbedded probes one, selected, or all enabled Gemini
+// proxies concurrently through proxyintel and returns the updated masked list.
+func handleAdminProxiesProbeEmbedded(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	if r.Method != http.MethodPost {
+		writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "method not allowed"})
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]interface{}{"items": items})
+	var input struct {
+		IDs []int64 `json:"ids"`
+	}
+	if r.Body != nil {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+		if err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeJSON(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "request body exceeds 64 KiB"})
+				return
+			}
+			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "failed reading request body"})
+			return
+		}
+		if len(strings.TrimSpace(string(body))) > 0 {
+			if err := json.Unmarshal(body, &input); err != nil {
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": "bad json"})
+				return
+			}
+		}
+	}
+
+	select {
+	case geminiProxyProbeSem <- struct{}{}:
+		defer func() { <-geminiProxyProbeSem }()
+	default:
+		writeJSON(w, http.StatusTooManyRequests, map[string]string{"error": "too many concurrent proxy probes"})
+		return
+	}
+
+	var idSet map[int64]struct{}
+	if len(input.IDs) > 0 {
+		idSet = make(map[int64]struct{}, len(input.IDs))
+		for _, id := range input.IDs {
+			if id > 0 {
+				idSet[id] = struct{}{}
+			}
+		}
+	}
+
+	var targets []Proxy
+	for _, p := range listProxies() {
+		if p.Trashed {
+			continue
+		}
+		if len(idSet) > 0 {
+			if _, ok := idSet[p.ID]; ok {
+				targets = append(targets, p)
+			}
+			continue
+		}
+		if p.Enabled {
+			targets = append(targets, p)
+		}
+	}
+
+	store := proxyIntelStore.Load()
+	if store == nil {
+		store = proxyintel.NewStore(proxyintel.Options{})
+		proxyIntelStore.CompareAndSwap(nil, store)
+		store = proxyIntelStore.Load()
+	}
+
+	if len(targets) > 0 && store != nil {
+		concurrency := min(8, len(targets))
+		jobs := make(chan Proxy, len(targets))
+		for _, t := range targets {
+			jobs <- t
+		}
+		close(jobs)
+
+		var wg sync.WaitGroup
+		for i := 0; i < concurrency; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for p := range jobs {
+					if r.Context().Err() != nil {
+						return
+					}
+					probeCtx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+					_ = store.Inspect(probeCtx, p.URL)
+					cancel()
+				}
+			}()
+		}
+		wg.Wait()
+	}
+
+	writeJSON(w, http.StatusOK, map[string]interface{}{"items": maskedGeminiProxiesWithIntel()})
 }
 
 func (e *Engine) buildAdminHandler() http.Handler {

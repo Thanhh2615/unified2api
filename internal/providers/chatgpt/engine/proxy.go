@@ -18,6 +18,8 @@ import (
 	tls_client "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
 	netproxy "golang.org/x/net/proxy"
+
+	"unified2api/internal/proxyintel"
 )
 
 type failClosedProxyTransport struct {
@@ -153,6 +155,7 @@ func (m *ProxyManager) HTTPClient(accountProxy string) *http.Client {
 				}
 			} else {
 				transport.Proxy = http.ProxyURL(parsed)
+				proxyintel.AttachConnectDiagnostics(transport)
 				rt = transport
 			}
 		}

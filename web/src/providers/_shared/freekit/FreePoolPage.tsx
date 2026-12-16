@@ -7,6 +7,7 @@ import {
   Link2,
   Plus,
   RefreshCw,
+  RotateCcw,
   Save,
   Search,
   Shield,
@@ -16,10 +17,18 @@ import { Badge } from "../../../components/Badge";
 import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
 import { Modal } from "../../../components/Modal";
 import { Pagination } from "../../../components/Pagination";
+import {
+  ProxyCleanCell,
+  ProxyExitCell,
+  ProxyRegionCell,
+  ProxySpeedCell,
+} from "../../../components/ProxyIntelCells";
 import { SegmentedMeter } from "../../../components/SegmentedMeter";
 import { useToast } from "../../../components/Toast";
-import { copyText, formatDurationMs, formatNumber } from "../../../lib/format";
+import { copyText, formatNumber } from "../../../lib/format";
+import { proxyIntelSearchText } from "../../../lib/proxyIntel";
 import { FREE_MIRROR_PROVIDER_IDS } from "../../../lib/routing";
+import { isReauthRequiredError, useSecurityPolicy } from "../../../lib/securityPolicy";
 import { hubPoolApi } from "./api";
 import { BulkActionBar } from "./BulkActionBar";
 import {
@@ -54,11 +63,12 @@ const DEFAULT_RESILIENCE: SharedResilienceConfig = {
 const DEFAULT_PAGE_SIZE = 25;
 const PAGE_SIZE_OPTIONS = [20, 25, 50, 100] as const;
 
-type ProxyFilter = "all" | "healthy" | "paused" | "error";
+type ProxyFilter = "all" | "healthy" | "paused" | "error" | "ipv4" | "ipv6" | "clean" | "trash";
 
 export function FreePoolPage() {
-  const { t, locale } = useFreeKitI18n();
+  const { t, lang, locale } = useFreeKitI18n();
   const { pushToast } = useToast();
+  const { requireReauthForReveal, setRequireReauthForReveal } = useSecurityPolicy();
 
   const [proxies, setProxies] = useState<SharedProxyProfile[]>([]);
   const [resilience, setResilience] = useState<SharedResilienceConfig>(DEFAULT_RESILIENCE);
@@ -86,14 +96,19 @@ export function FreePoolPage() {
     proxyIds: string[];
     initialMode?: ProxyAssignMode;
   }>({ open: false, proxyIds: [] });
-  const [confirmRemoveProxy, setConfirmRemoveProxy] = useState<SharedProxyProfile | null>(null);
-  const [removingProxy, setRemovingProxy] = useState(false);
+  const [confirmTrashProxies, setConfirmTrashProxies] = useState<SharedProxyProfile[] | null>(null);
+  const [confirmPermanentDeleteIds, setConfirmPermanentDeleteIds] = useState<string[] | null>(null);
+  const [mutatingTrash, setMutatingTrash] = useState(false);
   const [copyTargets, setCopyTargets] = useState<SharedProxyProfile[] | null>(null);
   const [copyingProxies, setCopyingProxies] = useState(false);
 
   const selectedProxySet = useMemo(() => new Set(selectedProxyIds), [selectedProxyIds]);
+  const isTrashView = statusFilter === "trash";
 
-  const proxyBucket = useCallback((px: SharedProxyProfile): Exclude<ProxyFilter, "all"> => {
+  const activeProxies = useMemo(() => proxies.filter((px) => !px.trashed), [proxies]);
+  const trashedProxies = useMemo(() => proxies.filter((px) => px.trashed), [proxies]);
+
+  const proxyBucket = useCallback((px: SharedProxyProfile): "healthy" | "paused" | "error" => {
     if (px.paused) return "paused";
     if (px.last_error) return "error";
     return "healthy";
@@ -103,24 +118,48 @@ export function FreePoolPage() {
     let healthy = 0;
     let paused = 0;
     let error = 0;
-    for (const px of proxies) {
+    let ipv4 = 0;
+    let ipv6 = 0;
+    let clean = 0;
+    for (const px of activeProxies) {
       const bucket = proxyBucket(px);
       if (bucket === "healthy") healthy++;
       else if (bucket === "paused") paused++;
       else error++;
+      const ver = (px.ip_version ?? "").toLowerCase();
+      if (ver === "ipv4" || ver === "dual") ipv4++;
+      if (ver === "ipv6") ipv6++;
+      if ((px.clean_level ?? "").toLowerCase() === "clean" || (typeof px.clean_score === "number" && px.clean_score >= 80)) {
+        clean++;
+      }
     }
-    return { healthy, paused, error };
-  }, [proxies, proxyBucket]);
+    return { healthy, paused, error, ipv4, ipv6, clean, trash: trashedProxies.length };
+  }, [activeProxies, trashedProxies.length, proxyBucket]);
 
   const filteredProxies = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return proxies.filter((px) => {
-      if (statusFilter !== "all" && proxyBucket(px) !== statusFilter) return false;
+    const source = isTrashView ? trashedProxies : activeProxies;
+    return source.filter((px) => {
+      if (!isTrashView && statusFilter !== "all") {
+        if (statusFilter === "ipv4") {
+          const ver = (px.ip_version ?? "").toLowerCase();
+          if (ver !== "ipv4" && ver !== "dual") return false;
+        } else if (statusFilter === "ipv6") {
+          if ((px.ip_version ?? "").toLowerCase() !== "ipv6") return false;
+        } else if (statusFilter === "clean") {
+          const isClean =
+            (px.clean_level ?? "").toLowerCase() === "clean" ||
+            (typeof px.clean_score === "number" && px.clean_score >= 80);
+          if (!isClean) return false;
+        } else if (proxyBucket(px) !== statusFilter) {
+          return false;
+        }
+      }
       if (!q) return true;
-      const haystack = `${px.name} ${px.url} ${px.masked_url ?? ""} ${px.exit_ip ?? ""}`.toLowerCase();
+      const haystack = `${px.name} ${px.url} ${px.masked_url ?? ""} ${proxyIntelSearchText(px)}`.toLowerCase();
       return haystack.includes(q);
     });
-  }, [proxies, search, statusFilter, proxyBucket]);
+  }, [activeProxies, trashedProxies, isTrashView, search, statusFilter, proxyBucket]);
 
   const safePage = Math.min(Math.max(1, page), Math.max(1, Math.ceil(filteredProxies.length / Math.max(1, pageSize))));
   const pagedProxies = useMemo(() => {
@@ -197,7 +236,8 @@ export function FreePoolPage() {
     try {
       const updated = await hubPoolApi.probeProxies(ids);
       setProxies(updated);
-      pushToast(t("freekit.pool.probeDone", updated.length), "ok");
+      const probedCount = ids && ids.length > 0 ? ids.length : updated.filter((p) => !p.trashed).length;
+      pushToast(t("freekit.pool.probeDone", probedCount), "ok");
     } catch (err) {
       pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
     } finally {
@@ -205,60 +245,86 @@ export function FreePoolPage() {
     }
   };
 
-  const executeRemoveProxy = async (proxyId: string) => {
-    const remaining = proxies
-      .filter((p) => p.id !== proxyId)
-      .map((p) => ({
-        id: p.id,
-        name: p.name,
-        url: p.url,
-        enabled: p.enabled,
-        paused: p.paused,
-      }));
-    setRemovingProxy(true);
-    try {
-      const updated = await hubPoolApi.saveProxies(remaining);
-      setProxies(updated);
-      setSelectedProxyIds((prev) => prev.filter((id) => id !== proxyId));
-      setConfirmRemoveProxy(null);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
-    } finally {
-      setRemovingProxy(false);
-    }
-  };
+  const toSaveInput = (p: SharedProxyProfile) => ({
+    id: p.id,
+    name: p.name,
+    url: p.url,
+    enabled: p.enabled,
+    paused: p.paused,
+    trashed: Boolean(p.trashed),
+    ...(p.trashed_at ? { trashed_at: p.trashed_at } : {}),
+  });
 
-  const executeRemoveSelected = async () => {
-    const removeSet = new Set(selectedProxyIds);
-    if (removeSet.size === 0) return;
-    const remaining = proxies
-      .filter((p) => !removeSet.has(p.id))
-      .map((p) => ({
-        id: p.id,
-        name: p.name,
-        url: p.url,
-        enabled: p.enabled,
-        paused: p.paused,
-      }));
+  const executeSetTrashed = async (ids: readonly string[], trashed: boolean) => {
+    const idSet = new Set(ids);
+    if (idSet.size === 0) return;
+    const nowIso = new Date().toISOString();
+    const next = proxies.map((p) =>
+      idSet.has(p.id)
+        ? {
+            ...toSaveInput(p),
+            enabled: trashed ? false : true,
+            paused: trashed ? p.paused : false,
+            trashed,
+            trashed_at: trashed ? p.trashed_at || nowIso : "",
+          }
+        : toSaveInput(p),
+    );
+    setMutatingTrash(true);
     setSavingProxies(true);
     try {
-      const updated = await hubPoolApi.saveProxies(remaining);
+      const updated = await hubPoolApi.saveProxies(next);
       setProxies(updated);
-      setSelectedProxyIds([]);
-      pushToast(t("freekit.common.saved"), "ok");
+      setSelectedProxyIds((prev) => prev.filter((id) => !idSet.has(id)));
+      setConfirmTrashProxies(null);
+      pushToast(
+        trashed
+          ? t("freekit.pool.movedToTrashToast", idSet.size)
+          : t("freekit.pool.restoredToast", idSet.size),
+        "ok",
+      );
     } catch (err) {
       pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
     } finally {
+      setMutatingTrash(false);
       setSavingProxies(false);
     }
   };
 
-  const handleRequestRemoveProxy = (px: SharedProxyProfile) => {
-    if ((px.assigned_count ?? 0) > 0) {
-      setConfirmRemoveProxy(px);
+  const executePermanentDelete = async (ids: readonly string[]) => {
+    const removeSet = new Set(ids);
+    if (removeSet.size === 0) return;
+    const remaining = proxies.filter((p) => !removeSet.has(p.id)).map(toSaveInput);
+    setMutatingTrash(true);
+    setSavingProxies(true);
+    try {
+      const updated = await hubPoolApi.saveProxies(remaining);
+      setProxies(updated);
+      setSelectedProxyIds((prev) => prev.filter((id) => !removeSet.has(id)));
+      setConfirmPermanentDeleteIds(null);
+      pushToast(t("freekit.pool.deletedForeverToast", removeSet.size), "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setMutatingTrash(false);
+      setSavingProxies(false);
+    }
+  };
+
+  const handleRequestTrashProxies = (targets: readonly SharedProxyProfile[]) => {
+    if (targets.length === 0) return;
+    if (targets.some((px) => (px.assigned_count ?? 0) > 0)) {
+      setConfirmTrashProxies([...targets]);
       return;
     }
-    void executeRemoveProxy(px.id);
+    void executeSetTrashed(
+      targets.map((px) => px.id),
+      true,
+    );
+  };
+
+  const handleRequestTrashProxy = (px: SharedProxyProfile) => {
+    handleRequestTrashProxies([px]);
   };
 
   const toggleSelectProxy = (proxyId: string) => {
@@ -289,21 +355,14 @@ export function FreePoolPage() {
     });
   };
 
-  const handleCopyProxies = async (targets: SharedProxyProfile[]) => {
-    if (targets.length === 0) {
-      pushToast(t("freekit.pool.copyEmpty"), "info");
-      return;
-    }
-    setCopyTargets(targets);
-  };
-
-  const executeCopyProxies = async (password: string) => {
-    if (!copyTargets || copyTargets.length === 0) return;
+  const executeCopyProxies = async (targets: SharedProxyProfile[], password: string) => {
+    if (targets.length === 0) return;
+    const usedBypass = password === "" && !requireReauthForReveal;
     setCopyingProxies(true);
     try {
       const revealed = await hubPoolApi.revealProxies(
         password,
-        copyTargets.map((p) => p.id),
+        targets.map((p) => p.id),
       );
       const lines = revealed.map((p) => p.url.trim()).filter(Boolean);
       setCopyTargets(null);
@@ -317,10 +376,27 @@ export function FreePoolPage() {
         ok ? "ok" : "bad",
       );
     } catch (err) {
+      if (usedBypass && isReauthRequiredError(err)) {
+        setRequireReauthForReveal(true);
+        setCopyTargets(targets);
+      }
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
       setCopyingProxies(false);
     }
+  };
+
+  const handleCopyProxies = async (targets: SharedProxyProfile[]) => {
+    if (copyingProxies) return;
+    if (targets.length === 0) {
+      pushToast(t("freekit.pool.copyEmpty"), "info");
+      return;
+    }
+    if (!requireReauthForReveal) {
+      await executeCopyProxies(targets, "");
+      return;
+    }
+    setCopyTargets(targets);
   };
 
   const formatAssignedBreakdown = (px: SharedProxyProfile): string => {
@@ -333,7 +409,7 @@ export function FreePoolPage() {
   };
 
   const handleOpenBulk = () => {
-    setBulkText(proxies.map((p) => p.url || p.masked_url || "").filter(Boolean).join("\n"));
+    setBulkText(activeProxies.map((p) => p.url || p.masked_url || "").filter(Boolean).join("\n"));
     setBulkOpen(true);
   };
 
@@ -422,7 +498,9 @@ export function FreePoolPage() {
     setResilience((prev) => ({ ...prev, [field]: Math.max(0, Math.round(n)) }));
   };
 
-  const selectedProxies = proxies.filter((px) => selectedProxySet.has(px.id));
+  const selectedProxies = (isTrashView ? trashedProxies : activeProxies).filter((px) =>
+    selectedProxySet.has(px.id),
+  );
 
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-y-auto xl:overflow-hidden pb-0.5">
@@ -461,7 +539,7 @@ export function FreePoolPage() {
 
           <button
             type="button"
-            disabled={syncing !== "" || proxies.length === 0}
+            disabled={syncing !== "" || activeProxies.length === 0}
             onClick={() => void handleSyncToOpenCode()}
             className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
             title={t("freekit.pool.syncToOpenCode")}
@@ -472,7 +550,7 @@ export function FreePoolPage() {
 
           <button
             type="button"
-            disabled={probing || proxies.length === 0}
+            disabled={probing || activeProxies.length === 0}
             onClick={() => void handleProbeAll()}
             className="btn-soft-blue inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
@@ -512,14 +590,14 @@ export function FreePoolPage() {
 
       <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
         {/* Left: Shared Proxy Pool takes full height */}
-        <section className="xl:col-span-7 panel-surface flex flex-col min-h-[360px] xl:min-h-0 overflow-hidden">
+        <section className="xl:col-span-8 panel-surface flex flex-col min-h-[360px] xl:min-h-0 overflow-hidden">
           <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
             <div className="flex items-baseline gap-2">
               <h2 className="text-sm font-semibold text-[var(--text-1)]">
                 {t("freekit.pool.proxiesTitle")}
               </h2>
               <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
-                ({formatNumber(proxies.length, locale)})
+                ({formatNumber(activeProxies.length, locale)})
               </span>
             </div>
             <span className="text-[11px] text-[var(--text-3)]">{t("freekit.pool.proxiesSub")}</span>
@@ -544,10 +622,14 @@ export function FreePoolPage() {
             <div className="flex flex-wrap items-center gap-1">
               {(
                 [
-                  ["all", `${t("freekit.pool.filterAll")} (${proxies.length})`],
+                  ["all", `${t("freekit.pool.filterAll")} (${activeProxies.length})`],
                   ["healthy", `${t("freekit.pool.filterHealthy")} (${counts.healthy})`],
                   ["paused", `${t("freekit.pool.filterPaused")} (${counts.paused})`],
                   ["error", `${t("freekit.pool.filterError")} (${counts.error})`],
+                  ["ipv4", `${t("freekit.pool.filterIPv4")} (${counts.ipv4})`],
+                  ["ipv6", `${t("freekit.pool.filterIPv6")} (${counts.ipv6})`],
+                  ["clean", `${t("freekit.pool.filterClean")} (${counts.clean})`],
+                  ["trash", `${t("freekit.pool.filterTrash")} (${counts.trash})`],
                 ] as const
               ).map(([key, label]) => (
                 <button
@@ -555,11 +637,14 @@ export function FreePoolPage() {
                   type="button"
                   onClick={() => {
                     setStatusFilter(key);
+                    setSelectedProxyIds([]);
                     setPage(1);
                   }}
                   className={`rounded-[var(--r-md)] border px-2 py-1 text-[11px] font-medium transition-colors ${
                     statusFilter === key
-                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                      ? key === "trash"
+                        ? "border-[var(--warn)] bg-[var(--warn-bg)] text-[var(--warn)]"
+                        : "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
                       : "border-[var(--border-1)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)]"
                   }`}
                 >
@@ -568,6 +653,13 @@ export function FreePoolPage() {
               ))}
             </div>
           </div>
+
+          {isTrashView && (
+            <div className="shrink-0 flex items-center gap-2 border-b border-[var(--border-1)] bg-[var(--warn-bg)]/60 px-3.5 py-2 text-[11px] text-[var(--text-2)]">
+              <Trash2 className="h-3.5 w-3.5 shrink-0 text-[var(--warn)]" strokeWidth={1.75} />
+              <span>{t("freekit.pool.trashNotice")}</span>
+            </div>
+          )}
 
           {/* Action toolbar */}
           <div className="shrink-0 flex flex-wrap items-center gap-1.5 border-b border-[var(--border-1)] px-3.5 py-2">
@@ -582,7 +674,7 @@ export function FreePoolPage() {
 
             <button
               type="button"
-              disabled={selectedProxies.length === 0}
+              disabled={selectedProxies.length === 0 || copyingProxies}
               onClick={() => void handleCopyProxies(selectedProxies)}
               className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
             >
@@ -592,7 +684,7 @@ export function FreePoolPage() {
 
             <button
               type="button"
-              disabled={filteredProxies.length === 0}
+              disabled={filteredProxies.length === 0 || copyingProxies}
               onClick={() => void handleCopyProxies(filteredProxies)}
               className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
             >
@@ -600,45 +692,81 @@ export function FreePoolPage() {
               <span>{t("freekit.pool.copyAll")}</span>
             </button>
 
-            <button
-              type="button"
-              disabled={selectedProxies.length === 0 || savingProxies}
-              onClick={() => void executeRemoveSelected()}
-              className="btn-danger inline-flex h-7 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
-            >
-              <Trash2 className="h-3 w-3" strokeWidth={1.75} />
-              <span>{t("freekit.pool.deleteSelected", selectedProxies.length)}</span>
-            </button>
+            {isTrashView ? (
+              <>
+                <button
+                  type="button"
+                  disabled={selectedProxies.length === 0 || savingProxies}
+                  onClick={() => void executeSetTrashed(selectedProxies.map((p) => p.id), false)}
+                  className="btn-soft-blue inline-flex h-7 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
+                >
+                  <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                  <span>{t("freekit.pool.restoreSelected", selectedProxies.length)}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={selectedProxies.length === 0 || savingProxies}
+                  onClick={() => setConfirmPermanentDeleteIds(selectedProxies.map((p) => p.id))}
+                  className="btn-danger inline-flex h-7 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
+                >
+                  <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+                  <span>{t("freekit.pool.deleteForeverSelected", selectedProxies.length)}</span>
+                </button>
+                {trashedProxies.length > 0 && (
+                  <button
+                    type="button"
+                    disabled={savingProxies}
+                    onClick={() => setConfirmPermanentDeleteIds(trashedProxies.map((p) => p.id))}
+                    className="btn-danger inline-flex h-7 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
+                  >
+                    <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+                    <span>{t("freekit.pool.emptyTrash")}</span>
+                  </button>
+                )}
+              </>
+            ) : (
+              <button
+                type="button"
+                disabled={selectedProxies.length === 0 || savingProxies}
+                onClick={() => handleRequestTrashProxies(selectedProxies)}
+                className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-[11px] font-medium text-[var(--warn)] disabled:opacity-50"
+              >
+                <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+                <span>{t("freekit.pool.trashSelected", selectedProxies.length)}</span>
+              </button>
+            )}
           </div>
 
-          <BulkActionBar
-            selectedCount={selectedProxyIds.length}
-            onClear={() => setSelectedProxyIds([])}
-          >
-            <button
-              type="button"
-              onClick={() =>
-                setAssignModal({
-                  open: true,
-                  proxyIds: selectedProxyIds,
-                  initialMode: selectedProxyIds.length === 1 ? "single" : "one_to_one",
-                })
-              }
-              className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
+          {!isTrashView && (
+            <BulkActionBar
+              selectedCount={selectedProxies.length}
+              onClear={() => setSelectedProxyIds([])}
             >
-              <Link2 className="h-3.5 w-3.5" strokeWidth={1.5} />
-              <span>{t("freekit.pool.assignSelected")}</span>
-            </button>
-            <button
-              type="button"
-              disabled={probing}
-              onClick={() => void handleProbeAll(selectedProxyIds)}
-              className="btn-soft-blue inline-flex h-7 items-center gap-1 px-2 text-xs font-medium disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3 w-3 ${probing ? "animate-spin" : ""}`} strokeWidth={1.5} />
-              <span>{t("freekit.pool.probeOne")}</span>
-            </button>
-          </BulkActionBar>
+              <button
+                type="button"
+                onClick={() =>
+                  setAssignModal({
+                    open: true,
+                    proxyIds: selectedProxies.map((p) => p.id),
+                    initialMode: selectedProxies.length === 1 ? "single" : "one_to_one",
+                  })
+                }
+                className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
+              >
+                <Link2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>{t("freekit.pool.assignSelected")}</span>
+              </button>
+              <button
+                type="button"
+                disabled={probing}
+                onClick={() => void handleProbeAll(selectedProxies.map((p) => p.id))}
+                className="btn-soft-blue inline-flex h-7 items-center gap-1 px-2 text-xs font-medium disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3 w-3 ${probing ? "animate-spin" : ""}`} strokeWidth={1.5} />
+                <span>{t("freekit.pool.probeOne")}</span>
+              </button>
+            </BulkActionBar>
+          )}
 
           <div className="flex-1 min-h-0 overflow-auto">
             <table className="w-full border-collapse text-left text-xs">
@@ -654,29 +782,42 @@ export function FreePoolPage() {
                       onChange={toggleSelectPage}
                     />
                   </th>
-                  <th className="px-2.5 py-2">{t("freekit.pool.colHost")}</th>
-                  <th className="px-2.5 py-2">{t("freekit.pool.colType")}</th>
-                  <th className="px-2.5 py-2 text-right">{t("freekit.pool.colAssigned")}</th>
-                  <th className="px-2.5 py-2 text-right">{t("freekit.pool.colLatency")}</th>
-                  <th className="px-2.5 py-2">{t("freekit.pool.colExitIp")}</th>
-                  <th className="px-2.5 py-2">{t("freekit.pool.colStatus")}</th>
-                  <th className="px-3.5 py-2 text-right">{t("freekit.pool.colActions")}</th>
+                  <th className="px-2 py-2">{t("freekit.pool.colHost")}</th>
+                  <th className="px-2 py-2">{t("freekit.pool.colExitIp")}</th>
+                  <th className="px-2 py-2">{t("freekit.pool.colRegion")}</th>
+                  <th className="px-2 py-2">{t("freekit.pool.colClean")}</th>
+                  <th className="px-2 py-2 text-right">{t("freekit.pool.colSpeed")}</th>
+                  {!isTrashView && (
+                    <th className="px-2 py-2 text-right">{t("freekit.pool.colAssigned")}</th>
+                  )}
+                  <th className="px-2 py-2">{t("freekit.pool.colStatus")}</th>
+                  <th className="px-3 py-2 text-right">{t("freekit.pool.colActions")}</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[var(--border-1)]">
                 {pagedProxies.length === 0 ? (
                   <tr>
-                    <td colSpan={8} className="px-4 py-6 text-center text-xs text-[var(--text-3)]">
+                    <td colSpan={isTrashView ? 8 : 9} className="px-4 py-6 text-center text-xs text-[var(--text-3)]">
                       {loading
                         ? t("common.loading")
-                        : proxies.length === 0
-                          ? t("freekit.pool.proxiesEmpty")
-                          : t("freekit.pool.noMatch")}
+                        : isTrashView
+                          ? t("freekit.pool.trashEmpty")
+                          : activeProxies.length === 0
+                            ? t("freekit.pool.proxiesEmpty")
+                            : t("freekit.pool.noMatch")}
                     </td>
                   </tr>
                 ) : (
                   pagedProxies.map((px) => {
-                    const pxStatus = px.paused ? "degraded" : px.last_error ? "error" : px.enabled ? "ok" : "disabled";
+                    const pxStatus = px.trashed
+                      ? "disabled"
+                      : px.paused
+                        ? "degraded"
+                        : px.last_error
+                          ? "error"
+                          : px.enabled
+                            ? "ok"
+                            : "disabled";
                     const pxType = px.type || (px.url.startsWith("socks5") ? "socks5" : "http");
                     const checked = selectedProxySet.has(px.id);
                     const assignedCount = px.assigned_count ?? 0;
@@ -695,69 +836,114 @@ export function FreePoolPage() {
                             onChange={() => toggleSelectProxy(px.id)}
                           />
                         </td>
-                        <td className="px-2.5 py-2 font-mono text-xs text-[var(--text-1)] break-all">
-                          {px.masked_url ?? px.url}
+                        <td className="px-2 py-2 min-w-[165px] max-w-[215px]">
+                          <div className="font-mono text-[11.5px] text-[var(--text-1)] truncate" title={px.masked_url ?? px.url}>
+                            {px.masked_url ?? px.url}
+                          </div>
+                          <div className="mt-0.5 flex items-center gap-1">
+                            <span className="text-[10px] text-[var(--text-3)] truncate max-w-[90px]">{px.name}</span>
+                            <Badge tone={pxType === "rotating" ? "accent" : "neutral"} dot={false}>{pxType}</Badge>
+                          </div>
                         </td>
-                        <td className="px-2.5 py-2">
-                          <Badge tone={pxType === "rotating" ? "accent" : "neutral"}>{pxType}</Badge>
+                        <td className="px-2 py-2">
+                          <ProxyExitCell intel={px} fallbackExitIp={px.exit_ip} lang={lang} />
                         </td>
-                        <td
-                          className="px-2.5 py-2 text-right font-mono tabular-nums"
-                          title={breakdown || undefined}
-                        >
-                          <div className="inline-flex flex-col items-end">
-                            <Badge tone={assignedCount > 0 ? "accent" : "neutral"}>
-                              {formatNumber(assignedCount, locale)}
+                        <td className="px-2 py-2">
+                          <ProxyRegionCell intel={px} />
+                        </td>
+                        <td className="px-2 py-2">
+                          <ProxyCleanCell intel={px} lang={lang} />
+                        </td>
+                        <td className="px-2 py-2 text-right whitespace-nowrap">
+                          <ProxySpeedCell latencyMs={px.latency_ms} intel={px} lang={lang} />
+                        </td>
+                        {!isTrashView && (
+                          <td
+                            className="px-2 py-2 text-right font-mono tabular-nums"
+                            title={breakdown || undefined}
+                          >
+                            <div className="inline-flex flex-col items-end">
+                              <Badge tone={assignedCount > 0 ? "accent" : "neutral"} dot={false}>
+                                {formatNumber(assignedCount, locale)}
+                              </Badge>
+                              {breakdown && (
+                                <span className="mt-0.5 text-[10px] text-[var(--text-3)] max-w-[110px] truncate">
+                                  {breakdown}
+                                </span>
+                              )}
+                            </div>
+                          </td>
+                        )}
+                        <td className="px-2 py-2">
+                          <div className="flex flex-col items-start gap-0.5" title={px.last_error || undefined}>
+                            <Badge tone={px.trashed ? "warn" : freekitStatusTone(pxStatus)} dot={false}>
+                              {px.trashed ? t("freekit.pool.filterTrash") : t(`status.${pxStatus}`)}
                             </Badge>
-                            {breakdown && (
-                              <span className="mt-0.5 text-[10px] text-[var(--text-3)] max-w-[130px] truncate">
-                                {breakdown}
+                            {px.last_error && !px.trashed && (
+                              <span className="text-[10px] text-[var(--bad)] truncate max-w-[130px]">
+                                {px.last_error}
                               </span>
                             )}
                           </div>
                         </td>
-                        <td className="px-2.5 py-2 text-right font-mono tabular-nums text-[var(--text-2)]">
-                          {px.latency_ms && px.latency_ms > 0 ? formatDurationMs(px.latency_ms) : "—"}
-                        </td>
-                        <td className="px-2.5 py-2 font-mono text-xs text-[var(--text-3)]">
-                          {px.exit_ip || "—"}
-                        </td>
-                        <td className="px-2.5 py-2">
-                          <Badge tone={freekitStatusTone(pxStatus)}>{t(`status.${pxStatus}`)}</Badge>
-                        </td>
-                        <td className="px-3.5 py-2 text-right whitespace-nowrap">
-                          <div className="inline-flex items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setAssignModal({
-                                  open: true,
-                                  proxyIds: [px.id],
-                                  initialMode: "single",
-                                })
-                              }
-                              className="btn-soft-blue inline-flex h-7 items-center px-2 text-xs font-medium"
-                            >
-                              {t("freekit.pool.assignOne")}
-                            </button>
-                            <button
-                              type="button"
-                              disabled={probing}
-                              onClick={() => void handleProbeAll([px.id])}
-                              className="btn-secondary inline-flex h-7 items-center px-2 text-xs font-medium disabled:opacity-50"
-                            >
-                              {t("freekit.pool.probeOne")}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleRequestRemoveProxy(px)}
-                              className="btn-danger inline-flex h-7 w-7 items-center justify-center"
-                              title={t("freekit.pool.removeOne")}
-                              aria-label={t("freekit.pool.removeOne")}
-                            >
-                              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                            </button>
-                          </div>
+                        <td className="px-3 py-2 text-right whitespace-nowrap">
+                          {isTrashView ? (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                disabled={mutatingTrash}
+                                onClick={() => void executeSetTrashed([px.id], false)}
+                                className="btn-soft-blue inline-flex h-7 items-center gap-1 px-2 text-xs font-medium disabled:opacity-50"
+                              >
+                                <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
+                                <span>{t("freekit.pool.restoreOne")}</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={mutatingTrash}
+                                onClick={() => setConfirmPermanentDeleteIds([px.id])}
+                                className="btn-danger inline-flex h-7 w-7 items-center justify-center disabled:opacity-50"
+                                title={t("freekit.pool.deleteForever")}
+                                aria-label={t("freekit.pool.deleteForever")}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              </button>
+                            </div>
+                          ) : (
+                            <div className="inline-flex items-center gap-1">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setAssignModal({
+                                    open: true,
+                                    proxyIds: [px.id],
+                                    initialMode: "single",
+                                  })
+                                }
+                                className="btn-soft-blue inline-flex h-7 items-center px-2 text-xs font-medium"
+                              >
+                                {t("freekit.pool.assignOne")}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={probing}
+                                onClick={() => void handleProbeAll([px.id])}
+                                className="btn-secondary inline-flex h-7 items-center px-2 text-xs font-medium disabled:opacity-50"
+                              >
+                                {t("freekit.pool.probeOne")}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={mutatingTrash}
+                                onClick={() => handleRequestTrashProxy(px)}
+                                className="btn-secondary inline-flex h-7 w-7 items-center justify-center text-[var(--warn)] hover:text-[var(--bad)] disabled:opacity-50"
+                                title={t("freekit.pool.moveToTrash")}
+                                aria-label={t("freekit.pool.moveToTrash")}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              </button>
+                            </div>
+                          )}
                         </td>
                       </tr>
                     );
@@ -791,7 +977,7 @@ export function FreePoolPage() {
         </section>
 
         {/* Right column: Resilience (top) + Global Cooldowns (bottom-right) */}
-        <div className="xl:col-span-5 flex flex-col gap-3 min-h-0">
+        <div className="xl:col-span-4 flex flex-col gap-3 min-h-0">
           <form
             onSubmit={(e) => void handleSaveResilience(e)}
             className="panel-surface shrink-0 flex flex-col min-h-0 overflow-hidden"
@@ -1009,7 +1195,7 @@ export function FreePoolPage() {
                             )}
                           </td>
                           <td className="px-3 py-2">
-                            <Badge tone="neutral">{cd.scope}</Badge>
+                            <Badge tone="neutral" dot={false}>{cd.scope}</Badge>
                           </td>
                           <td className="px-3 py-2 min-w-[130px]">
                             <div className="flex items-center gap-2">
@@ -1093,7 +1279,7 @@ export function FreePoolPage() {
       <ProxyAssignModal
         open={assignModal.open}
         entryPoint="proxy-first"
-        proxies={proxies}
+        proxies={activeProxies}
         initialSelectedProxyIds={assignModal.proxyIds}
         initialMode={assignModal.initialMode}
         onClose={() => setAssignModal((prev) => ({ ...prev, open: false }))}
@@ -1104,28 +1290,57 @@ export function FreePoolPage() {
       />
 
       <ConfirmModal
-        open={confirmRemoveProxy !== null}
-        title={t("freekit.pool.removeAssignedTitle")}
+        open={confirmTrashProxies !== null}
+        title={t("freekit.pool.trashAssignedTitle")}
         message={
-          confirmRemoveProxy
-            ? t(
-                "freekit.pool.removeAssignedConfirm",
-                confirmRemoveProxy.name || confirmRemoveProxy.masked_url || confirmRemoveProxy.url,
-                confirmRemoveProxy.assigned_count ?? 0,
-                formatAssignedBreakdown(confirmRemoveProxy) || "Pools Account",
-              )
+          confirmTrashProxies && confirmTrashProxies.length > 0
+            ? (() => {
+                const totalAssigned = confirmTrashProxies.reduce(
+                  (sum, px) => sum + (px.assigned_count ?? 0),
+                  0,
+                );
+                const first = confirmTrashProxies[0];
+                const label =
+                  confirmTrashProxies.length === 1 && first
+                    ? first.name || first.masked_url || first.url
+                    : `${confirmTrashProxies.length} proxies`;
+                const breakdown =
+                  confirmTrashProxies.length === 1 && first
+                    ? formatAssignedBreakdown(first) || "Pools Account"
+                    : "Pools Account";
+                return t("freekit.pool.trashAssignedConfirm", label, totalAssigned, breakdown);
+              })()
             : ""
         }
-        confirmLabel={t("freekit.pool.removeOne")}
+        confirmLabel={t("freekit.pool.moveToTrash")}
         cancelLabel={t("common.cancel")}
         danger
-        busy={removingProxy}
+        busy={mutatingTrash}
         onConfirm={() => {
-          if (confirmRemoveProxy) {
-            void executeRemoveProxy(confirmRemoveProxy.id);
+          if (confirmTrashProxies && confirmTrashProxies.length > 0) {
+            void executeSetTrashed(
+              confirmTrashProxies.map((px) => px.id),
+              true,
+            );
           }
         }}
-        onCancel={() => setConfirmRemoveProxy(null)}
+        onCancel={() => setConfirmTrashProxies(null)}
+      />
+
+      <ConfirmModal
+        open={confirmPermanentDeleteIds !== null}
+        title={t("freekit.pool.deleteForeverTitle")}
+        message={t("freekit.pool.deleteForeverConfirm", confirmPermanentDeleteIds?.length ?? 0)}
+        confirmLabel={t("freekit.pool.deleteForever")}
+        cancelLabel={t("common.cancel")}
+        danger
+        busy={mutatingTrash}
+        onConfirm={() => {
+          if (confirmPermanentDeleteIds) {
+            void executePermanentDelete(confirmPermanentDeleteIds);
+          }
+        }}
+        onCancel={() => setConfirmPermanentDeleteIds(null)}
       />
 
       <PromptModal
@@ -1136,7 +1351,9 @@ export function FreePoolPage() {
         confirmLabel={t("freekit.pool.copyPromptConfirm")}
         cancelLabel={t("common.cancel")}
         busy={copyingProxies}
-        onSubmit={(pw) => void executeCopyProxies(pw)}
+        onSubmit={(pw) => {
+          if (copyTargets) void executeCopyProxies(copyTargets, pw);
+        }}
         onCancel={() => {
           if (!copyingProxies) setCopyTargets(null);
         }}

@@ -20,6 +20,7 @@ import (
 
 	"unified2api/internal/hub"
 	"unified2api/internal/providers/gemini/engine"
+	"unified2api/internal/proxyintel"
 )
 
 const (
@@ -131,6 +132,7 @@ func (t *geminiMirrorTransport) transportFor(proxyRaw string) http.RoundTripper 
 		IdleConnTimeout:     90 * time.Second,
 		ForceAttemptHTTP2:   false,
 	}
+	proxyintel.AttachConnectDiagnostics(tr)
 	t.proxied[proxyRaw] = tr
 	return tr
 }

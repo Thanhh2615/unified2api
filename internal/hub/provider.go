@@ -34,11 +34,18 @@ type ProviderStatus struct {
 
 // AdminDeps injects unified control-plane callbacks into a provider's admin handler.
 type AdminDeps struct {
-	VerifyPassword    func(string) bool
-	IssueMirrorTicket func(email string) (string, error)
-	MirrorLaunchURLs  func(r *http.Request, ticket string) (embeddedURL string, directURL string)
-	MirrorListening   func() bool
-	RefreshSecrets    func()
+	VerifyPassword         func(string) bool
+	RequireReauthForReveal func() bool
+	IssueMirrorTicket      func(email string) (string, error)
+	MirrorLaunchURLs       func(r *http.Request, ticket string) (embeddedURL string, directURL string)
+	MirrorListening        func() bool
+	RefreshSecrets         func()
+}
+
+// ShouldRequireRevealReauth reports whether secret reveal/export endpoints
+// must verify the admin password. Defaults fail-closed to true when unset.
+func (d AdminDeps) ShouldRequireRevealReauth() bool {
+	return d.RequireReauthForReveal == nil || d.RequireReauthForReveal()
 }
 
 // MirrorOptions configures a provider's embedded/direct mirror HTTP handler.

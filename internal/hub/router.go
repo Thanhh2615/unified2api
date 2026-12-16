@@ -21,11 +21,15 @@ import (
 	"github.com/tidwall/sjson"
 
 	"unified2api/internal/buildinfo"
+	"unified2api/internal/compression"
 )
 
 const (
-	defaultGatewayMaxBodyBytes = 64 << 20
-	internalCallerHeader       = "X-Unified2API-Caller-ID"
+	defaultGatewayMaxBodyBytes  = 64 << 20
+	maxFailoverErrorReplayBytes = 64 << 10
+	internalCallerHeader        = "X-Unified2API-Caller-ID"
+	CompressionHeaderName       = "X-Unified2API-Compression"
+	SessionHeaderName           = "X-Unified2API-Session-Id"
 )
 
 type playgroundBypassKey struct{}
@@ -56,6 +60,7 @@ func WithGatewayAPIKey(ctx context.Context, rec APIKeyRecord) context.Context {
 	cloned := rec
 	cloned.Scopes = slices.Clone(rec.Scopes)
 	cloned.ProviderScopes = cloneProviderKeyScopes(rec.ProviderScopes)
+	cloned.Compression = compression.CloneKeyOverride(rec.Compression)
 	return context.WithValue(ctx, gatewayAPIKeyCtxKey{}, cloned)
 }
 
@@ -70,6 +75,7 @@ func GatewayAPIKeyFromContext(ctx context.Context) (APIKeyRecord, bool) {
 	}
 	rec.Scopes = slices.Clone(rec.Scopes)
 	rec.ProviderScopes = cloneProviderKeyScopes(rec.ProviderScopes)
+	rec.Compression = compression.CloneKeyOverride(rec.Compression)
 	return rec, true
 }
 
@@ -99,8 +105,9 @@ type gatewayRouter struct {
 // Zero values keep every hosted route disabled, so existing callers keep their
 // exact previous behaviour.
 type GatewayExtras struct {
-	Search *SearchService
-	Fetch  *webtools.Fetcher
+	Search      *SearchService
+	Fetch       *webtools.Fetcher
+	Compression *compression.Service
 }
 
 // NewGatewayRouter creates a provider-agnostic N-provider HTTP gateway router.
@@ -369,13 +376,34 @@ func (g *gatewayRouter) handleExplicitProvider(w http.ResponseWriter, r *http.Re
 		writeGatewayError(w, isAnth, http.StatusServiceUnavailable, "provider "+string(p.ID())+" is disabled", "service_unavailable_error", "provider_disabled")
 		return
 	}
-	body, ok := g.readLimitedBody(w, r, p.MaxBodyBytes(), isAnth)
+	isCompPath := r.Method == http.MethodPost && isStandardGatewayPath(subPath)
+	shouldCompress := isCompPath && g.shouldCompressRequest(r, rec, bypass)
+	readLimit := p.MaxBodyBytes()
+	if shouldCompress && readLimit > 0 {
+		if capBytes := preCompressionReadCap(readLimit); capBytes > readLimit {
+			readLimit = capBytes
+		}
+	}
+	body, ok := g.readLimitedBody(w, r, readLimit, isAnth)
 	if !ok {
 		return
+	}
+	var compHeader string
+	if shouldCompress {
+		body, compHeader = g.maybeCompressForTarget(r, subPath, p.ID(), rec, bypass, body)
+		if p.MaxBodyBytes() > 0 && int64(len(body)) > p.MaxBodyBytes() {
+			writeGatewayError(w, isAnth, http.StatusRequestEntityTooLarge, "request body exceeds provider limit", "invalid_request_error", "request_too_large")
+			return
+		}
+	} else if isCompPath && g.compressionEnabled() {
+		_, compHeader = g.maybeCompressForTarget(r, subPath, p.ID(), rec, bypass, body)
 	}
 	forwarded := cloneGatewayRequest(r, subPath, body, rec)
 	g.recordUsage(rec, bypass, p.ID())
 	w.Header().Set("X-Unified2API-Provider", string(p.ID()))
+	if compHeader != "" {
+		w.Header().Set(CompressionHeaderName, compHeader)
+	}
 	p.GatewayHandler().ServeHTTP(w, forwarded)
 }
 
@@ -419,18 +447,24 @@ func (g *gatewayRouter) handleStandardInference(w http.ResponseWriter, r *http.R
 		return
 	}
 
-	readCap := int64(0)
+	shouldCompress := g.shouldCompressRequest(r, rec, bypass)
+	maxProviderCap := int64(0)
 	hasUnlimited := false
 	for _, p := range enabledScoped {
 		limit := p.MaxBodyBytes()
 		if limit <= 0 {
 			hasUnlimited = true
-		} else if limit > readCap {
-			readCap = limit
+		} else if limit > maxProviderCap {
+			maxProviderCap = limit
 		}
 	}
+	readCap := maxProviderCap
 	if hasUnlimited && defaultGatewayMaxBodyBytes > readCap {
 		readCap = defaultGatewayMaxBodyBytes
+	} else if shouldCompress && maxProviderCap > 0 {
+		if capBytes := preCompressionReadCap(maxProviderCap); capBytes > readCap {
+			readCap = capBytes
+		}
 	}
 	body, ok := g.readLimitedBody(w, r, readCap, isAnth)
 	if !ok {
@@ -453,13 +487,29 @@ func (g *gatewayRouter) handleStandardInference(w http.ResponseWriter, r *http.R
 
 	if !routing.CrossFailover || len(candidates) == 1 {
 		target := candidates[0]
-		if target.MaxBodyBytes() > 0 && int64(len(body)) > target.MaxBodyBytes() {
-			writeGatewayError(w, isAnth, http.StatusRequestEntityTooLarge, "request body exceeds provider limit", "invalid_request_error", "request_too_large")
-			return
+		targetBody := body
+		var compHeader string
+		if shouldCompress {
+			targetBody, compHeader = g.maybeCompressForTarget(r, r.URL.Path, target.ID(), rec, bypass, body)
+			if target.MaxBodyBytes() > 0 && int64(len(targetBody)) > target.MaxBodyBytes() {
+				writeGatewayError(w, isAnth, http.StatusRequestEntityTooLarge, "request body exceeds provider limit", "invalid_request_error", "request_too_large")
+				return
+			}
+		} else {
+			if target.MaxBodyBytes() > 0 && int64(len(targetBody)) > target.MaxBodyBytes() {
+				writeGatewayError(w, isAnth, http.StatusRequestEntityTooLarge, "request body exceeds provider limit", "invalid_request_error", "request_too_large")
+				return
+			}
+			if g.compressionEnabled() {
+				_, compHeader = g.maybeCompressForTarget(r, r.URL.Path, target.ID(), rec, bypass, body)
+			}
 		}
-		forwarded := cloneGatewayRequest(r, r.URL.Path, body, rec)
+		forwarded := cloneGatewayRequest(r, r.URL.Path, targetBody, rec)
 		g.recordUsage(rec, bypass, target.ID())
 		w.Header().Set("X-Unified2API-Provider", string(target.ID()))
+		if compHeader != "" {
+			w.Header().Set(CompressionHeaderName, compHeader)
+		}
 		target.GatewayHandler().ServeHTTP(w, forwarded)
 		return
 	}
@@ -574,44 +624,86 @@ func (g *gatewayRouter) handleInlinePrefixedProvider(w http.ResponseWriter, r *h
 		writeGatewayError(w, isAnth, http.StatusServiceUnavailable, "provider "+string(p.ID())+" is disabled", "service_unavailable_error", "provider_disabled")
 		return
 	}
-	if p.MaxBodyBytes() > 0 && int64(len(body)) > p.MaxBodyBytes() {
-		writeGatewayError(w, isAnth, http.StatusRequestEntityTooLarge, "request body exceeds provider limit", "invalid_request_error", "request_too_large")
-		return
-	}
 	rewritten, err := sjson.SetBytes(body, "model", strippedModel)
 	if err != nil {
 		writeGatewayError(w, isAnth, http.StatusBadRequest, "invalid JSON request body", "invalid_request_error", "invalid_json")
 		return
 	}
+	var compHeader string
+	if r.Method == http.MethodPost && isStandardGatewayPath(r.URL.Path) {
+		rewritten, compHeader = g.maybeCompressForTarget(r, r.URL.Path, p.ID(), rec, bypass, rewritten)
+	}
+	if p.MaxBodyBytes() > 0 && int64(len(rewritten)) > p.MaxBodyBytes() {
+		writeGatewayError(w, isAnth, http.StatusRequestEntityTooLarge, "request body exceeds provider limit", "invalid_request_error", "request_too_large")
+		return
+	}
 	forwarded := cloneGatewayRequest(r, r.URL.Path, rewritten, rec)
 	g.recordUsage(rec, bypass, p.ID())
 	w.Header().Set("X-Unified2API-Provider", string(p.ID()))
+	if compHeader != "" {
+		w.Header().Set(CompressionHeaderName, compHeader)
+	}
 	p.GatewayHandler().ServeHTTP(w, forwarded)
 }
 
 func (g *gatewayRouter) forwardWithCrossFailover(w http.ResponseWriter, r *http.Request, rec APIKeyRecord, bypass bool, candidates []Provider, body []byte, isAnth bool) {
-	var valid []Provider
-	for _, p := range candidates {
-		if p.MaxBodyBytes() > 0 && int64(len(body)) > p.MaxBodyBytes() {
-			continue
+	compressible := g.shouldCompressRequest(r, rec, bypass) && isStandardGatewayPath(r.URL.Path)
+	if !compressible {
+		var valid []Provider
+		for _, p := range candidates {
+			if p.MaxBodyBytes() > 0 && int64(len(body)) > p.MaxBodyBytes() {
+				continue
+			}
+			valid = append(valid, p)
 		}
-		valid = append(valid, p)
-	}
-	if len(valid) == 0 {
-		writeGatewayError(w, isAnth, http.StatusRequestEntityTooLarge, "request body exceeds provider limit", "invalid_request_error", "request_too_large")
+		if len(valid) == 0 {
+			writeGatewayError(w, isAnth, http.StatusRequestEntityTooLarge, "request body exceeds provider limit", "invalid_request_error", "request_too_large")
+			return
+		}
+
+		for i, target := range valid {
+			if i == len(valid)-1 {
+				forwarded := cloneGatewayRequest(r, r.URL.Path, body, rec)
+				g.recordUsage(rec, bypass, target.ID())
+				w.Header().Set("X-Unified2API-Provider", string(target.ID()))
+				target.GatewayHandler().ServeHTTP(w, forwarded)
+				return
+			}
+			probe := newFailoverResponseWriter(w, string(target.ID()), "")
+			forwarded := cloneGatewayRequest(r, r.URL.Path, body, rec)
+			target.GatewayHandler().ServeHTTP(probe, forwarded)
+			if probe.committed || probe.statusCode < http.StatusInternalServerError {
+				if !probe.committed {
+					probe.commitPassthrough()
+				}
+				g.recordUsage(rec, bypass, target.ID())
+				return
+			}
+			g.logger.Warn("gateway cross-failover retrying next candidate", "component", "gateway", "failed_provider", target.ID(), "status", probe.statusCode)
+		}
 		return
 	}
 
-	for i, target := range valid {
-		if i == len(valid)-1 {
-			forwarded := cloneGatewayRequest(r, r.URL.Path, body, rec)
+	var lastFailed *failoverResponseWriter
+	for i, target := range candidates {
+		candBody, compHeader := g.maybeCompressForTarget(r, r.URL.Path, target.ID(), rec, bypass, body)
+		if target.MaxBodyBytes() > 0 && int64(len(candBody)) > target.MaxBodyBytes() {
+			continue
+		}
+		if i == len(candidates)-1 {
+			forwarded := cloneGatewayRequest(r, r.URL.Path, candBody, rec)
 			g.recordUsage(rec, bypass, target.ID())
 			w.Header().Set("X-Unified2API-Provider", string(target.ID()))
+			if compHeader != "" {
+				w.Header().Set(CompressionHeaderName, compHeader)
+			} else {
+				w.Header().Del(CompressionHeaderName)
+			}
 			target.GatewayHandler().ServeHTTP(w, forwarded)
 			return
 		}
-		probe := newFailoverResponseWriter(w, string(target.ID()))
-		forwarded := cloneGatewayRequest(r, r.URL.Path, body, rec)
+		probe := newFailoverResponseWriter(w, string(target.ID()), compHeader)
+		forwarded := cloneGatewayRequest(r, r.URL.Path, candBody, rec)
 		target.GatewayHandler().ServeHTTP(probe, forwarded)
 		if probe.committed || probe.statusCode < http.StatusInternalServerError {
 			if !probe.committed {
@@ -620,8 +712,122 @@ func (g *gatewayRouter) forwardWithCrossFailover(w http.ResponseWriter, r *http.
 			g.recordUsage(rec, bypass, target.ID())
 			return
 		}
+		lastFailed = probe
 		g.logger.Warn("gateway cross-failover retrying next candidate", "component", "gateway", "failed_provider", target.ID(), "status", probe.statusCode)
 	}
+	if lastFailed != nil {
+		lastFailed.replaySuppressed(w)
+		return
+	}
+	writeGatewayError(w, isAnth, http.StatusRequestEntityTooLarge, "request body exceeds provider limit", "invalid_request_error", "request_too_large")
+}
+
+func gatewayPathToCompressionProtocol(gatewayPath string) (compression.Protocol, bool) {
+	switch gatewayPath {
+	case "/v1/chat/completions":
+		return compression.ProtocolOpenAIChat, true
+	case "/v1/responses":
+		return compression.ProtocolOpenAIResponses, true
+	case "/v1/messages":
+		return compression.ProtocolAnthropic, true
+	default:
+		return "", false
+	}
+}
+
+func extractRequestMaxTokens(body []byte) int {
+	for _, field := range []string{"max_completion_tokens", "max_tokens", "max_output_tokens"} {
+		if res := gjson.GetBytes(body, field); res.Exists() {
+			if n := res.Int(); n > 0 {
+				return int(n)
+			}
+		}
+	}
+	return 0
+}
+
+func (g *gatewayRouter) compressionEnabled() bool {
+	return g.extras.Compression != nil && g.extras.Compression.IsEnabled()
+}
+
+func (g *gatewayRouter) shouldCompressRequest(r *http.Request, rec APIKeyRecord, bypass bool) bool {
+	if !g.compressionEnabled() {
+		return false
+	}
+	hasExplicitKeyPin := false
+	if rec.Compression != nil {
+		mode := strings.ToLower(strings.TrimSpace(rec.Compression.Mode))
+		if (rec.Compression.Enabled != nil && !*rec.Compression.Enabled) || mode == "off" {
+			return false
+		}
+		if mode == "safe" || mode == "combo" {
+			hasExplicitKeyPin = true
+		}
+	}
+	if !hasExplicitKeyPin && r != nil && strings.EqualFold(strings.TrimSpace(r.Header.Get(CompressionHeaderName)), "off") {
+		if bypass || g.extras.Compression.AllowsHeaderOff() {
+			return false
+		}
+	}
+	return true
+}
+
+func preCompressionReadCap(providerMax int64) int64 {
+	if providerMax <= 0 {
+		return defaultGatewayMaxBodyBytes
+	}
+	if providerMax >= defaultGatewayMaxBodyBytes {
+		return providerMax
+	}
+	capBytes := providerMax * 2
+	if capBytes < 16<<20 {
+		capBytes = 16 << 20
+	}
+	if capBytes > defaultGatewayMaxBodyBytes {
+		capBytes = defaultGatewayMaxBodyBytes
+	}
+	return capBytes
+}
+
+func (g *gatewayRouter) maybeCompressForTarget(
+	r *http.Request,
+	gatewayPath string,
+	targetID ProviderID,
+	rec APIKeyRecord,
+	bypass bool,
+	body []byte,
+) ([]byte, string) {
+	if !g.compressionEnabled() || len(body) == 0 {
+		return body, ""
+	}
+	proto, ok := gatewayPathToCompressionProtocol(gatewayPath)
+	if !ok {
+		return body, ""
+	}
+	model := strings.TrimSpace(gjson.GetBytes(body, "model").String())
+	reqHeader := strings.TrimSpace(r.Header.Get(CompressionHeaderName))
+	sessionID := strings.TrimSpace(r.Header.Get(SessionHeaderName))
+	if sessionID == "" {
+		sessionID = strings.TrimSpace(r.Header.Get("X-Session-Id"))
+	}
+
+	outcome := g.extras.Compression.CompressRequest(r.Context(), compression.RequestInput{
+		Protocol:         proto,
+		Body:             body,
+		ProviderID:       string(targetID),
+		Model:            model,
+		PrincipalID:      rec.ID,
+		SessionID:        sessionID,
+		KeyOverride:      rec.Compression,
+		RequestHeader:    reqHeader,
+		ForceLiveZone:    targetID == "gemini",
+		IsPlayground:     bypass,
+		RequestMaxTokens: extractRequestMaxTokens(body),
+	})
+	if len(outcome.Body) == 0 {
+		return body, outcome.HeaderValue
+	}
+	return outcome.Body, outcome.HeaderValue
 }
 
 func (g *gatewayRouter) routingConfig() RoutingConfig {
@@ -909,6 +1115,11 @@ func cloneGatewayRequest(r *http.Request, path string, body []byte, rec APIKeyRe
 	r2.URL.RawPath = ""
 	r2.Body = io.NopCloser(bytes.NewReader(body))
 	r2.ContentLength = int64(len(body))
+	r2.TransferEncoding = nil
+	r2.Header.Del("Content-Length")
+	r2.Header.Del("Transfer-Encoding")
+	r2.Header.Del(CompressionHeaderName)
+	r2.Header.Del(SessionHeaderName)
 	r2.GetBody = func() (io.ReadCloser, error) {
 		return io.NopCloser(bytes.NewReader(body)), nil
 	}
@@ -1035,20 +1246,23 @@ func (w *sseNoBufferWriter) Flush() {
 // failoverResponseWriter buffers 5xx headers/body before any non-error bytes commit so
 // cross_failover can retry the next provider cleanly without corrupting partial streams.
 type failoverResponseWriter struct {
-	target     http.ResponseWriter
-	providerID string
-	header     http.Header
-	statusCode int
-	committed  bool
-	suppressed bool
+	target            http.ResponseWriter
+	providerID        string
+	compressionHeader string
+	header            http.Header
+	statusCode        int
+	committed         bool
+	suppressed        bool
+	suppressedBody    bytes.Buffer
 }
 
-func newFailoverResponseWriter(w http.ResponseWriter, providerID string) *failoverResponseWriter {
+func newFailoverResponseWriter(w http.ResponseWriter, providerID, compressionHeader string) *failoverResponseWriter {
 	return &failoverResponseWriter{
-		target:     w,
-		providerID: providerID,
-		header:     make(http.Header),
-		statusCode: http.StatusOK,
+		target:            w,
+		providerID:        providerID,
+		compressionHeader: compressionHeader,
+		header:            make(http.Header),
+		statusCode:        http.StatusOK,
 	}
 }
 
@@ -1073,6 +1287,13 @@ func (f *failoverResponseWriter) WriteHeader(code int) {
 
 func (f *failoverResponseWriter) Write(p []byte) (int, error) {
 	if f.suppressed {
+		if rem := maxFailoverErrorReplayBytes - f.suppressedBody.Len(); rem > 0 {
+			if len(p) > rem {
+				_, _ = f.suppressedBody.Write(p[:rem])
+			} else {
+				_, _ = f.suppressedBody.Write(p)
+			}
+		}
 		return len(p), nil
 	}
 	if !f.committed {
@@ -1113,5 +1334,26 @@ func (f *failoverResponseWriter) commitHeader(code int) {
 		dst[k] = slices.Clone(vals)
 	}
 	dst.Set("X-Unified2API-Provider", f.providerID)
+	if f.compressionHeader != "" {
+		dst.Set(CompressionHeaderName, f.compressionHeader)
+	} else {
+		dst.Del(CompressionHeaderName)
+	}
 	f.target.WriteHeader(code)
+}
+
+func (f *failoverResponseWriter) replaySuppressed(w http.ResponseWriter) {
+	dst := w.Header()
+	for k, vals := range f.header {
+		if strings.EqualFold(k, CompressionHeaderName) || strings.EqualFold(k, "Content-Length") {
+			continue
+		}
+		dst[k] = slices.Clone(vals)
+	}
+	dst.Set("X-Unified2API-Provider", f.providerID)
+	dst.Del(CompressionHeaderName)
+	w.WriteHeader(f.statusCode)
+	if f.suppressedBody.Len() > 0 {
+		_, _ = w.Write(f.suppressedBody.Bytes())
+	}
 }

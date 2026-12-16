@@ -18,28 +18,30 @@ import (
 )
 
 const (
-	playgroundRateWindow         = 1 * time.Minute
-	playgroundMaxRequests        = 12
-	maxPlaygroundPeers           = 4096
-	maxPlaygroundBodyBytes       = 12 << 20
-	maxPlaygroundMemoryBodyBytes = 12 << 20
-	maxStreamErrorBytes          = 1 << 20
-	playgroundExecuteTimeout     = 120 * time.Second
+	playgroundRateWindow              = 1 * time.Minute
+	playgroundMaxRequests             = 12
+	maxPlaygroundPeers                = 4096
+	maxPlaygroundBodyBytes            = 12 << 20
+	maxPlaygroundMemoryBodyBytes      = 12 << 20
+	maxStreamErrorBytes               = 1 << 20
+	maxPlaygroundCompressionModeBytes = 128
+	playgroundExecuteTimeout          = 120 * time.Second
 )
 
 var errPlaygroundResponseTooLarge = errors.New("playground response exceeded maximum buffer size")
 
 type PlaygroundRequest struct {
-	Provider    string   `json:"provider"`
-	AccountID   string   `json:"account_id,omitempty"`
-	Endpoint    string   `json:"endpoint"`
-	Model       string   `json:"model"`
-	System      string   `json:"system"`
-	Prompt      string   `json:"prompt"`
-	Messages    []any    `json:"messages,omitempty"`
-	Temperature *float64 `json:"temperature"`
-	MaxTokens   int      `json:"max_tokens"`
-	Stream      bool     `json:"stream"`
+	Provider        string   `json:"provider"`
+	AccountID       string   `json:"account_id,omitempty"`
+	Endpoint        string   `json:"endpoint"`
+	Model           string   `json:"model"`
+	System          string   `json:"system"`
+	Prompt          string   `json:"prompt"`
+	Messages        []any    `json:"messages,omitempty"`
+	Temperature     *float64 `json:"temperature"`
+	MaxTokens       int      `json:"max_tokens"`
+	Stream          bool     `json:"stream"`
+	CompressionMode string   `json:"compression_mode,omitempty"`
 }
 
 type PlaygroundResponse struct {
@@ -48,6 +50,7 @@ type PlaygroundResponse struct {
 	DurationMS     int64                 `json:"duration_ms"`
 	RoutedProvider string                `json:"routed_provider"`
 	RequestID      string                `json:"request_id,omitempty"`
+	Compression    string                `json:"compression,omitempty"`
 	ToolCalls      []PlaygroundToolTrace `json:"tool_calls,omitempty"`
 	Response       any                   `json:"response"`
 }
@@ -157,18 +160,24 @@ func (p *PlaygroundHandler) HandleInference(w http.ResponseWriter, r *http.Reque
 		defer cancel()
 	}
 
-	endpoint := normalizePlaygroundEndpoint(input.Endpoint)
-	if input.Stream {
-		p.serveStreamingPlayground(ctx, w, provider, endpoint, targetPath, payloadMap, upstreamBody)
+	compressionMode := strings.TrimSpace(input.CompressionMode)
+	if len(compressionMode) > maxPlaygroundCompressionModeBytes || hasASCIIControlChar(compressionMode) {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Invalid compression_mode value.")
 		return
 	}
-	p.serveNonStreamPlayground(ctx, w, provider, endpoint, targetPath, payloadMap, upstreamBody)
+
+	endpoint := normalizePlaygroundEndpoint(input.Endpoint)
+	if input.Stream {
+		p.serveStreamingPlayground(ctx, w, provider, endpoint, targetPath, compressionMode, payloadMap, upstreamBody)
+		return
+	}
+	p.serveNonStreamPlayground(ctx, w, provider, endpoint, targetPath, compressionMode, payloadMap, upstreamBody)
 }
 
 func (p *PlaygroundHandler) serveStreamingPlayground(
 	ctx context.Context,
 	w http.ResponseWriter,
-	provider, endpoint, targetPath string,
+	provider, endpoint, targetPath, compressionMode string,
 	payloadMap map[string]any,
 	upstreamBody []byte,
 ) {
@@ -185,6 +194,9 @@ func (p *PlaygroundHandler) serveStreamingPlayground(
 		}
 		outReq.Header.Set("Content-Type", "application/json")
 		outReq.Header.Set("Accept", "text/event-stream")
+		if compressionMode != "" {
+			outReq.Header.Set(CompressionHeaderName, compressionMode)
+		}
 
 		relay := newPlaygroundSSERelay(w, endpoint, provider, round > 0)
 		p.gateway.ServeHTTP(relay, outReq)
@@ -200,6 +212,9 @@ func (p *PlaygroundHandler) serveStreamingPlayground(
 			}
 			if reqID := strings.TrimSpace(relay.header.Get("X-Request-Id")); reqID != "" {
 				w.Header().Set("X-Request-Id", reqID)
+			}
+			if comp := strings.TrimSpace(relay.header.Get(CompressionHeaderName)); comp != "" {
+				w.Header().Set(CompressionHeaderName, comp)
 			}
 			code, message := extractPlaygroundStreamError(relay.status, relay.errBuf.Bytes())
 			writeAuthError(w, relay.status, code, message)
@@ -250,7 +265,7 @@ func (p *PlaygroundHandler) serveStreamingPlayground(
 func (p *PlaygroundHandler) serveNonStreamPlayground(
 	ctx context.Context,
 	w http.ResponseWriter,
-	provider, endpoint, targetPath string,
+	provider, endpoint, targetPath, compressionMode string,
 	payloadMap map[string]any,
 	upstreamBody []byte,
 ) {
@@ -259,6 +274,7 @@ func (p *PlaygroundHandler) serveNonStreamPlayground(
 	var capture *memoryWriter
 	var rawResp []byte
 	var toolTrace []PlaygroundToolTrace
+	var compressionHeader string
 
 	for round := 0; round <= maxPlaygroundToolRounds; round++ {
 		outReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetPath, bytes.NewReader(bodyBytes))
@@ -268,9 +284,15 @@ func (p *PlaygroundHandler) serveNonStreamPlayground(
 		}
 		outReq.Header.Set("Content-Type", "application/json")
 		outReq.Header.Set("Accept", "application/json")
+		if compressionMode != "" {
+			outReq.Header.Set(CompressionHeaderName, compressionMode)
+		}
 
 		capture = newMemoryWriter()
 		p.gateway.ServeHTTP(capture, outReq)
+		if comp := strings.TrimSpace(capture.header.Get(CompressionHeaderName)); comp != "" {
+			compressionHeader = comp
+		}
 		if capture.overflowed {
 			capture.status = http.StatusBadGateway
 			rawResp = []byte(`{"error":{"code":"response_too_large","message":"Upstream response exceeded maximum buffer size."}}`)
@@ -325,6 +347,7 @@ func (p *PlaygroundHandler) serveNonStreamPlayground(
 		DurationMS:     elapsedMS,
 		RoutedProvider: routed,
 		RequestID:      requestID,
+		Compression:    compressionHeader,
 		ToolCalls:      toolTrace,
 		Response:       responsePayload,
 	})
@@ -615,6 +638,15 @@ func extractMessageText(content any) string {
 	default:
 		return ""
 	}
+}
+
+func hasASCIIControlChar(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] < 0x20 || s[i] == 0x7f {
+			return true
+		}
+	}
+	return false
 }
 
 func stringField(m map[string]any, key string) string {

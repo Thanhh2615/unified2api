@@ -38,6 +38,8 @@
       "order": ["gemini", "brave", "exa", "tavily"],
       "timeout_sec": 20
     },
+    // Optional context compression pipeline (disabled by default; configure via Admin WebUI).
+    // "compression": { "enabled": false },
     "auth": {
       "username": "admin",
       "password": "change-this-admin-password",

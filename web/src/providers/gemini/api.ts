@@ -179,6 +179,21 @@ export async function resetGeminiProxy(id: number): Promise<{ ok: boolean }> {
   return apiRequest<{ ok: boolean }>(`${BASE}/proxies/${id}/reset`, jsonInit("POST"));
 }
 
+export async function probeGeminiProxies(ids?: readonly number[]): Promise<GeminiProxyListResponse> {
+  return apiRequest<GeminiProxyListResponse>(
+    `${BASE}/proxies/probe`,
+    jsonInit("POST", ids && ids.length > 0 ? { ids } : {}),
+  );
+}
+
+export async function trashGeminiProxy(id: number): Promise<{ trashed: boolean }> {
+  return apiRequest<{ trashed: boolean }>(`${BASE}/proxies/${id}/trash`, jsonInit("POST"));
+}
+
+export async function restoreGeminiProxy(id: number): Promise<{ trashed: boolean }> {
+  return apiRequest<{ trashed: boolean }>(`${BASE}/proxies/${id}/restore`, jsonInit("POST"));
+}
+
 export async function getGeminiUsage(): Promise<GeminiUsageResponse> {
   return apiRequest<GeminiUsageResponse>(`${BASE}/usage`);
 }

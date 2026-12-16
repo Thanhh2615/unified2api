@@ -1,6 +1,7 @@
 import type { StatusTone } from "../../components/StatusIndicator";
 import type { SegmentedTone } from "../../components/SegmentedMeter";
 import { formatProxyDisplay } from "../../lib/format";
+import { formatProxyIntelCompact } from "../../lib/proxyIntel";
 import type { SharedProxyProfile } from "../_shared/freekit/types";
 import type {
   CodeBuddyAccount,
@@ -83,21 +84,38 @@ export function formatCodeBuddyRegionLabel(region: string | undefined): string {
 }
 
 export function formatCodeBuddyProxyOption(
-  proxy: Pick<SharedProxyProfile, "id" | "url" | "masked_url" | "type">,
+  proxy: Pick<
+    SharedProxyProfile,
+    | "id"
+    | "url"
+    | "masked_url"
+    | "type"
+    | "country_code"
+    | "ip_version"
+    | "clean_score"
+    | "clean_level"
+    | "ip_type"
+    | "latency_ms"
+    | "isp"
+    | "org"
+  >,
+  lang = "vi",
 ): string {
   const suffix = proxy.type ? ` (${proxy.type})` : "";
+  const intelMeta = formatProxyIntelCompact(proxy, lang);
+  const metaSuffix = intelMeta ? ` · ${intelMeta}` : "";
   try {
     let raw = (proxy.masked_url || proxy.url).trim();
     if (raw.toLowerCase().startsWith("pool+")) raw = raw.slice(5).trim();
     if (raw.toLowerCase().endsWith("#pool")) raw = raw.slice(0, -5).trim();
     const url = new URL(formatProxyDisplay(raw));
     if (!["http:", "https:", "socks:", "socks5:", "socks5h:"].includes(url.protocol) || !url.host) {
-      return `${proxy.id}${suffix}`;
+      return `${proxy.id}${suffix}${metaSuffix}`;
     }
     // Use only the authority's host/port, never user info, path, or query.
-    return `${url.protocol}//${url.host}${suffix}`;
+    return `${url.protocol}//${url.host}${suffix}${metaSuffix}`;
   } catch {
-    return `${proxy.id}${suffix}`;
+    return `${proxy.id}${suffix}${metaSuffix}`;
   }
 }
 

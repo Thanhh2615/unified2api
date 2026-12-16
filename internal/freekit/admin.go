@@ -1048,9 +1048,11 @@ func (rt *Runtime) handleAdminKeyReveal(deps hub.AdminDeps) http.HandlerFunc {
 		if !decodeStrictAdminBody(w, r, 64<<10, &body) {
 			return
 		}
-		if len(body.Password) > 4096 || deps.VerifyPassword == nil || !deps.VerifyPassword(body.Password) {
-			writeJSONError(w, http.StatusForbidden, "verification_failed", "invalid admin password")
-			return
+		if deps.ShouldRequireRevealReauth() {
+			if len(body.Password) > 4096 || deps.VerifyPassword == nil || !deps.VerifyPassword(body.Password) {
+				writeJSONError(w, http.StatusForbidden, "verification_failed", "invalid admin password")
+				return
+			}
 		}
 		keyID := strings.TrimSpace(r.PathValue("keyID"))
 		cfg := rt.Config()
@@ -1078,9 +1080,11 @@ func (rt *Runtime) handleAdminKeysExport(deps hub.AdminDeps) http.HandlerFunc {
 		if !decodeStrictAdminBody(w, r, 256<<10, &body) {
 			return
 		}
-		if len(body.Password) > 4096 || deps.VerifyPassword == nil || !deps.VerifyPassword(body.Password) {
-			writeJSONError(w, http.StatusForbidden, "verification_failed", "invalid admin password")
-			return
+		if deps.ShouldRequireRevealReauth() {
+			if len(body.Password) > 4096 || deps.VerifyPassword == nil || !deps.VerifyPassword(body.Password) {
+				writeJSONError(w, http.StatusForbidden, "verification_failed", "invalid admin password")
+				return
+			}
 		}
 		cfg := rt.Config()
 		filter := make(map[string]struct{}, len(body.IDs))

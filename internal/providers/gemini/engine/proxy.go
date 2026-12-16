@@ -9,25 +9,47 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"unified2api/internal/proxyintel"
 )
 
 type Proxy struct {
-	ID        int64  `json:"id"`
-	Name      string `json:"name"`
-	URL       string `json:"url"`
-	Enabled   bool   `json:"enabled"`
-	Weight    int    `json:"weight"`
-	FailCount int    `json:"fail_count"`
-	LastUsed  int64  `json:"last_used"`
-	LastError string `json:"last_error"`
-	CreatedAt int64  `json:"created_at"`
+	ID        int64             `json:"id"`
+	Name      string            `json:"name"`
+	URL       string            `json:"url"`
+	Enabled   bool              `json:"enabled"`
+	Weight    int               `json:"weight"`
+	FailCount int               `json:"fail_count"`
+	LastUsed  int64             `json:"last_used"`
+	LastError string            `json:"last_error"`
+	CreatedAt int64             `json:"created_at"`
+	Trashed   bool              `json:"trashed"`
+	Intel     *proxyintel.Intel `json:"intel,omitempty"`
 }
 
 var (
-	proxyMu     sync.RWMutex
-	proxyCache  []Proxy
-	proxyCursor uint64
+	proxyMu         sync.RWMutex
+	proxyCache      []Proxy
+	proxyCursor     uint64
+	proxyIntelStore atomic.Pointer[proxyintel.Store]
 )
+
+// SetProxyIntelStore attaches the shared proxy intelligence store for Gemini proxy views and probes.
+func SetProxyIntelStore(store *proxyintel.Store) {
+	proxyIntelStore.Store(store)
+}
+
+func lookupGeminiProxyIntel(rawURL string) *proxyintel.Intel {
+	store := proxyIntelStore.Load()
+	if store == nil || strings.TrimSpace(rawURL) == "" {
+		return nil
+	}
+	in, ok := store.Lookup(rawURL)
+	if !ok {
+		return nil
+	}
+	return &in
+}
 
 // loadProxies 从 DB 刷新内存里的代理列表。
 //
@@ -41,7 +63,7 @@ var (
 // UPDATE 期间 rows.Next() 完全可能返回 SQLITE_BUSY，所以"偶发"就是这么来的。
 func loadProxies() {
 	rows, err := getDB().Query(`SELECT id, name, url, enabled, weight, fail_count,
-        COALESCE(last_used,0), COALESCE(last_error,''), created_at FROM proxies ORDER BY id`)
+        COALESCE(last_used,0), COALESCE(last_error,''), created_at, COALESCE(trashed,0) FROM proxies ORDER BY id`)
 	if err != nil {
 		logf("[proxy] failed loading proxy pool; keeping previous pool: %v", err)
 		return
@@ -50,13 +72,14 @@ func loadProxies() {
 	var list []Proxy
 	for rows.Next() {
 		var p Proxy
-		var enabled int
+		var enabled, trashed int
 		if err := rows.Scan(&p.ID, &p.Name, &p.URL, &enabled, &p.Weight, &p.FailCount,
-			&p.LastUsed, &p.LastError, &p.CreatedAt); err != nil {
+			&p.LastUsed, &p.LastError, &p.CreatedAt, &trashed); err != nil {
 			logf("[proxy] failed scanning proxy row; keeping previous pool: %v", err)
 			return
 		}
 		p.Enabled = enabled == 1
+		p.Trashed = trashed == 1
 		list = append(list, p)
 	}
 	if err := rows.Err(); err != nil {
@@ -80,7 +103,7 @@ const proxyFailThreshold = 5
 //
 // cooldownMin<=0 表示关掉冷却，退回"熔断即永久除名"的旧行为。
 func proxyUsable(p Proxy, now int64, cooldownMin int) bool {
-	if !p.Enabled {
+	if !p.Enabled || p.Trashed {
 		return false
 	}
 	if p.FailCount < proxyFailThreshold {
@@ -371,7 +394,7 @@ func hasEnabledProxies() bool {
 	proxyMu.RLock()
 	defer proxyMu.RUnlock()
 	for _, p := range proxyCache {
-		if p.Enabled {
+		if p.Enabled && !p.Trashed {
 			return true
 		}
 	}
@@ -500,6 +523,20 @@ func proxyResetFailures(id int64) error {
 	return err
 }
 
+func proxySetTrashed(id int64, trashed bool) error {
+	trashedVal := 0
+	enabledVal := 1
+	if trashed {
+		trashedVal = 1
+		enabledVal = 0
+	}
+	_, err := getDB().Exec(`UPDATE proxies SET trashed=?, enabled=? WHERE id=?`, trashedVal, enabledVal, id)
+	if err == nil {
+		loadProxies()
+	}
+	return err
+}
+
 func listProxies() []Proxy {
 	proxyMu.RLock()
 	defer proxyMu.RUnlock()
@@ -553,7 +590,7 @@ func pickBoundProxy(id int64) (p Proxy, ok bool, reason string, bound bool) {
 		}
 	}
 	proxyMu.RUnlock()
-	if found == nil || !found.Enabled {
+	if found == nil || !found.Enabled || found.Trashed {
 		return Proxy{}, false, "", false
 	}
 	if !proxyUsable(*found, time.Now().Unix(), rtCfg().ProxyCooldownMin) {
@@ -569,7 +606,7 @@ func proxyExists(id int64) bool {
 	proxyMu.RLock()
 	defer proxyMu.RUnlock()
 	for _, p := range proxyCache {
-		if p.ID == id {
+		if p.ID == id && !p.Trashed {
 			return true
 		}
 	}
@@ -585,7 +622,7 @@ func strictBoundElsewhere(a *CookieAccount, proxyID int64) bool {
 	defer proxyMu.RUnlock()
 	for _, p := range proxyCache {
 		if p.ID == a.ProxyID {
-			return p.Enabled
+			return p.Enabled && !p.Trashed
 		}
 	}
 	return false
@@ -607,7 +644,7 @@ func proxyUsableByID(id int64) bool {
 	return false
 }
 
-// proxyURLByID 按 id 取代理 URL，找不到返回空串（直连）。
+// proxyURLByID returns the proxy URL for id, or an empty string (direct) if not found or trashed.
 func proxyURLByID(id int64) string {
 	if id <= 0 {
 		return ""
@@ -615,7 +652,7 @@ func proxyURLByID(id int64) string {
 	proxyMu.RLock()
 	defer proxyMu.RUnlock()
 	for _, p := range proxyCache {
-		if p.ID == id {
+		if p.ID == id && !p.Trashed {
 			return p.URL
 		}
 	}
@@ -657,6 +694,9 @@ func ensureProxyByURL(name, rawURL string, enabled bool) (int64, error) {
 	proxyMu.RUnlock()
 
 	if existing != nil {
+		if existing.Trashed {
+			return 0, errors.New("proxy is in Gemini trash; restore it before assigning")
+		}
 		if enabled && !existing.Enabled {
 			en := true
 			if err := proxyUpdate(existing.ID, "", "", &en, nil); err != nil {
@@ -668,8 +708,11 @@ func ensureProxyByURL(name, rawURL string, enabled bool) (int64, error) {
 
 	// Fallback check against SQLite in case proxyCache is stale.
 	var dbID int64
-	var dbEnabled int
-	if err := getDB().QueryRow(`SELECT id, enabled FROM proxies WHERE url=? ORDER BY id LIMIT 1`, cleanURL).Scan(&dbID, &dbEnabled); err == nil && dbID > 0 {
+	var dbEnabled, dbTrashed int
+	if err := getDB().QueryRow(`SELECT id, enabled, trashed FROM proxies WHERE url=? ORDER BY id LIMIT 1`, cleanURL).Scan(&dbID, &dbEnabled, &dbTrashed); err == nil && dbID > 0 {
+		if dbTrashed != 0 {
+			return 0, errors.New("proxy is in Gemini trash; restore it before assigning")
+		}
 		if enabled && dbEnabled == 0 {
 			en := true
 			if err := proxyUpdate(dbID, "", "", &en, nil); err != nil {

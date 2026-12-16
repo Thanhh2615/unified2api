@@ -38,6 +38,7 @@ import {
   normalizeProxyMatchUrl,
 } from "../../../lib/format";
 import { isFreeMirrorProviderId, isWebMirrorProviderId } from "../../../lib/routing";
+import { isReauthRequiredError, useSecurityPolicy } from "../../../lib/securityPolicy";
 import { claudeApi } from "../../claude/api";
 import { formatClaudePlan } from "../../claude/helpers";
 import type { ClaudeAccount } from "../../claude/types";
@@ -285,6 +286,7 @@ export function UnifiedKeysPage({
 }) {
   const { t, locale } = useFreeKitI18n();
   const { pushToast } = useToast();
+  const { requireReauthForReveal, setRequireReauthForReveal } = useSecurityPolicy();
 
   const [activeProvider, setActiveProvider] = useActiveFreeProvider(initialProvider);
   const [tabSelection, setTabSelection] = useState<ProviderTabSelection>(() =>
@@ -943,6 +945,7 @@ export function UnifiedKeysPage({
   };
 
   const handleExportSubmit = async (password: string) => {
+    const usedBypass = password === "" && !requireReauthForReveal;
     setExporting(true);
     try {
       if (tabSelection === "chatgpt") {
@@ -1014,10 +1017,23 @@ export function UnifiedKeysPage({
         ok ? "ok" : "bad",
       );
     } catch (err) {
+      if (usedBypass && isReauthRequiredError(err)) {
+        setRequireReauthForReveal(true);
+        setExportOpen(true);
+      }
       pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
     } finally {
       setExporting(false);
     }
+  };
+
+  const handleRequestExport = () => {
+    if (exporting) return;
+    if (!requireReauthForReveal) {
+      void handleExportSubmit("");
+      return;
+    }
+    setExportOpen(true);
   };
 
   const handleSavePatch = async (
@@ -1041,37 +1057,55 @@ export function UnifiedKeysPage({
     }
   };
 
-  const handleRevealSubmit = async (password: string) => {
-    if (!revealTarget) return;
+  const executeRevealSecret = async (target: UnifiedKeyItem, password: string) => {
+    const usedBypass = password === "" && !requireReauthForReveal;
     setRevealing(true);
     try {
-      if (revealTarget.providerId === "codebuddy") {
-        const res = await codebuddyApi.revealAccountSecret(revealTarget.id, password);
+      if (target.providerId === "codebuddy") {
+        const res = await codebuddyApi.revealAccountSecret(target.id, password);
         const secret = res.api_key || res.access_token || res.refresh_token || "";
         setRevealTarget(null);
-        setRevealedSecret({ label: revealTarget.name, secret });
+        setRevealedSecret({ label: target.name, secret });
         return;
       }
-      if (revealTarget.providerId === "chatgpt") {
-        const res = await chatgptApi.revealAccountSecret(revealTarget.id, password);
+      if (target.providerId === "chatgpt") {
+        const res = await chatgptApi.revealAccountSecret(target.id, password);
         const secret = res.access_token || res.refresh_token || "";
         setRevealTarget(null);
-        setRevealedSecret({ label: revealTarget.name, secret });
+        setRevealedSecret({ label: target.name, secret });
         return;
       }
-      if (!isFreeProviderId(revealTarget.providerId)) return;
-      const res = await createFreeKitApi(revealTarget.providerId).revealKey(
-        revealTarget.id,
+      if (!isFreeProviderId(target.providerId)) return;
+      const res = await createFreeKitApi(target.providerId).revealKey(
+        target.id,
         password,
       );
       const secret = res.api_key ?? res.key ?? res.secret ?? "";
       setRevealTarget(null);
-      setRevealedSecret({ label: revealTarget.name, secret });
+      setRevealedSecret({ label: target.name, secret });
     } catch (err) {
+      if (usedBypass && isReauthRequiredError(err)) {
+        setRequireReauthForReveal(true);
+        setRevealTarget(target);
+      }
       pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
     } finally {
       setRevealing(false);
     }
+  };
+
+  const handleRequestRevealSecret = (item: UnifiedKeyItem) => {
+    if (revealing) return;
+    if (!requireReauthForReveal) {
+      void executeRevealSecret(item, "");
+      return;
+    }
+    setRevealTarget(item);
+  };
+
+  const handleRevealSubmit = async (password: string) => {
+    if (!revealTarget) return;
+    await executeRevealSecret(revealTarget, password);
   };
 
   const handleTestKey = async (item: UnifiedKeyItem) => {
@@ -1723,8 +1757,8 @@ export function UnifiedKeysPage({
                 {tabSelection !== "gemini" && (
                   <button
                     type="button"
-                    disabled={filteredItems.length === 0}
-                    onClick={() => setExportOpen(true)}
+                    disabled={filteredItems.length === 0 || exporting}
+                    onClick={handleRequestExport}
                     className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
                   >
                     <Download className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
@@ -2141,7 +2175,7 @@ export function UnifiedKeysPage({
               onSaveGemini={handleSaveGemini}
               onCheckGemini={handleCheckGemini}
               onRotateGemini={handleRotateGemini}
-              onRevealSecret={(item) => setRevealTarget(item)}
+              onRevealSecret={handleRequestRevealSecret}
               onTestKey={handleTestKey}
               onClearCooldown={handleClearCooldown}
               onDeleteKey={(item) => setDeleteTarget(item)}
@@ -2292,7 +2326,7 @@ export function UnifiedKeysPage({
         initialMode={bulkAssignModal.initialMode}
         accounts={assignableAccounts}
         initialSelectedAccountKeys={checkedAccountKeys}
-        geminiPoolHasProxies={geminiProxies.length > 0}
+        geminiPoolHasProxies={geminiProxies.some((p) => !p.trashed)}
         onClose={() => setBulkAssignModal((prev) => ({ ...prev, open: false }))}
         onAssigned={async (resp) => {
           setProxies(resp.proxies);

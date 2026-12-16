@@ -14,6 +14,7 @@ import (
 
 	"unified2api/internal/hub"
 	"unified2api/internal/providers/gemini/engine"
+	"unified2api/internal/proxyintel"
 )
 
 const (
@@ -74,6 +75,14 @@ func NewProvider(store *hub.ConfigStore, onSecretsChanged func()) (*Provider, er
 	p.gateway = p.gatewayHandler()
 	p.admin = p.buildAdminHandler()
 	return p, nil
+}
+
+// SetProxyIntelStore wires the shared proxy intelligence store into Gemini's embedded engine.
+func (p *Provider) SetProxyIntelStore(store *proxyintel.Store) {
+	if p == nil {
+		return
+	}
+	engine.SetProxyIntelStore(store)
 }
 
 func (p *Provider) ID() hub.ProviderID { return providerID }

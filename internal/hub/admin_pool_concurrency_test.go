@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -285,5 +286,79 @@ func TestHubPoolSyncToOpenCodeSerializedWithConcurrentProviderConfigWrite(t *tes
 	case <-putEnteredHandler:
 	default:
 		t.Fatal("PUT /api/providers/opencode/config did not run after sync/to-opencode released lock")
+	}
+}
+
+type blockingProbePoolBackend struct {
+	*stubPoolBackend
+	entered chan struct{}
+	release chan struct{}
+}
+
+func (b *blockingProbePoolBackend) ProbeProxies(_ context.Context, _ []string) ([]PoolProxyView, error) {
+	b.entered <- struct{}{}
+	<-b.release
+	return []PoolProxyView{}, nil
+}
+
+func TestHubPoolProbeConcurrencyCapReturns429(t *testing.T) {
+	store, err := SaveInitialConfig(filepath.Join(t.TempDir(), "config.json"), RootConfig{
+		Hub: HubConfig{
+			Auth: AuthConfig{Username: "admin", Password: "correct-horse-battery"},
+		},
+	}, security.NewRedactor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := &blockingProbePoolBackend{
+		stubPoolBackend: &stubPoolBackend{},
+		entered:         make(chan struct{}, 4),
+		release:         make(chan struct{}),
+	}
+	srv, err := NewAdminServer(AdminServerOptions{
+		Store:    store,
+		Registry: NewRegistry(),
+		Auth:     NewAuthManager(store, nil),
+		Keys:     NewKeyStore(store),
+		Pool:     pool,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	cookie, csrf := loginPoolTestAdmin(t, h)
+
+	doProbe := func() *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/probe", strings.NewReader(`{}`))
+		req.AddCookie(cookie)
+		req.Header.Set("X-CSRF-Token", csrf)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	done := make(chan *httptest.ResponseRecorder, 2)
+	for i := 0; i < 2; i++ {
+		go func() { done <- doProbe() }()
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-pool.entered:
+		case <-time.After(3 * time.Second):
+			t.Fatal("in-flight probes did not enter backend")
+		}
+	}
+
+	// 3rd concurrent batch probe MUST be rejected immediately with 429.
+	third := doProbe()
+	if third.Code != http.StatusTooManyRequests {
+		close(pool.release)
+		t.Fatalf("3rd concurrent pool probe = %d, want 429: %s", third.Code, third.Body.String())
+	}
+	close(pool.release)
+	for i := 0; i < 2; i++ {
+		if rec := <-done; rec.Code != http.StatusOK {
+			t.Fatalf("in-flight probe %d = %d, want 200", i+1, rec.Code)
+		}
 	}
 }

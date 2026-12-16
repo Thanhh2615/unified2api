@@ -23,6 +23,7 @@ import {
 import type { ClaudeAccount } from "../types";
 import { formatClaudeQuotaWindow } from "../../_shared/freekit/overviewMetrics";
 import { useI18n } from "../../../i18n";
+import { isReauthRequiredError, useSecurityPolicy } from "../../../lib/securityPolicy";
 import { useNowMs } from "../../../lib/useNowMs";
 import {
   copyText,
@@ -133,6 +134,7 @@ function UsageCell({
 export function ClaudeAccountsPage() {
   const { t, locale } = useI18n();
   const { pushToast } = useToast();
+  const { requireReauthForReveal, setRequireReauthForReveal } = useSecurityPolicy();
   const [accounts, setAccounts] = useState<ClaudeAccount[]>([]);
   const [statusFilter, setStatusFilter] = useState<StatusFilter>("all");
   const [search, setSearch] = useState("");
@@ -310,20 +312,17 @@ export function ClaudeAccountsPage() {
     );
   };
 
-  const handleRequestSessionExport = (format: "session_keys" | "email_session") => {
-    setCopyOpen(false);
-    if (copyTargets.length === 0) return;
-    setPendingExport({ format, emails: copyTargets.map((a) => a.email) });
-  };
-
-  const handleExportSubmit = async (password: string) => {
-    if (!pendingExport) return;
+  const executeSessionExport = async (
+    target: { format: "session_keys" | "email_session"; emails: string[] },
+    password: string,
+  ) => {
+    const usedBypass = password === "" && !requireReauthForReveal;
     setExportingSecrets(true);
     try {
-      const res = await claudeApi.exportAccounts(password, pendingExport.emails);
+      const res = await claudeApi.exportAccounts(password, target.emails);
       const { text, count, skipped } = formatClaudeAccountsCopy(
         res.accounts ?? [],
-        pendingExport.format,
+        target.format,
       );
       setPendingExport(null);
       if (count === 0) {
@@ -342,10 +341,30 @@ export function ClaudeAccountsPage() {
         "ok",
       );
     } catch (err) {
+      if (usedBypass && isReauthRequiredError(err)) {
+        setRequireReauthForReveal(true);
+        setPendingExport(target);
+      }
       pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
     } finally {
       setExportingSecrets(false);
     }
+  };
+
+  const handleRequestSessionExport = (format: "session_keys" | "email_session") => {
+    setCopyOpen(false);
+    if (exportingSecrets || copyTargets.length === 0) return;
+    const target = { format, emails: copyTargets.map((a) => a.email) };
+    if (!requireReauthForReveal) {
+      void executeSessionExport(target, "");
+      return;
+    }
+    setPendingExport(target);
+  };
+
+  const handleExportSubmit = async (password: string) => {
+    if (!pendingExport) return;
+    await executeSessionExport(pendingExport, password);
   };
 
   const handleRefreshOne = async (email: string) => {
@@ -749,10 +768,15 @@ export function ClaudeAccountsPage() {
 
                 <button
                   type="button"
+                  disabled={exportingSecrets}
                   onClick={() => handleRequestSessionExport("session_keys")}
-                  className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2 py-1.5 text-left text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                  className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2 py-1.5 text-left text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
                 >
-                  <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" strokeWidth={1.5} />
+                  {requireReauthForReveal ? (
+                    <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" strokeWidth={1.5} />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" strokeWidth={1.5} />
+                  )}
                   <span className="truncate">
                     {t("claude.accounts.copySessionKeys", copyTargets.length)}
                   </span>
@@ -760,10 +784,15 @@ export function ClaudeAccountsPage() {
 
                 <button
                   type="button"
+                  disabled={exportingSecrets}
                   onClick={() => handleRequestSessionExport("email_session")}
-                  className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2 py-1.5 text-left text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                  className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2 py-1.5 text-left text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
                 >
-                  <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" strokeWidth={1.5} />
+                  {requireReauthForReveal ? (
+                    <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" strokeWidth={1.5} />
+                  ) : (
+                    <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" strokeWidth={1.5} />
+                  )}
                   <span className="truncate">
                     {t("claude.accounts.copyEmailSession", copyTargets.length)}
                   </span>

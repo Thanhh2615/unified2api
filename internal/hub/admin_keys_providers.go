@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"unified2api/internal/buildinfo"
+	"unified2api/internal/compression"
 )
 
 func (s *AdminServer) handleListKeys(w http.ResponseWriter, _ *http.Request) {
@@ -22,6 +23,11 @@ func (s *AdminServer) handleListKeys(w http.ResponseWriter, _ *http.Request) {
 func (s *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeAuthError(w, http.StatusRequestEntityTooLarge, "body_too_large", "API key payload exceeds 64 KiB.")
+			return
+		}
 		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Could not read API key payload.")
 		return
 	}
@@ -30,6 +36,7 @@ func (s *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 		Key            string                          `json:"key"`
 		Scopes         []string                        `json:"scopes"`
 		ProviderScopes map[ProviderID]ProviderKeyScope `json:"provider_scopes"`
+		Compression    *compression.KeyOverride        `json:"compression,omitempty"`
 	}
 	if err := decodeStrictObject(body, &input); err != nil {
 		writeAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
@@ -51,8 +58,11 @@ func (s *AdminServer) handleCreateKey(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if !s.validateKeyCompressionOverride(w, input.Compression) {
+		return
+	}
 
-	rec, err := s.keys.Create(input.Name, input.Key, input.Scopes, input.ProviderScopes)
+	rec, err := s.keys.CreateWithCompression(input.Name, input.Key, input.Scopes, input.ProviderScopes, input.Compression)
 	if err != nil {
 		writeAuthError(w, http.StatusBadRequest, "create_key_failed", err.Error())
 		return
@@ -81,6 +91,11 @@ func (s *AdminServer) handlePatchKey(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
 	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeAuthError(w, http.StatusRequestEntityTooLarge, "body_too_large", "API key patch exceeds 64 KiB.")
+			return
+		}
 		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Could not read API key patch.")
 		return
 	}
@@ -109,6 +124,13 @@ func (s *AdminServer) handlePatchKey(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+	if patch.ClearCompression && patch.Compression != nil {
+		writeAuthError(w, http.StatusBadRequest, "update_key_failed", "cannot specify both compression and clear_compression")
+		return
+	}
+	if !patch.ClearCompression && !s.validateKeyCompressionOverride(w, patch.Compression) {
+		return
+	}
 	view, err := s.keys.Update(id, patch)
 	if err != nil {
 		status := http.StatusBadRequest
@@ -119,6 +141,32 @@ func (s *AdminServer) handlePatchKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeAuthJSON(w, http.StatusOK, view)
+}
+
+func (s *AdminServer) validateKeyCompressionOverride(w http.ResponseWriter, override *compression.KeyOverride) bool {
+	if override == nil {
+		return true
+	}
+	norm, err := compression.NormalizeKeyOverride(override)
+	if err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_compression_override", err.Error())
+		return false
+	}
+	if s.compression != nil && norm != nil && strings.EqualFold(norm.Mode, "combo") {
+		combo, ok, err := s.compression.GetCombo(norm.ComboID)
+		if err != nil {
+			if s.logger != nil {
+				s.logger.Warn("failed to validate key compression combo", "error", err)
+			}
+			writeAuthError(w, http.StatusInternalServerError, "compression_store_error", "Failed to validate compression combo.")
+			return false
+		}
+		if !ok || combo.ID != norm.ComboID {
+			writeAuthError(w, http.StatusBadRequest, "invalid_combo", "Unknown compression combo: "+norm.ComboID)
+			return false
+		}
+	}
+	return true
 }
 
 func (s *AdminServer) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
@@ -140,6 +188,7 @@ func (s *AdminServer) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *AdminServer) handleRevealKey(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
 	id := strings.TrimSpace(r.PathValue("id"))
 	if id == "" {
 		writeAuthError(w, http.StatusBadRequest, "invalid_request", "API key ID is required.")
@@ -157,12 +206,14 @@ func (s *AdminServer) handleRevealKey(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if input.Password == "" {
-		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Password is required.")
-		return
-	}
-	if !s.verifyReauthRequest(w, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
-		return
+	if s.requireReauthForReveal() {
+		if input.Password == "" {
+			writeAuthError(w, http.StatusBadRequest, "invalid_request", "Password is required.")
+			return
+		}
+		if !s.verifyReauthRequest(w, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
+			return
+		}
 	}
 	rec, err := s.keys.Reveal(id)
 	if err != nil {
@@ -176,7 +227,6 @@ func (s *AdminServer) handleRevealKey(w http.ResponseWriter, r *http.Request) {
 	if s.logger != nil {
 		s.logger.Info("API key revealed", "event", "api_key_revealed", "key_id", rec.ID)
 	}
-	w.Header().Set("Cache-Control", "no-store")
 	writeAuthJSON(w, http.StatusOK, map[string]any{
 		"id":      rec.ID,
 		"raw_key": rec.Key,
@@ -314,7 +364,7 @@ func (s *AdminServer) handleProviderAdmin(w http.ResponseWriter, r *http.Request
 		writeAuthError(w, http.StatusNotFound, "provider_not_found", "Unknown provider: "+idStr)
 		return
 	}
-	if r.Method == http.MethodPost && isProviderReauthSubPath(subPath) {
+	if r.Method == http.MethodPost && isProviderReauthSubPath(subPath) && s.requireReauthForReveal() {
 		if limited, _ := s.auth.ReauthRateLimitStatus(); limited {
 			s.writeReauthRateLimited(w)
 			return

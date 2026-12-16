@@ -135,11 +135,13 @@ type ProviderConfig struct {
 
 // ProxyProfile defines one shared proxy node.
 type ProxyProfile struct {
-	ID      string `json:"id"`
-	Name    string `json:"name,omitempty"`
-	URL     string `json:"url"`
-	Enabled bool   `json:"enabled"`
-	Paused  bool   `json:"paused,omitempty"`
+	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
+	URL       string `json:"url"`
+	Enabled   bool   `json:"enabled"`
+	Paused    bool   `json:"paused,omitempty"`
+	Trashed   bool   `json:"trashed,omitempty"`
+	TrashedAt string `json:"trashed_at,omitempty"`
 }
 
 // ResilienceConfig governs shared cooldown backoff, auth invalidation,
@@ -268,9 +270,31 @@ type ProxySnapshot struct {
 	Kind                string     `json:"kind"` // "static" | "rotating"
 	Enabled             bool       `json:"enabled"`
 	Paused              bool       `json:"paused"`
+	Trashed             bool       `json:"trashed,omitempty"`
+	TrashedAt           string     `json:"trashed_at,omitempty"`
 	ConsecutiveFailures int        `json:"consecutive_failures"`
 	LatencyMS           int64      `json:"latency_ms"`
 	ExitIP              string     `json:"exit_ip,omitempty"`
+	ExitIPv4            string     `json:"exit_ipv4,omitempty"`
+	ExitIPv6            string     `json:"exit_ipv6,omitempty"`
+	IPVersion           string     `json:"ip_version,omitempty"`
+	CountryCode         string     `json:"country_code,omitempty"`
+	Country             string     `json:"country,omitempty"`
+	Region              string     `json:"region,omitempty"`
+	City                string     `json:"city,omitempty"`
+	Timezone            string     `json:"timezone,omitempty"`
+	ISP                 string     `json:"isp,omitempty"`
+	Org                 string     `json:"org,omitempty"`
+	ASN                 string     `json:"asn,omitempty"`
+	IPType              string     `json:"ip_type,omitempty"`
+	CleanScore          *int       `json:"clean_score,omitempty"`
+	CleanLevel          string     `json:"clean_level,omitempty"`
+	RiskFlags           []string   `json:"risk_flags,omitempty"`
+	IPv4LatencyMS       int64      `json:"ipv4_latency_ms,omitempty"`
+	IPv6LatencyMS       int64      `json:"ipv6_latency_ms,omitempty"`
+	SpeedTier           string     `json:"speed_tier,omitempty"`
+	IntelSource         string     `json:"intel_source,omitempty"`
+	IntelCheckedAt      *time.Time `json:"intel_checked_at,omitempty"`
 	LastProbedAt        *time.Time `json:"last_probed_at,omitempty"`
 	LastError           string     `json:"last_error,omitempty"`
 }

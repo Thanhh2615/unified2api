@@ -83,9 +83,31 @@ type PoolProxyView struct {
 	Type                string         `json:"type"`
 	Enabled             bool           `json:"enabled"`
 	Paused              bool           `json:"paused"`
+	Trashed             bool           `json:"trashed,omitempty"`
+	TrashedAt           string         `json:"trashed_at,omitempty"`
 	ConsecutiveFailures int            `json:"consecutive_failures"`
 	LatencyMS           int64          `json:"latency_ms"`
 	ExitIP              string         `json:"exit_ip,omitempty"`
+	ExitIPv4            string         `json:"exit_ipv4,omitempty"`
+	ExitIPv6            string         `json:"exit_ipv6,omitempty"`
+	IPVersion           string         `json:"ip_version,omitempty"`
+	CountryCode         string         `json:"country_code,omitempty"`
+	Country             string         `json:"country,omitempty"`
+	Region              string         `json:"region,omitempty"`
+	City                string         `json:"city,omitempty"`
+	Timezone            string         `json:"timezone,omitempty"`
+	ISP                 string         `json:"isp,omitempty"`
+	Org                 string         `json:"org,omitempty"`
+	ASN                 string         `json:"asn,omitempty"`
+	IPType              string         `json:"ip_type,omitempty"`
+	CleanScore          *int           `json:"clean_score,omitempty"`
+	CleanLevel          string         `json:"clean_level,omitempty"`
+	RiskFlags           []string       `json:"risk_flags,omitempty"`
+	IPv4LatencyMS       int64          `json:"ipv4_latency_ms,omitempty"`
+	IPv6LatencyMS       int64          `json:"ipv6_latency_ms,omitempty"`
+	SpeedTier           string         `json:"speed_tier,omitempty"`
+	IntelSource         string         `json:"intel_source,omitempty"`
+	IntelCheckedAt      *time.Time     `json:"intel_checked_at,omitempty"`
 	LastProbedAt        *time.Time     `json:"last_probed_at,omitempty"`
 	LastCheckedAt       string         `json:"last_checked_at,omitempty"`
 	LastError           string         `json:"last_error,omitempty"`
@@ -198,7 +220,8 @@ func (s *AdminServer) handleRevealPoolProxies(w http.ResponseWriter, r *http.Req
 		writeAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
 		return
 	}
-	if input.Password == "" {
+	requireReauth := s.requireReauthForReveal()
+	if requireReauth && input.Password == "" {
 		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Password is required.")
 		return
 	}
@@ -216,7 +239,7 @@ func (s *AdminServer) handleRevealPoolProxies(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
-	if !s.verifyReauthRequest(w, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
+	if requireReauth && !s.verifyReauthRequest(w, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
 		return
 	}
 
@@ -289,6 +312,8 @@ func (s *AdminServer) maskedPoolProxies() []PoolProxyView {
 			Type:      kind,
 			Enabled:   p.Enabled,
 			Paused:    p.Paused,
+			Trashed:   p.Trashed,
+			TrashedAt: p.TrashedAt,
 		})
 	}
 	return out
@@ -302,11 +327,13 @@ func (s *AdminServer) handlePutPoolProxies(w http.ResponseWriter, r *http.Reques
 	}
 	var input struct {
 		Proxies []struct {
-			ID      string `json:"id"`
-			Name    string `json:"name"`
-			URL     string `json:"url"`
-			Enabled *bool  `json:"enabled"`
-			Paused  bool   `json:"paused"`
+			ID        string `json:"id"`
+			Name      string `json:"name"`
+			URL       string `json:"url"`
+			Enabled   *bool  `json:"enabled"`
+			Paused    bool   `json:"paused"`
+			Trashed   bool   `json:"trashed"`
+			TrashedAt string `json:"trashed_at"`
 		} `json:"proxies"`
 	}
 	if err := decodeStrictObject(body, &input); err != nil {
@@ -359,16 +386,32 @@ func (s *AdminServer) handlePutPoolProxies(w http.ResponseWriter, r *http.Reques
 		if item.Enabled != nil {
 			enabled = *item.Enabled
 		}
+		trashed := item.Trashed
+		trashedAt := strings.TrimSpace(item.TrashedAt)
+		if trashed {
+			enabled = false
+			if trashedAt == "" {
+				if prev, exists := existingByID[id]; exists && prev.Trashed && strings.TrimSpace(prev.TrashedAt) != "" {
+					trashedAt = strings.TrimSpace(prev.TrashedAt)
+				} else {
+					trashedAt = time.Now().UTC().Format(time.RFC3339)
+				}
+			}
+		} else {
+			trashedAt = ""
+		}
 		name := strings.TrimSpace(item.Name)
 		if name == "" {
 			name = security.RedactURL(rawURL)
 		}
 		nextProxies = append(nextProxies, SharedProxyConfig{
-			ID:      id,
-			Name:    name,
-			URL:     rawURL,
-			Enabled: enabled,
-			Paused:  item.Paused,
+			ID:        id,
+			Name:      name,
+			URL:       rawURL,
+			Enabled:   enabled,
+			Paused:    item.Paused,
+			Trashed:   trashed,
+			TrashedAt: trashedAt,
 		})
 	}
 
@@ -436,6 +479,17 @@ func (s *AdminServer) handleProbePoolProxies(w http.ResponseWriter, r *http.Requ
 				writeAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
 				return
 			}
+		}
+	}
+
+	if s.poolProbeSem != nil {
+		select {
+		case s.poolProbeSem <- struct{}{}:
+			defer func() { <-s.poolProbeSem }()
+		default:
+			w.Header().Set("Cache-Control", "no-store")
+			writeAuthError(w, http.StatusTooManyRequests, "probe_rate_limited", "Too many concurrent proxy probe requests.")
+			return
 		}
 	}
 
@@ -710,7 +764,7 @@ func (s *AdminServer) handleSyncPoolProxiesToOpenCode(w http.ResponseWriter, _ *
 	synced := make([]string, 0, len(shared))
 	seen := make(map[string]struct{}, len(shared))
 	for _, p := range shared {
-		if !p.Enabled || p.Paused {
+		if !p.Enabled || p.Paused || p.Trashed {
 			continue
 		}
 		u := strings.TrimSpace(p.URL)

@@ -617,6 +617,71 @@ describe("freekit proxy bulk payload", () => {
       },
     ]);
   });
+
+  it("preserves existing trashed proxies during active bulk paste and restores if explicitly re-pasted", () => {
+    const withTrash: SharedProxyProfile[] = [
+      ...EXISTING,
+      {
+        id: "px-trashed",
+        name: "old-v6",
+        url: "http://***@203.0.113.55:9000",
+        masked_url: "http://***@203.0.113.55:9000",
+        enabled: false,
+        paused: false,
+        trashed: true,
+        trashed_at: "2026-12-16T00:00:00Z",
+      },
+    ];
+
+    const keptTrash = buildProxySavePayload(["http://127.0.0.1:8080"], withTrash);
+    expect(keptTrash).toEqual([
+      {
+        id: "px-office",
+        name: "office",
+        url: "http://127.0.0.1:8080",
+        enabled: true,
+        paused: true,
+      },
+      {
+        id: "px-trashed",
+        name: "old-v6",
+        url: "http://***@203.0.113.55:9000",
+        enabled: false,
+        paused: false,
+        trashed: true,
+        trashed_at: "2026-12-16T00:00:00Z",
+      },
+    ]);
+
+    const restoredViaPaste = buildProxySavePayload(
+      ["http://***@203.0.113.55:9000"],
+      withTrash,
+    );
+    expect(restoredViaPaste).toEqual([
+      {
+        id: "px-trashed",
+        name: "old-v6",
+        url: "http://***@203.0.113.55:9000",
+        enabled: true,
+        paused: false,
+      },
+    ]);
+
+    // Re-pasting the raw credentialed form must match the masked trashed profile without duplicating IDs.
+    const restoredRawCreds = buildProxySavePayload(
+      ["http://rawuser:rawpass@203.0.113.55:9000"],
+      withTrash,
+    );
+    expect(restoredRawCreds).toEqual([
+      {
+        id: "px-trashed",
+        name: "old-v6",
+        url: "http://rawuser:rawpass@203.0.113.55:9000",
+        enabled: true,
+        paused: false,
+      },
+    ]);
+  });
 });
 
 describe("Pools Account overview metrics and Claude quota formatting", () => {
@@ -881,12 +946,35 @@ describe("Pools Account overview metrics and Claude quota formatting", () => {
         },
       ],
       proxiesLoaded: true,
-      proxies: [],
+      proxies: [
+        {
+          id: "px-ok",
+          name: "ok",
+          url: "http://10.0.0.1:8080",
+          masked_url: "http://10.0.0.1:8080",
+          enabled: true,
+          paused: false,
+          latency_ms: 120,
+        },
+        {
+          id: "px-trash",
+          name: "trash",
+          url: "http://10.0.0.2:8080",
+          masked_url: "http://10.0.0.2:8080",
+          enabled: true,
+          paused: false,
+          trashed: true,
+          latency_ms: 500,
+        },
+      ],
       snapshots: {},
     });
     expect(metrics.codebuddyCooling).toBe(1);
     expect(metrics.chatgptCooling).toBe(1);
     expect(metrics.totalCooling).toBe(2);
+    expect(metrics.totalProxies).toBe(1);
+    expect(metrics.healthyProxies).toBe(1);
+    expect(metrics.avgLatencyMs).toBe(120);
   });
 });
 

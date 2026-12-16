@@ -17,6 +17,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"unified2api/internal/compression"
 	"unified2api/internal/fsutil"
 	"unified2api/internal/security"
 )
@@ -58,23 +59,36 @@ type APIKeyRecord struct {
 	Key            string                          `json:"key"`
 	Scopes         []string                        `json:"scopes"`
 	ProviderScopes map[ProviderID]ProviderKeyScope `json:"provider_scopes,omitempty"`
+	Compression    *compression.KeyOverride        `json:"compression,omitempty"`
 	Enabled        bool                            `json:"enabled"`
 	CreatedAt      string                          `json:"created_at"`
 }
 
 type AuthConfig struct {
-	Username          string `json:"username"`
-	Password          string `json:"password,omitempty"`
-	PasswordHash      string `json:"password_hash,omitempty"`
-	SessionTTLMinutes int    `json:"session_ttl_minutes"`
+	Username               string `json:"username"`
+	Password               string `json:"password,omitempty"`
+	PasswordHash           string `json:"password_hash,omitempty"`
+	SessionTTLMinutes      int    `json:"session_ttl_minutes"`
+	RequireReauthForReveal *bool  `json:"require_reauth_for_reveal,omitempty"`
+}
+
+// RequireReauthForRevealEnabled reports whether copying or revealing secrets
+// requires re-entering the admin password (defaults to true when omitted/nil).
+func (a AuthConfig) RequireReauthForRevealEnabled() bool {
+	if a.RequireReauthForReveal == nil {
+		return true
+	}
+	return *a.RequireReauthForReveal
 }
 
 type SharedProxyConfig struct {
-	ID      string `json:"id"`
-	Name    string `json:"name,omitempty"`
-	URL     string `json:"url"`
-	Enabled bool   `json:"enabled"`
-	Paused  bool   `json:"paused,omitempty"`
+	ID        string `json:"id"`
+	Name      string `json:"name,omitempty"`
+	URL       string `json:"url"`
+	Enabled   bool   `json:"enabled"`
+	Paused    bool   `json:"paused,omitempty"`
+	Trashed   bool   `json:"trashed,omitempty"`
+	TrashedAt string `json:"trashed_at,omitempty"`
 }
 
 // Upper bounds for resilience knobs shared between config load and admin API validation.
@@ -140,18 +154,19 @@ type UpdatesConfig struct {
 }
 
 type HubConfig struct {
-	GatewayListen    string            `json:"gateway_listen"`
-	WebUIListen      string            `json:"webui_listen"`
-	WebUIEnabled     bool              `json:"webui_enabled"`
-	PublicGatewayURL string            `json:"public_gateway_url,omitempty"`
-	Tunnel           *TunnelConfig     `json:"tunnel,omitempty"`
-	SharedPool       *SharedPoolConfig `json:"shared_pool,omitempty"`
-	Updates          *UpdatesConfig    `json:"updates,omitempty"`
-	DataDir          string            `json:"data_dir"`
-	Routing          RoutingConfig     `json:"routing"`
-	Auth             AuthConfig        `json:"auth"`
-	Search           SearchConfig      `json:"search"`
-	APIKeys          []APIKeyRecord    `json:"api_keys"`
+	GatewayListen    string              `json:"gateway_listen"`
+	WebUIListen      string              `json:"webui_listen"`
+	WebUIEnabled     bool                `json:"webui_enabled"`
+	PublicGatewayURL string              `json:"public_gateway_url,omitempty"`
+	Tunnel           *TunnelConfig       `json:"tunnel,omitempty"`
+	SharedPool       *SharedPoolConfig   `json:"shared_pool,omitempty"`
+	Updates          *UpdatesConfig      `json:"updates,omitempty"`
+	DataDir          string              `json:"data_dir"`
+	Routing          RoutingConfig       `json:"routing"`
+	Auth             AuthConfig          `json:"auth"`
+	Search           SearchConfig        `json:"search"`
+	Compression      *compression.Config `json:"compression,omitempty"`
+	APIKeys          []APIKeyRecord      `json:"api_keys"`
 }
 
 // SearchConfig configures hosted web search: which backends to try, in what
@@ -231,6 +246,23 @@ func (s *ConfigStore) DataDir() string {
 
 func (s *ConfigStore) Snapshot() RootConfig {
 	return cloneRoot(*s.readOnlySnapshot())
+}
+
+// CompressionConfig returns a deep-cloned Hub.Compression without cloning the full RootConfig.
+func (s *ConfigStore) CompressionConfig() *compression.Config {
+	if s == nil {
+		return nil
+	}
+	return compression.CloneConfig(s.readOnlySnapshot().Hub.Compression)
+}
+
+// RequireReauthForReveal reports whether secret reveal/copy operations require
+// admin password confirmation without cloning the full RootConfig.
+func (s *ConfigStore) RequireReauthForReveal() bool {
+	if s == nil {
+		return true
+	}
+	return s.readOnlySnapshot().Hub.Auth.RequireReauthForRevealEnabled()
 }
 
 func (s *ConfigStore) UpdateHub(fn func(*HubConfig) error) (RootConfig, error) {
@@ -421,6 +453,22 @@ func normalizeRoot(cfg *RootConfig) error {
 		}
 		hub.Updates = &normalizedUpdates
 	}
+	if hub.Compression != nil {
+		normalizedComp, err := compression.NormalizeConfig(*hub.Compression)
+		if err != nil {
+			return fmt.Errorf("hub.compression: %w", err)
+		}
+		hub.Compression = &normalizedComp
+	}
+	for i := range hub.APIKeys {
+		if hub.APIKeys[i].Compression != nil {
+			normalizedOverride, err := compression.NormalizeKeyOverride(hub.APIKeys[i].Compression)
+			if err != nil {
+				return fmt.Errorf("hub.api_keys[%d].compression: %w", i, err)
+			}
+			hub.APIKeys[i].Compression = normalizedOverride
+		}
+	}
 	for i := range hub.Routing.Rules {
 		rule := &hub.Routing.Rules[i]
 		if _, err := path.Match(rule.Match, "probe"); err != nil || len(rule.Providers) == 0 {
@@ -472,6 +520,7 @@ func validProviderID(id ProviderID) bool {
 }
 
 func cloneRoot(cfg RootConfig) RootConfig {
+	cfg.Hub.Auth.RequireReauthForReveal = cloneBoolPtr(cfg.Hub.Auth.RequireReauthForReveal)
 	cfg.Hub.Routing.Priority = slices.Clone(cfg.Hub.Routing.Priority)
 	cfg.Hub.Search.Order = slices.Clone(cfg.Hub.Search.Order)
 	cfg.Hub.Routing.Rules = slices.Clone(cfg.Hub.Routing.Rules)
@@ -484,7 +533,9 @@ func cloneRoot(cfg RootConfig) RootConfig {
 		key := &cfg.Hub.APIKeys[i]
 		key.Scopes = slices.Clone(key.Scopes)
 		key.ProviderScopes = cloneProviderKeyScopes(key.ProviderScopes)
+		key.Compression = compression.CloneKeyOverride(key.Compression)
 	}
+	cfg.Hub.Compression = compression.CloneConfig(cfg.Hub.Compression)
 	if cfg.Hub.Tunnel != nil {
 		tunnel := *cfg.Hub.Tunnel
 		cfg.Hub.Tunnel = &tunnel

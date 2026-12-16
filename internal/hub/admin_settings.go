@@ -453,12 +453,13 @@ func (s *AdminServer) buildSettingsView() hubSettingsView {
 	}
 
 	return hubSettingsView{
-		GatewayListen:    snap.Hub.GatewayListen,
-		WebUIListen:      snap.Hub.WebUIListen,
-		WebUIEnabled:     snap.Hub.WebUIEnabled,
-		PublicGatewayURL: snap.Hub.PublicGatewayURL,
-		DataDir:          snap.Hub.DataDir,
-		Routing:          routing,
+		GatewayListen:          snap.Hub.GatewayListen,
+		WebUIListen:            snap.Hub.WebUIListen,
+		WebUIEnabled:           snap.Hub.WebUIEnabled,
+		PublicGatewayURL:       snap.Hub.PublicGatewayURL,
+		DataDir:                snap.Hub.DataDir,
+		RequireReauthForReveal: snap.Hub.Auth.RequireReauthForRevealEnabled(),
+		Routing:                routing,
 		Search: searchSettingsView{
 			Enabled:      snap.Hub.Search.Enabled,
 			Order:        slices.Clone(snap.Hub.Search.Order),
@@ -479,11 +480,57 @@ func (s *AdminServer) buildSettingsView() hubSettingsView {
 	}
 }
 
-func (s *AdminServer) handleReloadConfig(w http.ResponseWriter, _ *http.Request) {
-	if _, err := s.store.Reload(); err != nil {
-		writeAuthError(w, http.StatusBadRequest, "reload_failed", err.Error())
+func (s *AdminServer) requireReauthForReveal() bool {
+	if s == nil || s.store == nil {
+		return true
+	}
+	return s.store.RequireReauthForReveal()
+}
+
+func (s *AdminServer) handlePutRevealPolicy(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeAuthError(w, http.StatusRequestEntityTooLarge, "body_too_large", "Reveal policy payload exceeds 64 KiB.")
+			return
+		}
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Could not read reveal policy payload.")
 		return
 	}
-	s.refreshAllSecrets()
-	writeAuthJSON(w, http.StatusOK, s.buildSettingsView())
+	var input struct {
+		Password               string `json:"password"`
+		RequireReauthForReveal *bool  `json:"require_reauth_for_reveal"`
+	}
+	if err := decodeStrictObject(body, &input); err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if input.Password == "" {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Admin password is required.")
+		return
+	}
+	if input.RequireReauthForReveal == nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "require_reauth_for_reveal is required.")
+		return
+	}
+	if !s.verifyReauthRequest(w, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
+		return
+	}
+	next := *input.RequireReauthForReveal
+	if _, err := s.store.UpdateHub(func(cfg *HubConfig) error {
+		v := next
+		cfg.Auth.RequireReauthForReveal = &v
+		return nil
+	}); err != nil {
+		writeAuthError(w, http.StatusInternalServerError, "reveal_policy_update_failed", err.Error())
+		return
+	}
+	if s.logger != nil {
+		s.logger.Info("Secret reveal password policy updated", "event", "reveal_policy_updated", "require_reauth_for_reveal", next)
+	}
+	writeAuthJSON(w, http.StatusOK, map[string]any{
+		"require_reauth_for_reveal": next,
+	})
 }

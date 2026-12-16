@@ -463,7 +463,8 @@ func adminUpdateConfigHandler(store *hub.ConfigStore) gin.HandlerFunc {
 
 func adminExportAccountsHandler(deps hub.AdminDeps) gin.HandlerFunc {
 	return func(c *gin.Context) {
-		if deps.VerifyPassword == nil {
+		requireReauth := deps.ShouldRequireRevealReauth()
+		if requireReauth && deps.VerifyPassword == nil {
 			c.JSON(http.StatusServiceUnavailable, gin.H{"error": "password verification unavailable"})
 			return
 		}
@@ -476,13 +477,15 @@ func adminExportAccountsHandler(deps hub.AdminDeps) gin.HandlerFunc {
 			c.JSON(http.StatusBadRequest, gin.H{"error": "invalid export request payload"})
 			return
 		}
-		if strings.TrimSpace(body.Password) == "" {
-			c.JSON(http.StatusBadRequest, gin.H{"error": "admin password is required"})
-			return
-		}
-		if !deps.VerifyPassword(body.Password) {
-			c.JSON(http.StatusForbidden, gin.H{"error": "password verification failed"})
-			return
+		if requireReauth {
+			if strings.TrimSpace(body.Password) == "" {
+				c.JSON(http.StatusBadRequest, gin.H{"error": "admin password is required"})
+				return
+			}
+			if !deps.VerifyPassword(body.Password) {
+				c.JSON(http.StatusForbidden, gin.H{"error": "password verification failed"})
+				return
+			}
 		}
 
 		type exportedAccount struct {

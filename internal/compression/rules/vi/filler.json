@@ -1,0 +1,80 @@
+{
+  "language": "vi",
+  "category": "filler",
+  "rules": [
+    {
+      "name": "vi_polite_openings",
+      "pattern": "^(?:xin chào bạn|xin chào|chào bạn|chào cậu|chào anh|chào chị|bạn ơi|cậu ơi|ơi bạn)[,.!? \\t]*",
+      "replacement": "",
+      "multiline": true,
+      "word_boundary": true,
+      "context": "user",
+      "min_intensity": "lite",
+      "description": "Remove Vietnamese polite greeting openings at line start."
+    },
+    {
+      "name": "vi_polite_requests",
+      "pattern": "(?:xin vui lòng|vui lòng|làm ơn|phiền bạn|nhờ bạn)[, \\t]*",
+      "replacement": "",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Strip polite Vietnamese request framing words."
+    },
+    {
+      "name": "vi_help_pleas",
+      "pattern": "(?:giúp mình với|giúp tôi với|hỗ trợ mình với|hỗ trợ tôi với)[,.!? \\t]*",
+      "replacement": "",
+      "word_boundary": true,
+      "context": "user",
+      "min_intensity": "lite",
+      "description": "Strip trailing Vietnamese help pleas."
+    },
+    {
+      "name": "vi_gratitude",
+      "pattern": "(?:cảm ơn bạn rất nhiều|cảm ơn rất nhiều|xin cảm ơn rất nhiều|cảm ơn bạn nhiều nhé|cảm ơn bạn nhiều|cảm ơn trước nhé|cảm ơn trước)[,.!? \\t]*",
+      "replacement": "",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Strip verbose Vietnamese gratitude expressions."
+    },
+    {
+      "name": "vi_hedging",
+      "pattern": "(?:theo tôi nghĩ thì|theo mình nghĩ thì|theo tôi nghĩ|theo mình nghĩ|mình nghĩ là|tôi nghĩ là|có vẻ như là|nói chung là|về cơ bản thì|về cơ bản là|thực ra thì|thật ra thì)[, \\t]*",
+      "replacement": "",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Remove Vietnamese hedging phrases."
+    },
+    {
+      "name": "vi_filler_adverbs",
+      "pattern": "(?:thực sự|thật sự|cực kỳ|vô cùng|hết sức)[ \\t]+",
+      "replacement": "",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Remove Vietnamese filler degree adverbs before following words."
+    },
+    {
+      "name": "vi_assistant_pleasantries",
+      "pattern": "^(?:chắc chắn rồi|tất nhiên rồi|được chứ|rất vui được hỗ trợ bạn|rất vui được giúp bạn|không có gì|dưới đây là câu trả lời|sau đây là hướng dẫn)[,.!: \\t]*",
+      "replacement": "",
+      "multiline": true,
+      "word_boundary": true,
+      "context": "assistant",
+      "min_intensity": "lite",
+      "description": "Strip line-leading Vietnamese assistant pleasantries."
+    },
+    {
+      "name": "vi_softeners",
+      "pattern": "(?:nếu có thể thì|nếu có thể|khi nào bạn tiện|nếu không phiền thì|nếu không phiền)[, \\t]*",
+      "replacement": "",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "full",
+      "description": "Remove polite Vietnamese softener clauses."
+    }
+  ]
+}

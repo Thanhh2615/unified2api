@@ -12,6 +12,8 @@ import (
 	fhttp "github.com/bogdanfinn/fhttp"
 	tls_client "github.com/bogdanfinn/tls-client"
 	"github.com/bogdanfinn/tls-client/profiles"
+
+	"unified2api/internal/proxyintel"
 )
 
 var (
@@ -155,6 +157,7 @@ func getStdlibClient(proxyURL string) *http.Client {
 			ForceAttemptHTTP2: false,
 			Proxy:             http.ProxyURL(parsed),
 		}
+		proxyintel.AttachConnectDiagnostics(t)
 		tr = t
 	}
 	c := &http.Client{

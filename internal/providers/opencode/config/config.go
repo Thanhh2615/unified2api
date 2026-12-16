@@ -43,6 +43,7 @@ type Config struct {
 	KeysDirect        bool                         `json:"keys_direct"`
 	Warp              WarpConfig                   `json:"warp"`
 	Proxies           []string                     `json:"proxies"`
+	TrashedProxies    []string                     `json:"trashed_proxies,omitempty"`
 	ProxyFile         string                       `json:"proxyfile"`
 	ProxyBindings     map[string]string            `json:"proxy_bindings,omitempty"`
 	Upstream          UpstreamConfig               `json:"upstream"`
@@ -588,6 +589,11 @@ func normalize(path string, cfg Config, embedded bool) (Config, error) {
 			return Config{}, err
 		}
 	}
+	for _, raw := range cfg.TrashedProxies {
+		if err := ValidateProxyEntry(raw); err != nil {
+			return Config{}, err
+		}
+	}
 	if err := cfg.Models.AnonymousBackoff.Normalize(); err != nil {
 		return Config{}, err
 	}
@@ -755,6 +761,7 @@ func Clone(cfg Config) Config {
 	cfg.GoOAuth = cloneOAuth(cfg.GoOAuth)
 	cfg.ZenOAuth = cloneOAuth(cfg.ZenOAuth)
 	cfg.Proxies = append([]string(nil), cfg.Proxies...)
+	cfg.TrashedProxies = append([]string(nil), cfg.TrashedProxies...)
 	cfg.effectiveProxies = append([]string(nil), cfg.effectiveProxies...)
 	if cfg.Upstream.PromptEnvironment != nil {
 		environment := *cfg.Upstream.PromptEnvironment

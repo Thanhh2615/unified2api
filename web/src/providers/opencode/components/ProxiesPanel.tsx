@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ArrowDownToLine, ArrowUpFromLine, ChevronDown, Copy, Lock, RefreshCw, Search, ShieldOff, Square, Trash2 } from "lucide-react";
+import { Activity, ArchiveRestore, ArrowDownToLine, ArrowUpFromLine, ChevronDown, Copy, Lock, RefreshCw, Search, ShieldOff, Square, Trash2 } from "lucide-react";
 import { opencodeApi } from "../api";
 import { hubPoolApi } from "../../_shared/freekit/api";
 import type {
@@ -32,8 +32,16 @@ import { useI18n } from "../../../i18n";
 import { Badge, type BadgeTone } from "../../../components/Badge";
 import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
 import { Pagination } from "../../../components/Pagination";
+import {
+  ProxyCleanCell,
+  ProxyExitCell,
+  ProxyRegionCell,
+  ProxySpeedCell,
+} from "../../../components/ProxyIntelCells";
 import { useToast } from "../../../components/Toast";
 import { copyText, formatNumber, formatProxyDisplay } from "../../../lib/format";
+import { proxyIntelSearchText, type ProxyIntel } from "../../../lib/proxyIntel";
+import { isReauthRequiredError, useSecurityPolicy } from "../../../lib/securityPolicy";
 
 const DEFAULT_PROXY_PAGE_SIZE = 25;
 const PROXY_PAGE_SIZE_OPTIONS = [20, 25, 50, 100] as const;
@@ -44,6 +52,7 @@ export interface ProxyManagedRow {
   display: string;
   state: ProxyRowState;
   result: ClassifiedProxyCheck | null;
+  savedIntel?: ProxyIntel;
 }
 
 export interface WarpFormState {
@@ -56,6 +65,7 @@ export interface WarpFormState {
 
 export function ProxiesPanel({
   savedProxies,
+  trashedProxies = [],
   resetNonce,
   locked,
   proxyfile,
@@ -66,10 +76,12 @@ export function ProxiesPanel({
   onWarpChange,
   onInputsChange,
   onDeleteSavedProxies,
+  onMutateTrashedProxies,
   onDraftDirtyChange,
   onReloadConfig,
 }: {
   savedProxies: readonly OpenCodeSecretView[];
+  trashedProxies?: readonly OpenCodeSecretView[];
   resetNonce: number;
   locked: boolean;
   proxyfile: string;
@@ -79,17 +91,31 @@ export function ProxiesPanel({
   onProxyBindingsChange: (next: string) => void;
   onWarpChange: (next: WarpFormState) => void;
   onInputsChange: (inputs: OpenCodeSecretInput[]) => void;
-  onDeleteSavedProxies: (ids: string[]) => Promise<boolean>;
+  onDeleteSavedProxies?: (ids: string[]) => Promise<boolean>;
+  onMutateTrashedProxies?: (action: "trash" | "restore" | "delete_forever", ids: string[]) => Promise<boolean>;
   onDraftDirtyChange?: (dirty: boolean) => void;
   onReloadConfig?: () => Promise<void> | void;
 }) {
-  const { t, locale } = useI18n();
+  const { t, lang, locale } = useI18n();
   const { pushToast } = useToast();
+  const { requireReauthForReveal, setRequireReauthForReveal } = useSecurityPolicy();
 
-  const [savedRows, setSavedRows] = useState<ProxyManagedRow[]>([]);
+  const [savedRows, setSavedRows] = useState<ProxyManagedRow[]>(() =>
+    savedProxies.map((item) => ({
+      key: `id:${item.id}`,
+      input: { id: item.id },
+      display: formatProxyDisplay(item.display),
+      state: "unchecked",
+      result: null,
+      savedIntel: item.intel,
+    })),
+  );
   const [draftText, setDraftText] = useState("");
   const [draftRows, setDraftRows] = useState<ProxyManagedRow[]>([]);
   const [selectedKeys, setSelectedKeys] = useState<Set<string>>(() => new Set());
+  const [viewMode, setViewMode] = useState<"active" | "trash">("active");
+  const [selectedTrashIds, setSelectedTrashIds] = useState<Set<string>>(() => new Set());
+  const [pendingDeleteForeverIds, setPendingDeleteForeverIds] = useState<string[] | null>(null);
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<ProxyPoolFilter>("all");
   const [page, setPage] = useState(1);
@@ -168,8 +194,8 @@ export function ProxiesPanel({
         const existing = prevMap.get(key);
         const display = formatProxyDisplay(item.display);
         return existing
-          ? { ...existing, display }
-          : { key, input: { id: item.id }, display, state: "unchecked", result: null };
+          ? { ...existing, display, savedIntel: item.intel ?? existing.savedIntel }
+          : { key, input: { id: item.id }, display, state: "unchecked", result: null, savedIntel: item.intel };
       });
     });
     setSelectedKeys((prev) => {
@@ -308,7 +334,7 @@ export function ProxiesPanel({
 
   const enrichedRows = useMemo(
     () =>
-      allRows.map((row): ProxyManagedRow & { info: ProxyOperationalInfo } => {
+      allRows.map((row): ProxyManagedRow & { info: ProxyOperationalInfo; intel?: ProxyIntel; runtimeLatencyMs?: number } => {
         const id = row.input.id ?? "";
         const lookupKey = normalizeProxyLookupKey(row.display);
         const blacklistEntry =
@@ -321,8 +347,11 @@ export function ProxiesPanel({
           runtimeByAddress.get(row.display) ??
           runtimeByAddress.get(lookupKey) ??
           null;
+        const intel = row.result?.intel ?? runtimeStatus?.intel ?? row.savedIntel;
         return {
           ...row,
+          intel,
+          runtimeLatencyMs: runtimeStatus?.ewma_latency_ms,
           info: resolveProxyOperationalInfo({
             checkState: row.state,
             runtimeStatus,
@@ -343,10 +372,32 @@ export function ProxiesPanel({
     const q = search.trim().toLowerCase();
     return enrichedRows.filter((row) => {
       if (!matchesProxyPoolFilter(row.info, statusFilter)) return false;
-      if (q && !row.display.toLowerCase().includes(q)) return false;
+      if (q) {
+        const haystack = `${row.display} ${proxyIntelSearchText(row.intel)}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
       return true;
     });
   }, [enrichedRows, search, statusFilter]);
+
+  const filteredTrashRows = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return trashedProxies
+      .map((item) => ({
+        ...item,
+        formattedDisplay: formatProxyDisplay(item.display),
+      }))
+      .filter((item) => {
+        if (!q) return true;
+        const haystack = `${item.formattedDisplay} ${proxyIntelSearchText(item.intel)}`.toLowerCase();
+        return haystack.includes(q);
+      });
+  }, [search, trashedProxies]);
+
+  const activeTrashSelectedIds = useMemo(() => {
+    const valid = new Set(trashedProxies.map((item) => item.id));
+    return new Set([...selectedTrashIds].filter((id) => valid.has(id)));
+  }, [selectedTrashIds, trashedProxies]);
 
   const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize));
   const safePage = Math.min(page, totalPages);
@@ -528,7 +579,11 @@ export function ProxiesPanel({
       setDeletingProxies(true);
       let ok = false;
       try {
-        ok = await onDeleteSavedProxies(savedIds);
+        if (onMutateTrashedProxies) {
+          ok = await onMutateTrashedProxies("trash", savedIds);
+        } else if (onDeleteSavedProxies) {
+          ok = await onDeleteSavedProxies(savedIds);
+        }
       } finally {
         setDeletingProxies(false);
         setPendingRemoveTargets(null);
@@ -554,34 +609,50 @@ export function ProxiesPanel({
     });
   };
 
-  const executeCopyProxies = async (targets: ProxyManagedRow[], displayedOnly = false) => {
-    setCopyMenuOpen(false);
-    if (targets.length === 0) {
-      pushToast(t("oc.proxy.copyEmpty"), "info");
-      return;
+  const executeRestoreTrashed = async (ids: string[]) => {
+    if (!onMutateTrashedProxies || ids.length === 0) return;
+    setDeletingProxies(true);
+    try {
+      const ok = await onMutateTrashedProxies("restore", ids);
+      if (ok) {
+        setSelectedTrashIds((prev) => {
+          const next = new Set(prev);
+          for (const id of ids) next.delete(id);
+          return next;
+        });
+      }
+    } finally {
+      setDeletingProxies(false);
     }
-    const resolved = resolveBulkProxyCopyLines(targets, savedProxies);
-    if (resolved.lines.length === 0) {
-      pushToast(t("oc.proxy.copyEmpty"), "info");
-      return;
-    }
-    if (!displayedOnly && resolved.needsReveal) {
-      setPendingCopyTargets(targets);
-      return;
-    }
-    const ok = await copyText(resolved.lines.join("\n"));
-    pushToast(
-      ok ? t("oc.proxy.copiedCount", resolved.lines.length) : t("common.copyFailed"),
-      ok ? "ok" : "bad",
-    );
   };
 
-  const handleRevealCopySubmit = async (password: string) => {
-    const targets = pendingCopyTargets ?? [];
+  const executeDeleteForeverTrashed = async (ids: string[]) => {
+    if (!onMutateTrashedProxies || ids.length === 0) {
+      setPendingDeleteForeverIds(null);
+      return;
+    }
+    setDeletingProxies(true);
+    try {
+      const ok = await onMutateTrashedProxies("delete_forever", ids);
+      if (ok) {
+        setSelectedTrashIds((prev) => {
+          const next = new Set(prev);
+          for (const id of ids) next.delete(id);
+          return next;
+        });
+      }
+    } finally {
+      setDeletingProxies(false);
+      setPendingDeleteForeverIds(null);
+    }
+  };
+
+  const executeRevealCopy = async (targets: ProxyManagedRow[], password: string) => {
     if (targets.length === 0) {
       setPendingCopyTargets(null);
       return;
     }
+    const usedBypass = password === "" && !requireReauthForReveal;
     setRevealingCopy(true);
     try {
       const secrets = await opencodeApi.revealSecrets(password);
@@ -597,10 +668,45 @@ export function ProxiesPanel({
         ok ? "ok" : "bad",
       );
     } catch (err) {
+      if (usedBypass && isReauthRequiredError(err)) {
+        setRequireReauthForReveal(true);
+        setPendingCopyTargets(targets);
+      }
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
       setRevealingCopy(false);
     }
+  };
+
+  const executeCopyProxies = async (targets: ProxyManagedRow[], displayedOnly = false) => {
+    setCopyMenuOpen(false);
+    if (revealingCopy) return;
+    if (targets.length === 0) {
+      pushToast(t("oc.proxy.copyEmpty"), "info");
+      return;
+    }
+    const resolved = resolveBulkProxyCopyLines(targets, savedProxies);
+    if (resolved.lines.length === 0) {
+      pushToast(t("oc.proxy.copyEmpty"), "info");
+      return;
+    }
+    if (!displayedOnly && resolved.needsReveal) {
+      if (!requireReauthForReveal) {
+        await executeRevealCopy(targets, "");
+        return;
+      }
+      setPendingCopyTargets(targets);
+      return;
+    }
+    const ok = await copyText(resolved.lines.join("\n"));
+    pushToast(
+      ok ? t("oc.proxy.copiedCount", resolved.lines.length) : t("common.copyFailed"),
+      ok ? "ok" : "bad",
+    );
+  };
+
+  const handleRevealCopySubmit = async (password: string) => {
+    await executeRevealCopy(pendingCopyTargets ?? [], password);
   };
 
   const handleSyncPool = async (direction: "from" | "to") => {
@@ -683,18 +789,202 @@ export function ProxiesPanel({
           </div>
         </div>
 
-        <div className="shrink-0 flex flex-wrap items-center gap-1.5">
-          <ProxyPoolFilterTabs
-            value={statusFilter}
-            counts={poolCounts}
-            disabled={locked}
-            onChange={(next) => {
-              setStatusFilter(next);
-              setPage(1);
-            }}
-          />
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {viewMode === "active" ? (
+              <ProxyPoolFilterTabs
+                value={statusFilter}
+                counts={poolCounts}
+                disabled={locked}
+                onChange={(next) => {
+                  setStatusFilter(next);
+                  setPage(1);
+                }}
+              />
+            ) : (
+              <button
+                type="button"
+                disabled={locked}
+                onClick={() => setViewMode("active")}
+                className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium tabular-nums disabled:opacity-50"
+              >
+                <span>
+                  {t("oc.proxy.tab.active")} ({formatNumber(allRows.length, locale)})
+                </span>
+              </button>
+            )}
+
+            {onMutateTrashedProxies && (
+              <button
+                type="button"
+                disabled={locked}
+                aria-pressed={viewMode === "trash"}
+                onClick={() => setViewMode((m) => (m === "trash" ? "active" : "trash"))}
+                className={`inline-flex items-center gap-1 rounded-[var(--r-md)] border px-2.5 py-1 text-[11px] font-medium tabular-nums transition-colors disabled:opacity-50 ${
+                  viewMode === "trash"
+                    ? "border-[var(--warn)] bg-[var(--warn-bg)] text-[var(--warn)]"
+                    : "border-[var(--border-1)] bg-[var(--surface)] text-[var(--text-2)] hover:text-[var(--text-1)]"
+                }`}
+              >
+                <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+                <span>
+                  {t("oc.proxy.tab.trash")} ({formatNumber(trashedProxies.length, locale)})
+                </span>
+              </button>
+            )}
+          </div>
         </div>
 
+        {viewMode === "trash" ? (
+          <>
+            <div className="panel-subtle shrink-0 border border-[var(--border-1)] px-3 py-2 text-[11px] text-[var(--text-2)]">
+              {t("oc.proxy.trashNotice")}
+            </div>
+
+            <div className="shrink-0 flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={locked || deletingProxies || activeTrashSelectedIds.size === 0}
+                onClick={() => void executeRestoreTrashed([...activeTrashSelectedIds])}
+                className="btn-soft-blue inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
+              >
+                <ArchiveRestore className="h-3 w-3" strokeWidth={1.75} />
+                <span>{t("oc.proxy.restoreSelected")}</span>
+              </button>
+
+              <button
+                type="button"
+                disabled={locked || deletingProxies || activeTrashSelectedIds.size === 0}
+                onClick={() => setPendingDeleteForeverIds([...activeTrashSelectedIds])}
+                className="btn-danger inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
+              >
+                <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+                <span>{t("oc.proxy.deleteForever")}</span>
+              </button>
+
+              {trashedProxies.length > 0 && (
+                <button
+                  type="button"
+                  disabled={locked || deletingProxies}
+                  onClick={() => setPendingDeleteForeverIds(trashedProxies.map((item) => item.id))}
+                  className="btn-secondary ml-auto inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium text-[var(--bad)] disabled:opacity-50"
+                >
+                  <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+                  <span>
+                    {t("oc.proxy.emptyTrash")} ({formatNumber(trashedProxies.length, locale)})
+                  </span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex-1 min-h-0 overflow-auto rounded-[var(--r-md)] border border-[var(--border-1)]">
+              <table className="w-full border-collapse text-left text-xs">
+                <thead className="sticky top-0 z-10 bg-[var(--surface-2)]">
+                  <tr className="border-b border-[var(--border-1)] text-[11px] font-medium text-[var(--text-3)]">
+                    <th className="w-8 px-2 py-1.5">
+                      <input
+                        type="checkbox"
+                        className="u-checkbox"
+                        disabled={locked || filteredTrashRows.length === 0}
+                        checked={
+                          filteredTrashRows.length > 0 &&
+                          filteredTrashRows.every((item) => activeTrashSelectedIds.has(item.id))
+                        }
+                        onChange={(e) => {
+                          const checked = e.target.checked;
+                          setSelectedTrashIds((prev) => {
+                            const next = new Set(prev);
+                            for (const item of filteredTrashRows) {
+                              if (checked) next.add(item.id);
+                              else next.delete(item.id);
+                            }
+                            return next;
+                          });
+                        }}
+                        aria-label={t("oc.proxy.selectFiltered")}
+                      />
+                    </th>
+                    <th className="px-2 py-1.5">{t("oc.proxy.col.address")}</th>
+                    <th className="px-2 py-1.5">{t("oc.proxy.col.exitIp")}</th>
+                    <th className="px-2 py-1.5">{t("oc.proxy.col.region")}</th>
+                    <th className="px-2 py-1.5">{t("oc.proxy.col.clean")}</th>
+                    <th className="px-2 py-1.5 text-right">{t("oc.proxy.col.latency")}</th>
+                    <th className="px-2 py-1.5 text-right">{t("oc.proxy.col.actions")}</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-[var(--border-1)]">
+                  {filteredTrashRows.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="px-2.5 py-6 text-center text-xs text-[var(--text-3)]">
+                        {trashedProxies.length > 0 ? t("oc.proxy.noMatch") : t("oc.proxy.trashEmpty")}
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredTrashRows.map((item) => (
+                      <tr key={item.id} className="hover:bg-[var(--surface-2)]">
+                        <td className="px-2 py-1.5">
+                          <input
+                            type="checkbox"
+                            className="u-checkbox"
+                            disabled={locked || deletingProxies}
+                            checked={activeTrashSelectedIds.has(item.id)}
+                            onChange={(e) => {
+                              const checked = e.target.checked;
+                              setSelectedTrashIds((prev) => {
+                                const next = new Set(prev);
+                                if (checked) next.add(item.id);
+                                else next.delete(item.id);
+                                return next;
+                              });
+                            }}
+                            aria-label={item.formattedDisplay}
+                          />
+                        </td>
+                        <td className="px-2 py-1.5 font-mono text-[11px] text-[var(--text-1)] break-all">
+                          {item.formattedDisplay}
+                        </td>
+                        <td className="px-2 py-1.5">
+                          <ProxyExitCell intel={item.intel} lang={lang} />
+                        </td>
+                        <td className="px-2 py-1.5">
+                          <ProxyRegionCell intel={item.intel} />
+                        </td>
+                        <td className="px-2 py-1.5">
+                          <ProxyCleanCell intel={item.intel} lang={lang} />
+                        </td>
+                        <td className="px-2 py-1.5 text-right">
+                          <ProxySpeedCell intel={item.intel} lang={lang} />
+                        </td>
+                        <td className="px-2 py-1.5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              disabled={locked || deletingProxies}
+                              onClick={() => void executeRestoreTrashed([item.id])}
+                              className="btn-soft-blue inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] disabled:opacity-50"
+                            >
+                              <ArchiveRestore className="h-3 w-3" strokeWidth={1.75} />
+                              <span>{t("oc.proxy.restore")}</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={locked || deletingProxies}
+                              onClick={() => setPendingDeleteForeverIds([item.id])}
+                              className="btn-danger px-1.5 py-0.5 text-[11px] disabled:opacity-50"
+                            >
+                              {t("oc.proxy.deleteForever")}
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </>
+        ) : (
+          <>
         {/* Action Toolbar */}
         <div className="shrink-0 flex flex-wrap items-center gap-1.5">
           <button
@@ -801,13 +1091,13 @@ export function ProxiesPanel({
                   className="flex w-full items-center justify-between gap-2 rounded-[var(--r-sm)] px-2 py-1.5 text-left text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)]"
                 >
                   <span className="inline-flex items-center gap-1.5 min-w-0">
-                    {copyPreview.needsReveal ? (
+                    {copyPreview.needsReveal && requireReauthForReveal ? (
                       <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
                     ) : (
                       <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--text-3)]" />
                     )}
                     <span className="truncate">
-                      {copyPreview.needsReveal
+                      {copyPreview.needsReveal && requireReauthForReveal
                         ? t("oc.proxy.copyListNeedsPw", copyTargets.length)
                         : t("oc.proxy.copyList", copyTargets.length)}
                     </span>
@@ -821,7 +1111,7 @@ export function ProxiesPanel({
                     className="flex w-full items-center justify-between gap-2 rounded-[var(--r-sm)] px-2 py-1.5 text-left text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)]"
                   >
                     <span className="inline-flex items-center gap-1.5 min-w-0">
-                      {availablePreview.needsReveal ? (
+                      {availablePreview.needsReveal && requireReauthForReveal ? (
                         <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--ok)]" />
                       ) : (
                         <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--ok)]" />
@@ -857,8 +1147,8 @@ export function ProxiesPanel({
             }
             className="btn-danger inline-flex items-center gap-1 px-2 py-1 text-[11px] disabled:opacity-50"
           >
-            <Trash2 className="h-3 w-3" />
-            <span>{t("oc.proxy.deleteSelected")}</span>
+            <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+            <span>{onMutateTrashedProxies ? t("oc.proxy.trashSelected") : t("oc.proxy.deleteSelected")}</span>
           </button>
 
           {activeBlacklistTotal > 0 && (
@@ -942,8 +1232,10 @@ export function ProxiesPanel({
                   />
                 </th>
                 <th className="px-2 py-1.5">{t("oc.proxy.col.address")}</th>
+                <th className="px-2 py-1.5">{t("oc.proxy.col.exitIp")}</th>
+                <th className="px-2 py-1.5">{t("oc.proxy.col.region")}</th>
+                <th className="px-2 py-1.5">{t("oc.proxy.col.clean")}</th>
                 <th className="px-2 py-1.5">{t("oc.proxy.col.status")}</th>
-                <th className="px-2 py-1.5">{t("oc.proxy.col.response")}</th>
                 <th className="px-2 py-1.5 text-right">{t("oc.proxy.col.latency")}</th>
                 <th className="px-2 py-1.5 text-right">{t("oc.proxy.col.actions")}</th>
               </tr>
@@ -951,7 +1243,7 @@ export function ProxiesPanel({
             <tbody className="divide-y divide-[var(--border-1)]">
               {pageRows.length === 0 ? (
                 <tr>
-                  <td colSpan={6} className="px-2.5 py-4 text-center text-xs text-[var(--text-3)]">
+                  <td colSpan={8} className="px-2.5 py-4 text-center text-xs text-[var(--text-3)]">
                     {allRows.length > 0 ? t("oc.proxy.noMatch") : t("oc.proxy.empty")}
                   </td>
                 </tr>
@@ -976,20 +1268,34 @@ export function ProxiesPanel({
                         aria-label={row.display}
                       />
                     </td>
-                    <td className="px-2 py-1 font-mono text-[11px] text-[var(--text-1)] break-all">
+                    <td className="px-2 py-1 font-mono text-[11px] text-[var(--text-1)] break-all max-w-[200px]">
                       {row.display}
+                    </td>
+                    <td className="px-2 py-1">
+                      <ProxyExitCell intel={row.intel} lang={lang} />
+                    </td>
+                    <td className="px-2 py-1">
+                      <ProxyRegionCell intel={row.intel} />
+                    </td>
+                    <td className="px-2 py-1">
+                      <ProxyCleanCell intel={row.intel} lang={lang} />
                     </td>
                     <td className="px-2 py-1">
                       <div className="flex flex-col gap-0.5">
                         <div className="flex flex-wrap items-start gap-1">
-                          <Badge tone={stateTone(row.state)}>
+                          <Badge tone={stateTone(row.state)} dot={false}>
                             {t(`oc.proxy.state.${row.state}`)}
                           </Badge>
+                          {row.result?.status && (
+                            <Badge tone={row.result.status < 400 ? "ok" : "warn"} dot={false}>
+                              HTTP {row.result.status}
+                            </Badge>
+                          )}
                           {row.info.runtimeDead &&
                             row.state !== "unavailable" &&
                             row.state !== "inconclusive" &&
                             row.state !== "rejected" && (
-                              <Badge tone="bad">{t("oc.proxy.badge.runtimeDead")}</Badge>
+                              <Badge tone="bad" dot={false}>{t("oc.proxy.badge.runtimeDead")}</Badge>
                             )}
                           <ProxyExclusionBadge info={row.info} locale={locale} showDetail />
                         </div>
@@ -1000,11 +1306,12 @@ export function ProxiesPanel({
                         )}
                       </div>
                     </td>
-                    <td className="px-2 py-1 font-mono text-[11px] text-[var(--text-2)] tabular-nums">
-                      {row.result?.status ? `HTTP ${row.result.status}` : "—"}
-                    </td>
-                    <td className="px-2 py-1 text-right font-mono text-[11px] text-[var(--text-2)] tabular-nums">
-                      {row.result?.latency_ms != null ? `${row.result.latency_ms} ms` : "—"}
+                    <td className="px-2 py-1 text-right">
+                      <ProxySpeedCell
+                        latencyMs={row.result?.latency_ms ?? row.runtimeLatencyMs}
+                        intel={row.intel}
+                        lang={lang}
+                      />
                     </td>
                     <td className="px-2 py-1 text-right whitespace-nowrap">
                       <div className="inline-flex items-center gap-1">
@@ -1034,9 +1341,20 @@ export function ProxiesPanel({
                           type="button"
                           disabled={busy}
                           onClick={() => setPendingRemoveTargets([row])}
-                          className="btn-danger px-1.5 py-0.5 text-[11px] disabled:opacity-50"
+                          title={
+                            row.input.id && onMutateTrashedProxies
+                              ? t("oc.proxy.moveToTrash")
+                              : t("oc.common.remove")
+                          }
+                          className={
+                            row.input.id && onMutateTrashedProxies
+                              ? "btn-secondary px-1.5 py-0.5 text-[11px] text-[var(--warn)] hover:text-[var(--bad)] disabled:opacity-50"
+                              : "btn-danger px-1.5 py-0.5 text-[11px] disabled:opacity-50"
+                          }
                         >
-                          {t("oc.common.remove")}
+                          {row.input.id && onMutateTrashedProxies
+                            ? t("oc.proxy.moveToTrash")
+                            : t("oc.common.remove")}
                         </button>
                       </div>
                     </td>
@@ -1063,6 +1381,8 @@ export function ProxiesPanel({
             perPageLabel={t("oc.common.perPage")}
           />
         </div>
+          </>
+        )}
       </div>
 
       {/* Right: Add Proxies + Proxyfile & Bindings + WARP */}
@@ -1197,19 +1517,47 @@ export function ProxiesPanel({
         }}
       />
 
-      {/* Confirm Remove Modal */}
+      {/* Confirm Trash / Remove Modal */}
       <ConfirmModal
         open={pendingRemoveTargets !== null}
-        title={t("oc.proxy.removeTitle")}
-        message={t("oc.proxy.removeConfirm", pendingRemoveTargets?.length ?? 0)}
-        confirmLabel={t("oc.common.remove")}
+        title={
+          onMutateTrashedProxies && pendingRemoveTargets?.some((r) => Boolean(r.input.id))
+            ? t("oc.proxy.trashTitle")
+            : t("oc.proxy.removeTitle")
+        }
+        message={
+          onMutateTrashedProxies && pendingRemoveTargets?.some((r) => Boolean(r.input.id))
+            ? t("oc.proxy.trashConfirm", pendingRemoveTargets?.length ?? 0)
+            : t("oc.proxy.removeConfirm", pendingRemoveTargets?.length ?? 0)
+        }
+        confirmLabel={
+          onMutateTrashedProxies && pendingRemoveTargets?.some((r) => Boolean(r.input.id))
+            ? t("oc.proxy.moveToTrash")
+            : t("oc.common.remove")
+        }
         cancelLabel={t("oc.common.cancel")}
-        danger
+        danger={!onMutateTrashedProxies || !pendingRemoveTargets?.some((r) => Boolean(r.input.id))}
         busy={deletingProxies}
         onCancel={() => setPendingRemoveTargets(null)}
         onConfirm={() => {
           const targets = pendingRemoveTargets ?? [];
           void executeRemove(targets);
+        }}
+      />
+
+      {/* Confirm Permanent Delete From Trash */}
+      <ConfirmModal
+        open={pendingDeleteForeverIds !== null}
+        title={t("oc.proxy.deleteForeverTitle")}
+        message={t("oc.proxy.deleteForeverConfirm", pendingDeleteForeverIds?.length ?? 0)}
+        confirmLabel={t("oc.proxy.deleteForever")}
+        cancelLabel={t("oc.common.cancel")}
+        danger
+        busy={deletingProxies}
+        onCancel={() => setPendingDeleteForeverIds(null)}
+        onConfirm={() => {
+          const ids = pendingDeleteForeverIds ?? [];
+          void executeDeleteForeverTrashed(ids);
         }}
       />
 

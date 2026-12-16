@@ -45,6 +45,7 @@ type AuthManager struct {
 	sessions       map[[sha256.Size]byte]SessionInfo
 	attempts       map[string][]time.Time
 	reauthFailures []time.Time
+	reauthInFlight int
 	nextPrune      time.Time
 	generation     uint64
 	argonSlots     chan struct{}
@@ -262,8 +263,11 @@ func (a *AuthManager) ReauthRateLimitStatus() (bool, int) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	failures := a.pruneReauthFailuresLocked(now)
-	if len(failures) < maxReauthFailures {
+	if len(failures)+a.reauthInFlight < maxReauthFailures {
 		return false, 0
+	}
+	if len(failures) == 0 {
+		return true, int(reauthWindow / time.Second)
 	}
 	remaining := failures[0].Add(reauthWindow).Sub(now)
 	if remaining < time.Second {
@@ -282,20 +286,36 @@ func (a *AuthManager) VerifyAdminPasswordChecked(password string) (bool, bool) {
 	now := time.Now()
 	a.mu.Lock()
 	failures := a.pruneReauthFailuresLocked(now)
-	if len(failures) >= maxReauthFailures {
+	if len(failures)+a.reauthInFlight >= maxReauthFailures {
 		a.mu.Unlock()
 		return false, true
 	}
+	a.reauthInFlight++
 	a.mu.Unlock()
+
+	accounted := false
+	defer func() {
+		if !accounted {
+			a.mu.Lock()
+			a.reauthInFlight--
+			a.mu.Unlock()
+		}
+	}()
 
 	a.argonSlots <- struct{}{}
 	defer func() { <-a.argonSlots }()
 	cfg := a.store.authConfig()
-	ok := security.VerifyPassword(cfg.PasswordHash, password) && cfg == a.store.authConfig()
+	ok := false
+	if security.VerifyPassword(cfg.PasswordHash, password) {
+		latest := a.store.authConfig()
+		ok = cfg.Username == latest.Username && cfg.PasswordHash == latest.PasswordHash
+	}
 
 	now = time.Now()
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	a.reauthInFlight--
+	accounted = true
 	if ok {
 		a.reauthFailures = nil
 		return true, false
@@ -324,7 +344,9 @@ func (a *AuthManager) InvalidateAll() {
 func (s *ConfigStore) authConfig() AuthConfig {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.current.Hub.Auth
+	cfg := s.current.Hub.Auth
+	cfg.RequireReauthForReveal = cloneBoolPtr(cfg.RequireReauthForReveal)
+	return cfg
 }
 
 func requestHTTPS(r *http.Request) bool {

@@ -12,6 +12,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"unified2api/internal/compression"
 	"unified2api/internal/security"
 )
 
@@ -31,16 +32,19 @@ type APIKeyView struct {
 	MaskedKey      string                          `json:"masked_key"`
 	Scopes         []string                        `json:"scopes"`
 	ProviderScopes map[ProviderID]ProviderKeyScope `json:"provider_scopes,omitempty"`
+	Compression    *compression.KeyOverride        `json:"compression,omitempty"`
 	Enabled        bool                            `json:"enabled"`
 	CreatedAt      string                          `json:"created_at"`
 	Usage          APIKeyUsage                     `json:"usage"`
 }
 
 type APIKeyPatch struct {
-	Name           *string                          `json:"name"`
-	Scopes         *[]string                        `json:"scopes"`
-	ProviderScopes *map[ProviderID]ProviderKeyScope `json:"provider_scopes"`
-	Enabled        *bool                            `json:"enabled"`
+	Name             *string                          `json:"name"`
+	Scopes           *[]string                        `json:"scopes"`
+	ProviderScopes   *map[ProviderID]ProviderKeyScope `json:"provider_scopes"`
+	Compression      *compression.KeyOverride         `json:"compression,omitempty"`
+	ClearCompression bool                             `json:"clear_compression,omitempty"`
+	Enabled          *bool                            `json:"enabled"`
 }
 
 type KeyStore struct {
@@ -91,6 +95,7 @@ func (s *KeyStore) AuthenticateToken(token string) (APIKeyRecord, bool) {
 	}
 	found.Scopes = slices.Clone(found.Scopes)
 	found.ProviderScopes = cloneProviderKeyScopes(found.ProviderScopes)
+	found.Compression = compression.CloneKeyOverride(found.Compression)
 	return found, true
 }
 
@@ -127,17 +132,34 @@ func (s *KeyStore) ListMasked() []APIKeyView {
 }
 
 func (s *KeyStore) Create(name, customKey string, scopes []string, providerScopes ...map[ProviderID]ProviderKeyScope) (APIKeyRecord, error) {
+	var ps map[ProviderID]ProviderKeyScope
+	if len(providerScopes) > 0 {
+		ps = providerScopes[0]
+	}
+	return s.CreateWithCompression(name, customKey, scopes, ps, nil)
+}
+
+func (s *KeyStore) CreateWithCompression(
+	name, customKey string,
+	scopes []string,
+	providerScopes map[ProviderID]ProviderKeyScope,
+	compOverride *compression.KeyOverride,
+) (APIKeyRecord, error) {
 	normalized, err := normalizeKeyScopes(scopes)
 	if err != nil {
 		return APIKeyRecord{}, err
 	}
 	var normalizedProviderScopes map[ProviderID]ProviderKeyScope
-	if len(providerScopes) > 0 && len(providerScopes[0]) > 0 {
-		normalizedProviderScopes, err = normalizeProviderKeyScopes(providerScopes[0])
+	if len(providerScopes) > 0 {
+		normalizedProviderScopes, err = normalizeProviderKeyScopes(providerScopes)
 		if err != nil {
 			return APIKeyRecord{}, err
 		}
 		normalizedProviderScopes = pruneProviderScopesByAllowed(normalizedProviderScopes, normalized)
+	}
+	normalizedComp, err := compression.NormalizeKeyOverride(compOverride)
+	if err != nil {
+		return APIKeyRecord{}, err
 	}
 	if customKey == "" {
 		customKey = "sk-u2a-" + randomHex(24)
@@ -150,7 +172,7 @@ func (s *KeyStore) Create(name, customKey string, scopes []string, providerScope
 	}
 	rec := APIKeyRecord{
 		ID: randomHex(16), Name: strings.TrimSpace(name), Key: customKey, Scopes: normalized,
-		ProviderScopes: normalizedProviderScopes, Enabled: true, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
+		ProviderScopes: normalizedProviderScopes, Compression: normalizedComp, Enabled: true, CreatedAt: time.Now().UTC().Format(time.RFC3339Nano),
 	}
 	_, err = s.store.UpdateHub(func(cfg *HubConfig) error {
 		if len(cfg.APIKeys) >= maxAPIKeys {
@@ -169,6 +191,7 @@ func (s *KeyStore) Create(name, customKey string, scopes []string, providerScope
 	}
 	rec.Scopes = slices.Clone(rec.Scopes)
 	rec.ProviderScopes = cloneProviderKeyScopes(rec.ProviderScopes)
+	rec.Compression = compression.CloneKeyOverride(rec.Compression)
 	return rec, nil
 }
 
@@ -203,9 +226,22 @@ func (s *KeyStore) Update(id string, patch APIKeyPatch) (APIKeyView, error) {
 		if patch.Enabled != nil {
 			rec.Enabled = *patch.Enabled
 		}
+		if patch.ClearCompression && patch.Compression != nil {
+			return errors.New("cannot specify both compression and clear_compression")
+		}
+		if patch.ClearCompression {
+			rec.Compression = nil
+		} else if patch.Compression != nil {
+			normComp, err := compression.NormalizeKeyOverride(patch.Compression)
+			if err != nil {
+				return err
+			}
+			rec.Compression = normComp
+		}
 		updated = *rec
 		updated.Scopes = slices.Clone(rec.Scopes)
 		updated.ProviderScopes = cloneProviderKeyScopes(rec.ProviderScopes)
+		updated.Compression = compression.CloneKeyOverride(rec.Compression)
 		return nil
 	})
 	if err != nil {
@@ -239,6 +275,7 @@ func (s *KeyStore) Reveal(id string) (APIKeyRecord, error) {
 		if rec.ID == id {
 			rec.Scopes = slices.Clone(rec.Scopes)
 			rec.ProviderScopes = cloneProviderKeyScopes(rec.ProviderScopes)
+			rec.Compression = compression.CloneKeyOverride(rec.Compression)
 			return rec, nil
 		}
 	}
@@ -354,6 +391,7 @@ func maskedKey(rec APIKeyRecord, usage APIKeyUsage) APIKeyView {
 	return APIKeyView{
 		ID: rec.ID, Name: rec.Name, MaskedKey: security.MaskValue(rec.Key),
 		Scopes: slices.Clone(rec.Scopes), ProviderScopes: cloneProviderKeyScopes(rec.ProviderScopes),
-		Enabled: rec.Enabled, CreatedAt: rec.CreatedAt, Usage: usage,
+		Compression: compression.CloneKeyOverride(rec.Compression),
+		Enabled:     rec.Enabled, CreatedAt: rec.CreatedAt, Usage: usage,
 	}
 }

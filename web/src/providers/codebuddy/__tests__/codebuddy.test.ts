@@ -69,6 +69,33 @@ describe("CodeBuddy UI module & helpers", () => {
       url: "pool+socks5://***@[2001:db8::9]:1080#pool",
     })).toBe("socks5://[2001:db8::9]:1080");
     expect(formatCodeBuddyProxyOption({ id: "proxy-10", url: "invalid", type: "static" })).toBe("proxy-10 (static)");
+    expect(
+      formatCodeBuddyProxyOption(
+        {
+          id: "proxy-11",
+          url: "http://***@14.224.147.195:46795",
+          type: "static",
+          country_code: "VN",
+          ip_version: "ipv4",
+          clean_score: 100,
+          clean_level: "clean",
+          latency_ms: 120,
+          isp: "VNPT",
+        },
+        "vi",
+      ),
+    ).toBe("http://14.224.147.195:46795 (static) · VN · IPv4 · Sạch 100 · 120 ms · VNPT");
+    expect(
+      formatCodeBuddyProxyOption(
+        {
+          id: "proxy-12",
+          url: "http://***@103.162.30.198:34210",
+          ip_version: "ipv6",
+          country_code: "VN",
+        },
+        "en",
+      ),
+    ).toContain("IPv6-only");
   });
 
   it("summarizes quota percentage and semantic tones", () => {

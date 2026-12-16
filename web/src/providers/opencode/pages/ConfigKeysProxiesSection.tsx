@@ -118,7 +118,7 @@ export function ConfigKeysProxiesSection({
   onProxyBindingsChange,
   onWarpChange,
   onProxyInputsChange,
-  onDeleteSavedProxies,
+  onMutateTrashedProxies,
   onProxyDraftDirtyChange,
   onReloadConfig,
 }: {
@@ -140,7 +140,7 @@ export function ConfigKeysProxiesSection({
   onProxyBindingsChange: (next: string) => void;
   onWarpChange: (next: WarpFormState) => void;
   onProxyInputsChange: (next: OpenCodeSecretInput[]) => void;
-  onDeleteSavedProxies: (ids: string[]) => Promise<boolean>;
+  onMutateTrashedProxies: (action: "trash" | "restore" | "delete_forever", ids: string[]) => Promise<boolean>;
   onProxyDraftDirtyChange: (dirty: boolean) => void;
   onReloadConfig?: () => Promise<void> | void;
 }) {
@@ -215,6 +215,7 @@ export function ConfigKeysProxiesSection({
       >
         <ProxiesPanel
           savedProxies={config?.proxies ?? EMPTY_PROXIES}
+          trashedProxies={config?.trashed_proxies ?? EMPTY_PROXIES}
           resetNonce={resetNonce}
           locked={mutating}
           proxyfile={proxyfile}
@@ -224,7 +225,7 @@ export function ConfigKeysProxiesSection({
           onProxyBindingsChange={onProxyBindingsChange}
           onWarpChange={onWarpChange}
           onInputsChange={onProxyInputsChange}
-          onDeleteSavedProxies={onDeleteSavedProxies}
+          onMutateTrashedProxies={onMutateTrashedProxies}
           onDraftDirtyChange={onProxyDraftDirtyChange}
           onReloadConfig={onReloadConfig}
         />

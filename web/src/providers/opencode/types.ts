@@ -1,6 +1,9 @@
+import type { ProxyIntel } from "../../lib/proxyIntel";
+
 export interface OpenCodeSecretView {
   id: string;
   display: string;
+  intel?: ProxyIntel;
 }
 
 export interface OpenCodeSecretInput {
@@ -43,6 +46,7 @@ export interface OpenCodeConfigView {
     source_ipv6?: string;
   };
   proxies: OpenCodeSecretView[];
+  trashed_proxies?: OpenCodeSecretView[];
   proxyfile: string;
   proxy_bindings?: Record<string, string>;
   upstream: {
@@ -111,6 +115,7 @@ export interface OpenCodeConfigPutPayload {
     source_ipv6: string;
   };
   proxies: OpenCodeSecretInput[];
+  trashed_proxies?: OpenCodeSecretInput[];
   proxyfile: string;
   proxy_bindings: Record<string, string>;
   prefer: string;
@@ -321,6 +326,7 @@ export interface OpenCodeProxyStatus {
   rate_limit_reason?: string;
   blocked_until?: string;
   ewma_latency_ms?: number;
+  intel?: ProxyIntel;
 }
 
 export interface OpenCodeAnonymousPoolSummary {
@@ -462,6 +468,7 @@ export interface OpenCodeProxyCheckResult {
   reason: string;
   latency_ms: number;
   status?: number;
+  intel?: ProxyIntel;
 }
 
 export interface OpenCodeRotationSwitch {

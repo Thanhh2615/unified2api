@@ -32,6 +32,15 @@ import { ClaudeScopePicker } from "./ClaudeScopePicker";
 import { CmdCodeScopePicker } from "./CmdCodeScopePicker";
 import { ProviderAccountScopePicker } from "./ProviderAccountScopePicker";
 import type { APIKeyView, ProviderSummary } from "../../types/hub";
+import type {
+  CompressionCombo,
+  KeyCompressionMode,
+  KeyCompressionOverride,
+} from "../../types/compression";
+import {
+  normalizeKeyCompressionOverride,
+  validateKeyCompressionOverride,
+} from "../compression/helpers";
 
 export type AccountScopedProviderId = "claude" | "cmdcode" | "codebuddy" | "chatgpt";
 
@@ -55,6 +64,7 @@ export interface KeyScopesDraftValue {
   cmdcode: CmdCodeScopeDraft;
   codebuddy: CodeBuddyScopeDraft;
   chatgpt: ChatGPTScopeDraft;
+  compression?: KeyCompressionOverride;
 }
 
 export function toggleScopeList(current: readonly string[], target: string): string[] {
@@ -78,12 +88,17 @@ function cloneScopeDraft(draft: ProviderScopeDraft): ProviderScopeDraft {
 }
 
 function cloneKeyScopesDraft(value: KeyScopesDraftValue): KeyScopesDraftValue {
+  const normCompression = normalizeKeyCompressionOverride(value.compression);
   return {
     scopes: value.scopes.length > 0 ? [...value.scopes] : ["*"],
     claude: cloneScopeDraft(value.claude),
     cmdcode: cloneScopeDraft(value.cmdcode),
     codebuddy: cloneScopeDraft(value.codebuddy),
     chatgpt: cloneScopeDraft(value.chatgpt),
+    compression:
+      normCompression.mode === "combo"
+        ? { mode: "combo", combo_id: normCompression.combo_id }
+        : { mode: normCompression.mode },
   };
 }
 
@@ -135,17 +150,24 @@ export function ScopeSummaryBadges({
   cmdcodeAccountNameMap,
   codebuddyAccountNameMap,
   chatgptAccountNameMap,
+  compressionComboNameMap,
 }: {
-  row: Pick<APIKeyView, "scopes" | "provider_scopes">;
+  row: Pick<APIKeyView, "scopes" | "provider_scopes" | "compression">;
   cmdcodeAccountNameMap: ReadonlyMap<string, string>;
   codebuddyAccountNameMap: ReadonlyMap<string, string>;
   chatgptAccountNameMap: ReadonlyMap<string, string>;
+  compressionComboNameMap?: ReadonlyMap<string, string>;
 }) {
   const { t } = useI18n();
   const claudeSummary = summarizeClaudeScope(row);
   const cmdcodeSummary = summarizeCmdCodeScope(row);
   const codebuddySummary = summarizeCodeBuddyScope(row);
   const chatgptSummary = summarizeChatGPTScope(row);
+  const compressionNorm = normalizeKeyCompressionOverride(row.compression);
+  const compressionComboLabel =
+    compressionNorm.mode === "combo"
+      ? compressionComboNameMap?.get(compressionNorm.combo_id) || compressionNorm.combo_id
+      : "";
 
   const singleCmdCodeLabel =
     cmdcodeSummary?.mode === "accounts" && cmdcodeSummary.singleAccountId
@@ -212,6 +234,15 @@ export function ScopeSummaryBadges({
           </Badge>
         </span>
       )}
+      {compressionNorm.mode !== "inherit" && (
+        <Badge tone={compressionNorm.mode === "off" ? "neutral" : "accent"} dot={false}>
+          {compressionNorm.mode === "off"
+            ? t("hub.keys.compressionBadgeOff")
+            : compressionNorm.mode === "safe"
+              ? t("hub.keys.compressionBadgeSafe")
+              : t("hub.keys.compressionBadgeCombo", compressionComboLabel)}
+        </Badge>
+      )}
     </div>
   );
 }
@@ -228,6 +259,7 @@ export interface KeyScopesModalProps {
   cmdcodeAccounts: readonly CmdCodeScopeAccountOption[];
   codebuddyAccounts: readonly CodeBuddyScopeAccountOption[];
   chatgptAccounts: readonly ChatGPTScopeAccountOption[];
+  compressionCombos?: readonly CompressionCombo[];
   onClose: () => void;
   onConfirm: (next: KeyScopesDraftValue) => Promise<void> | void;
 }
@@ -244,6 +276,7 @@ export function KeyScopesModal({
   cmdcodeAccounts,
   codebuddyAccounts,
   chatgptAccounts,
+  compressionCombos = [],
   onClose,
   onConfirm,
 }: KeyScopesModalProps) {
@@ -333,6 +366,13 @@ export function KeyScopesModal({
       pushToast(message, "bad");
       return;
     }
+    const compErr = validateKeyCompressionOverride(draft.compression);
+    if (compErr) {
+      const message = t(compErr);
+      setValidationError(message);
+      pushToast(message, "bad");
+      return;
+    }
     setValidationError("");
     await onConfirm(cloneKeyScopesDraft(draft));
   };
@@ -341,6 +381,10 @@ export function KeyScopesModal({
     providerNameMap.get(activeProvider) ?? DEFAULT_SCOPED_PROVIDER_NAMES[activeProvider];
   const activeProviderAllowed = allowsProvider(draft.scopes, activeProvider);
   const isWildcard = draft.scopes.includes("*");
+  const normCompression = normalizeKeyCompressionOverride(draft.compression);
+  const hasSelectedComboInList =
+    normCompression.combo_id !== "" &&
+    compressionCombos.some((c) => c.id === normCompression.combo_id);
 
   return (
     <Modal
@@ -546,6 +590,76 @@ export function KeyScopesModal({
                   </>
                 )}
               </div>
+            )}
+          </div>
+        </div>
+
+        {/* Per-API-Key Context Compression Override */}
+        <div className="rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-3 space-y-2">
+          <div className="space-y-0.5">
+            <span className="block text-xs font-medium text-[var(--text-1)]">
+              {t("hub.keys.compression")}
+            </span>
+            <p className="text-[11px] text-[var(--text-3)]">{t("hub.keys.compressionHint")}</p>
+          </div>
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <label className="space-y-1">
+              <span className="block text-[11px] text-[var(--text-2)]">
+                {t("hub.keys.compression")}
+              </span>
+              <select
+                value={normCompression.mode}
+                onChange={(e) => {
+                  const nextMode = e.target.value as KeyCompressionMode;
+                  setValidationError("");
+                  setDraft((prev) => ({
+                    ...prev,
+                    compression:
+                      nextMode === "combo"
+                        ? {
+                            mode: "combo",
+                            combo_id:
+                              normCompression.combo_id || compressionCombos[0]?.id || "",
+                          }
+                        : { mode: nextMode },
+                  }));
+                }}
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              >
+                <option value="inherit">{t("hub.keys.compressionMode.inherit")}</option>
+                <option value="off">{t("hub.keys.compressionMode.off")}</option>
+                <option value="safe">{t("hub.keys.compressionMode.safe")}</option>
+                <option value="combo">{t("hub.keys.compressionMode.combo")}</option>
+              </select>
+            </label>
+
+            {normCompression.mode === "combo" && (
+              <label className="space-y-1">
+                <span className="block text-[11px] text-[var(--text-2)]">
+                  {t("hub.keys.compressionCombo")}
+                </span>
+                <select
+                  value={normCompression.combo_id}
+                  onChange={(e) => {
+                    setValidationError("");
+                    setDraft((prev) => ({
+                      ...prev,
+                      compression: { mode: "combo", combo_id: e.target.value },
+                    }));
+                  }}
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+                >
+                  <option value="">{t("hub.keys.compressionComboPlaceholder")}</option>
+                  {!hasSelectedComboInList && normCompression.combo_id !== "" && (
+                    <option value={normCompression.combo_id}>{normCompression.combo_id}</option>
+                  )}
+                  {compressionCombos.map((combo) => (
+                    <option key={combo.id} value={combo.id}>
+                      {combo.name} ({combo.id})
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
           </div>
         </div>

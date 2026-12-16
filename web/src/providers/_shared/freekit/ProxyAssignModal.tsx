@@ -2,8 +2,10 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import { AlertTriangle, ArrowRight, Check, Loader2, Search, Unlink } from "lucide-react";
 import { Badge } from "../../../components/Badge";
 import { Modal } from "../../../components/Modal";
+import { ProxyIntelInlineBadges } from "../../../components/ProxyIntelCells";
 import { useToast } from "../../../components/Toast";
 import { findUniqueProxyMatch } from "../../../lib/format";
+import { formatIPv6CompatibilityWarning, formatProxyIntelCompact } from "../../../lib/proxyIntel";
 import { claudeApi } from "../../claude/api";
 import { listGeminiCookies, listGeminiProxies } from "../../gemini/api";
 import { chatgptApi } from "../../chatgpt/api";
@@ -58,6 +60,7 @@ export function ProxyAssignModal({
 }: ProxyAssignModalProps) {
   const { t, lang } = useFreeKitI18n();
   const { pushToast } = useToast();
+  const activeProxies = useMemo(() => proxies.filter((p) => !p.trashed), [proxies]);
 
   const [mode, setMode] = useState<ProxyAssignMode>("one_to_one");
   const [onlyUnassigned, setOnlyUnassigned] = useState(true);
@@ -86,19 +89,19 @@ export function ProxyAssignModal({
     initializedForOpen.current = true;
     const defaultProxies =
       initialSelectedProxyIds.length > 0
-        ? Array.from(initialSelectedProxyIds)
-        : proxies.filter((p) => !isProxyProfileUnhealthy(p)).map((p) => p.id);
+        ? Array.from(initialSelectedProxyIds).filter((id) => activeProxies.some((p) => p.id === id))
+        : activeProxies.filter((p) => !isProxyProfileUnhealthy(p)).map((p) => p.id);
     const resolvedMode: ProxyAssignMode =
       initialMode ?? (defaultProxies.length === 1 && entryPoint === "proxy-first" ? "single" : "one_to_one");
     setMode(resolvedMode);
     setOnlyUnassigned(true);
     setSkipUnhealthy(true);
     setSelectedProxyIds(defaultProxies);
-    setTargetProxyId(defaultProxies[0] ?? proxies[0]?.id ?? "");
+    setTargetProxyId(defaultProxies[0] ?? activeProxies[0]?.id ?? "");
     setSelectedAccountKeys(Array.from(initialSelectedAccountKeys));
     setAccountFilterProvider("all");
     setAccountSearch("");
-  }, [open, entryPoint, initialMode, initialSelectedProxyIds, initialSelectedAccountKeys, proxies]);
+  }, [open, entryPoint, initialMode, initialSelectedProxyIds, initialSelectedAccountKeys, activeProxies]);
 
   // Load per-account proxyable provider accounts when opened from FreePoolPage (proxy-first) without pre-loaded accounts.
   useEffect(() => {
@@ -142,7 +145,7 @@ export function ProxyAssignModal({
         const geminiProxyMap = new Map<number, { name: string; url: string }>();
         if (geminiProxiesRes.status === "fulfilled") {
           const gProxies = geminiProxiesRes.value.items ?? [];
-          setLoadedGeminiHasProxies(gProxies.length > 0);
+          setLoadedGeminiHasProxies(gProxies.some((p) => !p.trashed));
           for (const gp of gProxies) {
             geminiProxyMap.set(gp.id, { name: gp.name, url: gp.url });
           }
@@ -278,14 +281,14 @@ export function ProxyAssignModal({
   const candidateProxies = useMemo(() => {
     if (mode === "single") {
       if (!targetProxyId) return [];
-      const found = proxies.find((p) => p.id === targetProxyId);
+      const found = activeProxies.find((p) => p.id === targetProxyId);
       return found ? [found] : [];
     }
     if (selectedProxyIds.length > 0) {
-      return proxies.filter((p) => selectedProxySet.has(p.id));
+      return activeProxies.filter((p) => selectedProxySet.has(p.id));
     }
     return [];
-  }, [mode, targetProxyId, proxies, selectedProxyIds.length, selectedProxySet]);
+  }, [mode, targetProxyId, activeProxies, selectedProxyIds.length, selectedProxySet]);
 
   const preview = useMemo(
     () =>
@@ -344,7 +347,7 @@ export function ProxyAssignModal({
   };
 
   const handleSelectHealthyProxies = () => {
-    setSelectedProxyIds(proxies.filter((p) => !isProxyProfileUnhealthy(p)).map((p) => p.id));
+    setSelectedProxyIds(activeProxies.filter((p) => !isProxyProfileUnhealthy(p)).map((p) => p.id));
   };
 
   const handleApply = async () => {
@@ -465,14 +468,16 @@ export function ProxyAssignModal({
               onChange={(e) => setTargetProxyId(e.target.value)}
               className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
-              {proxies.length === 0 ? (
+              {activeProxies.length === 0 ? (
                 <option value="">{t("freekit.assign.noProxiesAvailable")}</option>
               ) : (
-                proxies.map((px) => {
+                activeProxies.map((px) => {
                   const unhealthy = isProxyProfileUnhealthy(px);
+                  const intelSummary = formatProxyIntelCompact(px, lang);
                   return (
                     <option key={px.id} value={px.id} disabled={skipUnhealthy && unhealthy}>
-                      {px.name} ({px.masked_url ?? px.url}) · {t("freekit.pool.colAssigned")}:{" "}
+                      {px.name} ({px.masked_url ?? px.url})
+                      {intelSummary ? ` · ${intelSummary}` : ""} · {t("freekit.pool.colAssigned")}:{" "}
                       {px.assigned_count ?? 0}
                       {unhealthy ? ` [${t("freekit.status.degraded")}]` : ""}
                     </option>
@@ -480,6 +485,15 @@ export function ProxyAssignModal({
                 })
               )}
             </select>
+            {(() => {
+              const picked = activeProxies.find((px) => px.id === targetProxyId);
+              if (!picked || (picked.ip_version ?? "").toLowerCase() !== "ipv6") return null;
+              return (
+                <div className="rounded-[var(--r-sm)] border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-1.5 text-[11px] text-[var(--warn)]">
+                  {formatIPv6CompatibilityWarning(lang)}
+                </div>
+              );
+            })()}
           </label>
         )}
 
@@ -487,7 +501,7 @@ export function ProxyAssignModal({
           <div className="rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] overflow-hidden">
             <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] px-3 py-2">
               <span className="font-medium text-[var(--text-1)]">
-                {t("freekit.assign.chooseProxies", selectedProxyIds.length, proxies.length)}
+                {t("freekit.assign.chooseProxies", selectedProxyIds.length, activeProxies.length)}
               </span>
               <div className="flex items-center gap-1.5">
                 <button
@@ -506,13 +520,13 @@ export function ProxyAssignModal({
                 </button>
               </div>
             </div>
-            {proxies.length === 0 ? (
+            {activeProxies.length === 0 ? (
               <div className="px-3 py-4 text-center text-[var(--text-3)]">
                 {t("freekit.assign.noProxiesAvailable")}
               </div>
             ) : (
               <div className="max-h-36 overflow-y-auto divide-y divide-[var(--border-1)]">
-                {proxies.map((px) => {
+                {activeProxies.map((px) => {
                   const checked = selectedProxySet.has(px.id);
                   const unhealthy = isProxyProfileUnhealthy(px);
                   return (
@@ -530,6 +544,7 @@ export function ProxyAssignModal({
                         <span className="font-mono text-[var(--text-1)] truncate">
                           {px.masked_url ?? px.url}
                         </span>
+                        <ProxyIntelInlineBadges intel={px} lang={lang} />
                         {unhealthy && <Badge tone="warn">{t("freekit.status.degraded")}</Badge>}
                       </div>
                       <span className="shrink-0 font-mono text-[11px] text-[var(--text-3)] tabular-nums">

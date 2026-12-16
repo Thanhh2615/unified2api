@@ -53,7 +53,7 @@ export interface ProxyAssignPreviewResult {
 export const GEMINI_ACCOUNTS_PER_IP_WARNING_THRESHOLD = 3;
 
 export function isProxyProfileUnhealthy(px: SharedProxyProfile): boolean {
-  return !px.enabled || px.paused || (px.consecutive_failures ?? 0) >= 2;
+  return Boolean(px.trashed) || !px.enabled || px.paused || (px.consecutive_failures ?? 0) >= 2;
 }
 
 export function formatUnassignedLabel(
@@ -133,6 +133,9 @@ export function planProxyAssignmentPreview(
     proxyLoadsAfter[id] = load;
     geminiLoadsAfter[id] = Math.max(0, Number(px.assigned_by_provider?.["gemini"] ?? 0) || 0);
     proxyNameById.set(id, px.name || px.masked_url || px.url || id);
+    if (px.trashed) {
+      continue;
+    }
     if (skipUnhealthy && isProxyProfileUnhealthy(px)) {
       continue;
     }

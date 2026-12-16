@@ -1,0 +1,121 @@
+{
+  "language": "en",
+  "category": "ultra",
+  "rules": [
+    {
+      "name": "articles",
+      "pattern": "\\b(?:[Aa]n|[Aa]|[Tt]he)\\s+([a-z])",
+      "replacement": "$1",
+      "case_sensitive": true,
+      "passes": 2,
+      "context": "all",
+      "category": "terse",
+      "min_intensity": "full",
+      "description": "Drop English articles before lowercase words while preserving proper nouns and acronyms."
+    },
+    {
+      "name": "leader_phrases",
+      "pattern": "^(?:i'?ll|i will|i can|i'?d|let me|you can|we will|we can|let'?s)\\s+([a-z])",
+      "replacement": "$1",
+      "multiline": true,
+      "context": "all",
+      "category": "terse",
+      "min_intensity": "full",
+      "description": "Remove line-leading helper phrases before action verbs."
+    },
+    {
+      "name": "ultra_abbreviations",
+      "pattern": "\\bdatabase\\b",
+      "replacement": "DB",
+      "context": "all",
+      "category": "ultra",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'database' to 'DB'."
+    },
+    {
+      "name": "ultra_config_abbreviation",
+      "pattern": "\\bconfiguration\\b",
+      "replacement": "config",
+      "context": "all",
+      "category": "ultra",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'configuration' to 'config'."
+    },
+    {
+      "name": "ultra_function_abbreviation",
+      "pattern": "\\bfunction\\b",
+      "replacement": "fn",
+      "context": "all",
+      "category": "ultra",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'function' to 'fn'."
+    },
+    {
+      "name": "ultra_request_abbreviation",
+      "pattern": "\\brequest\\b",
+      "replacement": "req",
+      "context": "all",
+      "category": "ultra",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'request' to 'req'."
+    },
+    {
+      "name": "ultra_response_abbreviation",
+      "pattern": "\\bresponse\\b",
+      "replacement": "res",
+      "context": "all",
+      "category": "ultra",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'response' to 'res'."
+    },
+    {
+      "name": "ultra_implementation_abbreviation",
+      "pattern": "\\bimplementation\\b",
+      "replacement": "impl",
+      "context": "all",
+      "category": "ultra",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'implementation' to 'impl'."
+    },
+    {
+      "name": "ultra_authentication_abbreviation",
+      "pattern": "\\bauthentication\\b",
+      "replacement": "auth",
+      "context": "all",
+      "category": "ultra",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'authentication' to 'auth'."
+    },
+    {
+      "name": "ultra_authorization_abbreviation",
+      "pattern": "\\bauthorization\\b",
+      "replacement": "authz",
+      "context": "all",
+      "category": "ultra",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'authorization' to 'authz'."
+    },
+    {
+      "name": "ultra_application_abbreviation",
+      "pattern": "\\bapplication\\b",
+      "replacement": "app",
+      "context": "all",
+      "category": "ultra",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'application' to 'app'."
+    },
+    {
+      "name": "ultra_dependency_abbreviation",
+      "pattern": "\\b(?:dependency|dependencies)\\b",
+      "replacement": "dep",
+      "replacement_map": {
+        "dependency": "dep",
+        "dependencies": "deps"
+      },
+      "context": "all",
+      "category": "ultra",
+      "min_intensity": "ultra",
+      "description": "Abbreviate 'dependency' and 'dependencies' to 'dep' and 'deps'."
+    }
+  ]
+}

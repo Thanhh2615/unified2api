@@ -1,0 +1,89 @@
+{
+  "language": "en",
+  "category": "context",
+  "rules": [
+    {
+      "name": "compound_collapse",
+      "pattern": "\\band any potential\\b",
+      "replacement": "",
+      "context": "all",
+      "min_intensity": "full",
+      "description": "Drop redundant compound qualifier 'and any potential'."
+    },
+    {
+      "name": "explanatory_prefix",
+      "pattern": "\\b(?:The function appears to be handling|The code seems to|The class is|This module is)\\b",
+      "replacement": "Function:",
+      "replacement_map": {
+        "the function appears to be handling": "Function:",
+        "the code seems to": "Code:",
+        "the class is": "Class:",
+        "this module is": "Module:"
+      },
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Condense verbose explanatory lead-ins into compact labels."
+    },
+    {
+      "name": "question_to_directive",
+      "pattern": "\\b(?:Can you explain why|Could you show me how|Would you tell me|Can you tell me)\\b\\s*",
+      "replacement": "Explain why ",
+      "replacement_map": {
+        "can you explain why": "Explain why ",
+        "could you show me how": "Show how ",
+        "would you tell me": "Tell me ",
+        "can you tell me": "Tell me "
+      },
+      "context": "user",
+      "min_intensity": "lite",
+      "description": "Rewrite polite question lead-ins into direct directives."
+    },
+    {
+      "name": "context_setup",
+      "pattern": "\\b(?:I have the following code|Here is my code|Below is the code)\\b\\s*[:.]?\\s*",
+      "replacement": "Code:",
+      "context": "user",
+      "min_intensity": "lite",
+      "description": "Shorten verbose code introduction headers to 'Code:'."
+    },
+    {
+      "name": "intent_clarification",
+      "pattern": "\\b(?:What I'm trying to do is|My objective is to|What I need is|I'm aiming to)\\b\\s*",
+      "replacement": "Goal:",
+      "context": "user",
+      "min_intensity": "lite",
+      "description": "Condense intent preamble phrases into 'Goal:'."
+    },
+    {
+      "name": "background_removal",
+      "pattern": "\\b(?:As you may know,?\\s*|As we discussed earlier,?\\s*)",
+      "replacement": "",
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Remove redundant conversational background lead-ins."
+    },
+    {
+      "name": "meta_commentary",
+      "pattern": "^(?:Note that|Keep in mind that|Remember that)\\b\\s*",
+      "replacement": "",
+      "multiline": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Strip line-leading meta commentary markers."
+    },
+    {
+      "name": "purpose_statement",
+      "pattern": "\\b(?:for the purpose of|with the goal of|in an effort to|for every)\\b",
+      "replacement": "for",
+      "replacement_map": {
+        "for the purpose of": "for",
+        "with the goal of": "to",
+        "in an effort to": "to",
+        "for every": "per"
+      },
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Shorten verbose purpose phrases into compact prepositions."
+    }
+  ]
+}

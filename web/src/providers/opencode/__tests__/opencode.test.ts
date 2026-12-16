@@ -1237,7 +1237,24 @@ describe("opencode pure helpers", () => {
 
     const proxiesHtml = renderWithProviders(
       createElement(ProxiesPanel, {
-        savedProxies: [{ id: "p1", display: "http://1.1.1.1:8080" }],
+        savedProxies: [
+          {
+            id: "p1",
+            display: "http://1.1.1.1:8080",
+            intel: {
+              exit_ip: "14.224.147.195",
+              ip_version: "ipv4",
+              country_code: "VN",
+              city: "Hanoi",
+              isp: "VNPT",
+              clean_score: 100,
+              clean_level: "clean",
+              ip_type: "residential",
+              latency_ms: 140,
+            },
+          },
+        ],
+        trashedProxies: [{ id: "p-trash", display: "http://2.2.2.2:8080" }],
         resetNonce: 0,
         locked: false,
         proxyfile: "",
@@ -1247,12 +1264,15 @@ describe("opencode pure helpers", () => {
         onProxyBindingsChange: () => {},
         onWarpChange: () => {},
         onInputsChange: () => {},
-        onDeleteSavedProxies: async () => true,
+        onMutateTrashedProxies: async () => true,
       }),
     );
     expect(proxiesHtml).not.toContain("Blacklist 429:");
     expect(proxiesHtml).toContain('<option value="25" selected="">25</option>');
     expect(proxiesHtml).toContain('<option value="20">20</option>');
+    expect(proxiesHtml).toContain("14.224.147.195");
+    expect(proxiesHtml).toContain("VNPT");
+    expect(proxiesHtml).toContain("Thùng rác (1)");
 
     const overviewPanelsHtml = renderWithProviders(
       createElement(OverviewRuntimePanels, {
@@ -1294,5 +1314,108 @@ describe("opencode pure helpers", () => {
     const overviewHtml = renderWithProviders(createElement(OpenCodeOverviewPage));
     expect(overviewHtml).toContain('aria-expanded="true"');
     expect(overviewHtml).toContain("Danh sách kiểm tra sẵn sàng");
+  });
+
+  it("moves OpenCode proxies between active and trashed buckets by ID without dropping config", async () => {
+    const { persistOpenCodeProxyTrashMutation, classifyProxyCheckResponse } = await import("../helpers");
+
+    const classified = classifyProxyCheckResponse({
+      ok: true,
+      state: "available",
+      reason: "ok",
+      latency_ms: 180,
+      status: 200,
+      intel: {
+        exit_ip: "203.0.113.10",
+        ip_version: "ipv4",
+        country_code: "US",
+        clean_score: 92,
+        clean_level: "clean",
+      },
+    });
+    expect(classified.intel?.country_code).toBe("US");
+    expect(classified.intel?.clean_score).toBe(92);
+
+    let cfg: import("../types").OpenCodeConfigView = {
+      embedded: true,
+      listen: "127.0.0.1:9000",
+      server_keys: [],
+      zen_keys: [{ id: "z1", display: "sk-***1" }],
+      go_keys: [],
+      anonymous: true,
+      keys_direct: false,
+      warp: { enabled: false, pool_size: 2, stack: "ipv6" },
+      proxies: [
+        { id: "px1", display: "http://***@1.1.1.1:8080" },
+        { id: "px2", display: "http://***@2.2.2.2:8080" },
+      ],
+      trashed_proxies: [],
+      proxyfile: "",
+      upstream: { zen: "https://zen", go: "https://go", anonymous: "https://anon" },
+      retry: { max_attempts: 3, timeout_seconds: 60 },
+      models: { refresh_seconds: 300 },
+      performance: {
+        max_idle_conns: 100,
+        max_idle_conns_per_host: 20,
+        max_conns_per_host: 0,
+        idle_conn_timeout_seconds: 90,
+        connect_timeout_seconds: 15,
+        failure_cooldown_seconds: 60,
+        attempt_timeout_seconds: 60,
+      },
+      logging: { level: "info", ring_size: 2000 },
+      prefer: "go",
+      webui: { enabled: false, listen: "", username: "", session_ttl_minutes: 60 },
+      effective: { listen: "", webui_listen: "", webui_enabled: false },
+    };
+
+    const putPayloads: import("../types").OpenCodeConfigPutPayload[] = [];
+    const putConfig = async (payload: import("../types").OpenCodeConfigPutPayload) => {
+      putPayloads.push(payload);
+      const byId = new Map([...cfg.proxies, ...(cfg.trashed_proxies ?? [])].map((x) => [x.id, x]));
+      const pickViews = (inputs: readonly import("../types").OpenCodeSecretInput[]) =>
+        inputs
+          .map((x) => (x.id ? byId.get(x.id) : undefined))
+          .filter((x): x is import("../types").OpenCodeSecretView => x !== undefined);
+      cfg = {
+        ...cfg,
+        proxies: pickViews(payload.proxies),
+        trashed_proxies: pickViews(payload.trashed_proxies ?? []),
+      };
+      return { result: {}, config: cfg };
+    };
+
+    await persistOpenCodeProxyTrashMutation({
+      action: "trash",
+      ids: ["px1"],
+      getConfig: async () => cfg,
+      putConfig,
+    });
+    expect(putPayloads[0]?.proxies).toEqual([{ id: "px2" }]);
+    expect(putPayloads[0]?.trashed_proxies).toEqual([{ id: "px1" }]);
+
+    await persistOpenCodeProxyTrashMutation({
+      action: "restore",
+      ids: ["px1"],
+      getConfig: async () => cfg,
+      putConfig,
+    });
+    expect(putPayloads[1]?.proxies).toEqual([{ id: "px2" }, { id: "px1" }]);
+    expect(putPayloads[1]?.trashed_proxies).toEqual([]);
+
+    await persistOpenCodeProxyTrashMutation({
+      action: "trash",
+      ids: ["px2"],
+      getConfig: async () => cfg,
+      putConfig,
+    });
+    await persistOpenCodeProxyTrashMutation({
+      action: "delete_forever",
+      ids: ["px2"],
+      getConfig: async () => cfg,
+      putConfig,
+    });
+    expect(cfg.proxies.map((p) => p.id)).toEqual(["px1"]);
+    expect(cfg.trashed_proxies).toEqual([]);
   });
 });

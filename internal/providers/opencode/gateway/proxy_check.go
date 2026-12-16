@@ -14,14 +14,16 @@ import (
 	"unified2api/internal/providers/opencode/config"
 	"unified2api/internal/providers/opencode/httpx"
 	"unified2api/internal/providers/opencode/models"
+	"unified2api/internal/proxyintel"
 )
 
 type ProxyCheckResult struct {
-	OK        bool   `json:"ok"`
-	State     string `json:"state"`
-	Reason    string `json:"reason"`
-	LatencyMS int64  `json:"latency_ms"`
-	Status    int    `json:"status,omitempty"`
+	OK        bool              `json:"ok"`
+	State     string            `json:"state"`
+	Reason    string            `json:"reason"`
+	LatencyMS int64             `json:"latency_ms"`
+	Status    int               `json:"status,omitempty"`
+	Intel     *proxyintel.Intel `json:"intel,omitempty"`
 }
 
 func (m *RuntimeController) CheckProxy(parent context.Context, value string) (result ProxyCheckResult) {
@@ -39,6 +41,7 @@ func (m *RuntimeController) CheckProxy(parent context.Context, value string) (re
 	}
 	ctx, cancel := context.WithTimeout(parent, 20*time.Second)
 	defer cancel()
+
 	performance := runtime.config.Performance
 	performance.ConnectTimeoutSeconds = min(max(performance.ConnectTimeoutSeconds, 1), 10)
 	performance.MaxIdleConns = 1
@@ -73,12 +76,33 @@ func (m *RuntimeController) CheckProxy(parent context.Context, value string) (re
 	}
 	req.Header.Set("User-Agent", userAgent)
 	req.Header.Set("x-opencode-client", "cli")
+
+	var intelCh chan proxyintel.Intel
+	if intelStore := m.proxyIntel.Load(); intelStore != nil {
+		intelCh = make(chan proxyintel.Intel, 1)
+		go func() {
+			intelCtx, intelCancel := context.WithTimeout(ctx, 10*time.Second)
+			defer intelCancel()
+			intelCh <- intelStore.Inspect(intelCtx, value)
+		}()
+	}
+	attachIntel := func(res ProxyCheckResult) ProxyCheckResult {
+		if intelCh == nil {
+			return res
+		}
+		select {
+		case in := <-intelCh:
+			res.Intel = &in
+		case <-ctx.Done():
+		}
+		return res
+	}
 	resp, err := client.Do(req)
 	if err != nil {
-		return proxyCheckFailure(ctx, value, err)
+		return attachIntel(proxyCheckFailure(ctx, value, err))
 	}
 	resp.Body.Close()
-	return proxyCheckStatus(resp.StatusCode)
+	return attachIntel(proxyCheckStatus(resp.StatusCode))
 }
 
 func proxyCheckStatus(status int) ProxyCheckResult {

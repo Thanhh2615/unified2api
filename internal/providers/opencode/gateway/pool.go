@@ -19,6 +19,7 @@ import (
 
 	"unified2api/internal/providers/opencode/config"
 	"unified2api/internal/providers/opencode/httpx"
+	"unified2api/internal/proxyintel"
 )
 
 // proxyTransport is one configured proxy route, or "direct", with its own HTTP
@@ -978,6 +979,7 @@ func transportPool(proxies []string, cfg config.PerformanceConfig, responseHeade
 				return nil, fmt.Errorf("parse proxy %s: %w", config.RedactURL(raw), err)
 			}
 			transport.Proxy = http.ProxyURL(u)
+			proxyintel.AttachConnectDiagnostics(transport)
 			proxyURL = u
 		}
 		bun, err := httpx.NewBunTransport(httpx.BunOptions{

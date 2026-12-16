@@ -180,10 +180,11 @@ export function computePoolsOverviewMetrics(
     errors60m += Math.max(0, snap.errors_60m ?? 0);
   }
 
-  // Match FreePoolPage health semantics: enabled, not paused, and no last_error.
-  const healthyProxyList = input.proxiesLoaded
-    ? input.proxies.filter((p) => p.enabled && !p.paused && !p.last_error)
+  // Match FreePoolPage health semantics: active (not trashed), enabled, not paused, and no last_error.
+  const activeProxies = input.proxiesLoaded
+    ? input.proxies.filter((p) => !p.trashed)
     : [];
+  const healthyProxyList = activeProxies.filter((p) => p.enabled && !p.paused && !p.last_error);
   const latSamples = healthyProxyList
     .map((p) => p.latency_ms)
     .filter((v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0);
@@ -200,7 +201,7 @@ export function computePoolsOverviewMetrics(
     apiCooling,
     totalCooling: claudeCooling + geminiCooling + codebuddyCooling + chatgptCooling + apiCooling,
     healthyProxies: healthyProxyList.length,
-    totalProxies: input.proxiesLoaded ? input.proxies.length : 0,
+    totalProxies: activeProxies.length,
     avgLatencyMs,
     trafficSourcesLoaded,
     trafficSourcesTotal: FREE_PROVIDER_IDS.length,

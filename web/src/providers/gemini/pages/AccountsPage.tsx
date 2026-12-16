@@ -21,6 +21,7 @@ function toStatusTagTone(tone: ReturnType<typeof geminiCookieTone>): StatusTone 
 import { useI18n } from "../../../i18n";
 import { apiRequest } from "../../../lib/api";
 import { formatProxyDisplay, formatShortDate } from "../../../lib/format";
+import { formatProxyIntelCompact } from "../../../lib/proxyIntel";
 import { BrowserBridgeModal } from "../../_shared/freekit/BrowserBridgeModal";
 import {
   checkGeminiCookie,
@@ -45,7 +46,7 @@ interface BridgeStatusLight {
 const AUTHUSER_SLOTS = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9] as const;
 
 export function AccountsPage() {
-  const { t, locale } = useI18n();
+  const { t, lang, locale } = useI18n();
   const { pushToast } = useToast();
 
   const [accounts, setAccounts] = useState<GeminiCookieAccount[]>([]);
@@ -437,11 +438,19 @@ export function AccountsPage() {
                           className="h-7 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                         >
                           <option value={0}>{t("gemini.common.auto")}</option>
-                          {proxies.map((p) => (
-                            <option key={p.id} value={p.id}>
-                              {p.name || formatProxyDisplay(p.url)}
-                            </option>
-                          ))}
+                          {proxies
+                            .filter((p) => !p.trashed || acc.proxy_id === p.id)
+                            .map((p) => {
+                              const meta = formatProxyIntelCompact(p.intel, lang);
+                              const trashedTag = p.trashed ? ` [${t("gemini.proxies.tabTrash")}]` : "";
+                              return (
+                                <option key={p.id} value={p.id}>
+                                  {p.name || formatProxyDisplay(p.url)}
+                                  {meta ? ` · ${meta}` : ""}
+                                  {trashedTag}
+                                </option>
+                              );
+                            })}
                         </select>
                       </td>
                       <td className="px-3 py-2.5 text-right font-mono tabular-nums text-[var(--text-2)]">

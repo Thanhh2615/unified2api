@@ -10,12 +10,14 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"unified2api/internal/hub"
 	"unified2api/internal/providers/opencode/config"
 	"unified2api/internal/providers/opencode/gateway"
 	"unified2api/internal/providers/opencode/telemetry"
+	"unified2api/internal/proxyintel"
 )
 
 func TestAPIHandlerStrippedRoutesAndRevealVerification(t *testing.T) {
@@ -489,5 +491,138 @@ func TestPutConfigPreservesAndUpdatesBackoffPerformanceAndPromptEnvironment(t *t
 	}
 	if got.Upstream.PromptEnvironment != nil {
 		t.Fatalf("omitted prompt_environment should be nil, got=%+v", got.Upstream.PromptEnvironment)
+	}
+}
+
+func TestPutConfigTrashedProxiesMoveRestoreAndHydrateIntel(t *testing.T) {
+	prefix := filepath.Join(t.TempDir(), "opencode", "config.json")
+	p1 := "http://u1:SecretOne@127.0.0.1:8881"
+	p2 := "http://u2:SecretTwo@127.0.0.1:8882"
+	cfg := config.DefaultConfig()
+	cfg.Anonymous = true
+	cfg.WebUI.Enabled = false
+	cfg.Proxies = []string{p1, p2}
+
+	intelStore := proxyintel.NewStore(proxyintel.Options{})
+	intelStore.Set(p1, proxyintel.Intel{
+		ExitIP:      "14.224.147.195",
+		IPVersion:   "ipv4",
+		CountryCode: "VN",
+		City:        "Hanoi",
+		ISP:         "VNPT",
+		CleanScore:  func() *int { v := 100; return &v }(),
+		CleanLevel:  "clean",
+		IPType:      "residential",
+		LatencyMS:   120,
+	})
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	redactor := config.SecretRedactor()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	monitor := telemetry.Monitor()
+	logs := telemetry.LogHub(100)
+	ctl, err := gateway.RuntimeManagerWithOptions(ctx, gateway.RuntimeOptions{
+		SidecarPrefix: prefix,
+		Persist:       func(config.Config) error { return nil },
+		Reload:        func() (config.Config, error) { return cfg, nil },
+	}, cfg, logger, monitor, logs, redactor, &slog.LevelVar{}, nil)
+	if err != nil {
+		t.Fatalf("RuntimeManagerWithOptions: %v", err)
+	}
+	defer ctl.Shutdown()
+	ctl.SetProxyIntelStore(intelStore)
+
+	srv := New(ctl, monitor, logs, logger)
+	handler := srv.APIHandler(hub.AdminDeps{})
+
+	// 1. GET /config exposes redacted proxies + cached intel.
+	getRec := httptest.NewRecorder()
+	handler.ServeHTTP(getRec, httptest.NewRequest(http.MethodGet, "/config", nil))
+	if getRec.Code != http.StatusOK {
+		t.Fatalf("GET /config = %d: %s", getRec.Code, getRec.Body.String())
+	}
+	var view ConfigView
+	if err := json.Unmarshal(getRec.Body.Bytes(), &view); err != nil {
+		t.Fatalf("decode ConfigView: %v", err)
+	}
+	if len(view.Proxies) != 2 || view.Proxies[0].Intel == nil || view.Proxies[0].Intel.CountryCode != "VN" {
+		t.Fatalf("expected intel hydrated on proxy 0, got %+v", view.Proxies)
+	}
+	id1 := view.Proxies[0].ID
+	id2 := view.Proxies[1].ID
+
+	// 2. Move p1 into trashed_proxies using ID only (no credentials resent).
+	moveToTrashBody, _ := json.Marshal(map[string]any{
+		"zen_keys":        []SecretInput{},
+		"go_keys":         []SecretInput{},
+		"anonymous":       true,
+		"warp":            view.Warp,
+		"proxies":         []SecretInput{{ID: id2}},
+		"trashed_proxies": []SecretInput{{ID: id1}},
+		"proxyfile":       view.ProxyFile,
+		"upstream":        view.Upstream,
+		"retry":           view.Retry,
+		"models":          view.Models,
+		"performance":     view.Performance,
+		"logging":         view.Logging,
+		"prefer":          view.Prefer,
+	})
+	trashRec := httptest.NewRecorder()
+	handler.ServeHTTP(trashRec, httptest.NewRequest(http.MethodPut, "/config", bytes.NewReader(moveToTrashBody)))
+	if trashRec.Code != http.StatusOK {
+		t.Fatalf("PUT trash = %d: %s", trashRec.Code, trashRec.Body.String())
+	}
+	if strings.Contains(trashRec.Body.String(), "SecretOne") {
+		t.Fatalf("PUT trash leaked credentials: %s", trashRec.Body.String())
+	}
+	afterTrash := ctl.Config()
+	if !slices.Equal(afterTrash.Proxies, []string{p2}) {
+		t.Fatalf("active proxies after trash = %v, want [%s]", afterTrash.Proxies, p2)
+	}
+	if !slices.Equal(afterTrash.TrashedProxies, []string{p1}) {
+		t.Fatalf("trashed proxies after trash = %v, want [%s]", afterTrash.TrashedProxies, p1)
+	}
+	if len(afterTrash.RuntimeProxies()) != 1 || afterTrash.RuntimeProxies()[0] != p2 {
+		t.Fatalf("RuntimeProxies must exclude trashed proxy, got %v", afterTrash.RuntimeProxies())
+	}
+	if scrubbed := redactor.String("dial SecretOne err"); strings.Contains(scrubbed, "SecretOne") {
+		t.Fatalf("trashed proxy secret must remain redacted: %q", scrubbed)
+	}
+
+	// 3. GET /config exposes trashed proxy with cached intel and redacted display.
+	getAfterTrash := httptest.NewRecorder()
+	handler.ServeHTTP(getAfterTrash, httptest.NewRequest(http.MethodGet, "/config", nil))
+	var trashedView ConfigView
+	_ = json.Unmarshal(getAfterTrash.Body.Bytes(), &trashedView)
+	if len(trashedView.TrashedProxies) != 1 || trashedView.TrashedProxies[0].Intel == nil || trashedView.TrashedProxies[0].Intel.ISP != "VNPT" {
+		t.Fatalf("expected trashed proxy view with cached intel, got %+v", trashedView.TrashedProxies)
+	}
+
+	// 4. Restore p1 back to active proxies by ID only -> original credentials restored!
+	restoreBody, _ := json.Marshal(map[string]any{
+		"zen_keys":        []SecretInput{},
+		"go_keys":         []SecretInput{},
+		"anonymous":       true,
+		"warp":            view.Warp,
+		"proxies":         []SecretInput{{ID: id2}, {ID: id1}},
+		"trashed_proxies": []SecretInput{},
+		"proxyfile":       view.ProxyFile,
+		"upstream":        view.Upstream,
+		"retry":           view.Retry,
+		"models":          view.Models,
+		"performance":     view.Performance,
+		"logging":         view.Logging,
+		"prefer":          view.Prefer,
+	})
+	restoreRec := httptest.NewRecorder()
+	handler.ServeHTTP(restoreRec, httptest.NewRequest(http.MethodPut, "/config", bytes.NewReader(restoreBody)))
+	if restoreRec.Code != http.StatusOK {
+		t.Fatalf("PUT restore = %d: %s", restoreRec.Code, restoreRec.Body.String())
+	}
+	afterRestore := ctl.Config()
+	if !slices.Equal(afterRestore.Proxies, []string{p2, p1}) || len(afterRestore.TrashedProxies) != 0 {
+		t.Fatalf("restore failed: active=%v trashed=%v", afterRestore.Proxies, afterRestore.TrashedProxies)
 	}
 }

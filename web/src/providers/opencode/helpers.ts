@@ -1,3 +1,4 @@
+import { normalizeProxyIntel, type ProxyIntel } from "../../lib/proxyIntel";
 import type {
   OpenCodeAnonymousBackoffConfig,
   OpenCodeConfigPutPayload,
@@ -21,6 +22,7 @@ export interface ClassifiedProxyCheck {
   reason: string;
   latency_ms: number | null;
   status: number | null;
+  intel?: ProxyIntel;
 }
 
 export interface ReadinessStep {
@@ -406,11 +408,14 @@ export function classifyProxyCheckResponse(raw: unknown): ClassifiedProxyCheck {
       ? obj.status
       : null;
 
+  const intel = normalizeProxyIntel(obj.intel);
+
   return {
     state: state as ProxyCheckVerdictState,
     reason,
     latency_ms: latency,
     status,
+    ...(intel ? { intel } : {}),
   };
 }
 
@@ -824,7 +829,12 @@ export function resolveBulkProxyCopyLines(
   return { lines, needsReveal };
 }
 
-export type OpenCodeSecretBucket = "proxies" | "zen_keys" | "go_keys" | "server_keys";
+export type OpenCodeSecretBucket =
+  | "proxies"
+  | "trashed_proxies"
+  | "zen_keys"
+  | "go_keys"
+  | "server_keys";
 
 export function toSecretInputs(items?: readonly OpenCodeSecretView[]): OpenCodeSecretInput[] {
   return (items ?? []).map((item) => ({ id: item.id }));
@@ -862,6 +872,7 @@ export function buildOpenCodePutPayload(
       source_ipv6: cfg.warp?.source_ipv6 ?? "",
     },
     proxies: overrides.proxies ?? toSecretInputs(cfg.proxies),
+    trashed_proxies: overrides.trashed_proxies ?? toSecretInputs(cfg.trashed_proxies),
     proxyfile: cfg.proxyfile ?? "",
     proxy_bindings: { ...(cfg.proxy_bindings ?? {}) },
     prefer: cfg.prefer ?? "go",
@@ -931,6 +942,46 @@ export async function persistSavedSecretRemoval(params: {
 
   const payload = buildOpenCodePutPayload(currentConfig, {
     [params.bucket]: toSecretInputs(kept),
+  });
+  return params.putConfig(payload);
+}
+
+export async function persistOpenCodeProxyTrashMutation(params: {
+  action: "trash" | "restore" | "delete_forever";
+  ids: ReadonlySet<string> | readonly string[];
+  getConfig: () => Promise<OpenCodeConfigView>;
+  putConfig: (payload: OpenCodeConfigPutPayload) => Promise<OpenCodeConfigPutResponse>;
+}): Promise<OpenCodeConfigPutResponse | null> {
+  const idSet = new Set(params.ids);
+  if (idSet.size === 0) return null;
+
+  const currentConfig = await params.getConfig();
+  const active = currentConfig.proxies ?? [];
+  const trashed = currentConfig.trashed_proxies ?? [];
+
+  let nextActive = active;
+  let nextTrashed = trashed;
+
+  if (params.action === "trash") {
+    const moving = active.filter((item) => idSet.has(item.id));
+    if (moving.length === 0) return { result: {}, config: currentConfig };
+    nextActive = active.filter((item) => !idSet.has(item.id));
+    const existingTrashedIds = new Set(trashed.map((item) => item.id));
+    nextTrashed = [...trashed, ...moving.filter((item) => !existingTrashedIds.has(item.id))];
+  } else if (params.action === "restore") {
+    const restoring = trashed.filter((item) => idSet.has(item.id));
+    if (restoring.length === 0) return { result: {}, config: currentConfig };
+    nextTrashed = trashed.filter((item) => !idSet.has(item.id));
+    const existingActiveIds = new Set(active.map((item) => item.id));
+    nextActive = [...active, ...restoring.filter((item) => !existingActiveIds.has(item.id))];
+  } else {
+    nextTrashed = trashed.filter((item) => !idSet.has(item.id));
+    if (nextTrashed.length === trashed.length) return { result: {}, config: currentConfig };
+  }
+
+  const payload = buildOpenCodePutPayload(currentConfig, {
+    proxies: toSecretInputs(nextActive),
+    trashed_proxies: toSecretInputs(nextTrashed),
   });
   return params.putConfig(payload);
 }

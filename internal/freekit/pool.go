@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"unified2api/internal/fsutil"
+	"unified2api/internal/proxyintel"
 	"unified2api/internal/security"
 )
 
@@ -1343,6 +1344,14 @@ func (h *SharedHub) UpdateProxies(profiles []ProxyProfile) error {
 	return nil
 }
 
+// SetIntelStore wires the shared proxy intelligence store into the SharedHub's ProxyManager.
+func (h *SharedHub) SetIntelStore(store *proxyintel.Store) {
+	pm := h.ProxyManager()
+	if pm != nil {
+		pm.SetIntelStore(store)
+	}
+}
+
 // ProbeProxies runs bounded concurrent health checks across shared proxies.
 func (h *SharedHub) ProbeProxies(ctx context.Context, concurrency int) []ProxySnapshot {
 	pm := h.ProxyManager()
@@ -1350,6 +1359,16 @@ func (h *SharedHub) ProbeProxies(ctx context.Context, concurrency int) []ProxySn
 		return nil
 	}
 	return pm.ProbeAll(ctx, concurrency)
+}
+
+// ProbeProxyIDs runs bounded concurrent health checks against specific proxy IDs
+// (or all enabled proxies when ids is empty) and returns the full snapshot list.
+func (h *SharedHub) ProbeProxyIDs(ctx context.Context, ids []string, concurrency int) []ProxySnapshot {
+	pm := h.ProxyManager()
+	if pm == nil {
+		return nil
+	}
+	return pm.ProbeIDs(ctx, ids, concurrency)
 }
 
 // ProxySnapshots returns redacted canonical snapshots for GET /api/hub/pool/proxies.

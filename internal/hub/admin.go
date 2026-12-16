@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"unified2api/internal/buildinfo"
+	"unified2api/internal/compression"
 	"unified2api/web"
 )
 
@@ -44,6 +45,7 @@ type AdminServerOptions struct {
 	Mirror         *MirrorBroker
 	Tunnel         *TunnelService
 	Pool           PoolAdminBackend
+	Compression    *compression.Service
 	Gateway        http.Handler
 	Logger         *slog.Logger
 	Effective      EffectiveListeners
@@ -52,29 +54,32 @@ type AdminServerOptions struct {
 }
 
 type AdminServer struct {
-	store          *ConfigStore
-	registry       *Registry
-	auth           *AuthManager
-	keys           *KeyStore
-	channel        ReleaseChannel
-	updates        UpdateService
-	releaseApplier *ReleaseApplier
-	mirror         *MirrorBroker
-	tunnel         *TunnelService
-	pool           PoolAdminBackend
-	poolUpdateMu   sync.Mutex
-	bridge         *BridgeBroker
-	localScanner   *LocalKeyScanner
-	playground     *PlaygroundHandler
-	logger         *slog.Logger
-	startedAt      time.Time
-	bootID         string
-	onRestart      func()
-	restarting     atomic.Bool
-	effective      EffectiveListeners
-	startupMirrors map[ProviderID]MirrorConfig
-	providerAdmins map[ProviderID]http.Handler
-	handler        http.Handler
+	store               *ConfigStore
+	registry            *Registry
+	auth                *AuthManager
+	keys                *KeyStore
+	channel             ReleaseChannel
+	updates             UpdateService
+	releaseApplier      *ReleaseApplier
+	mirror              *MirrorBroker
+	tunnel              *TunnelService
+	pool                PoolAdminBackend
+	compression         *compression.Service
+	poolUpdateMu        sync.Mutex
+	poolProbeSem        chan struct{}
+	compressionUpdateMu sync.Mutex
+	bridge              *BridgeBroker
+	localScanner        *LocalKeyScanner
+	playground          *PlaygroundHandler
+	logger              *slog.Logger
+	startedAt           time.Time
+	bootID              string
+	onRestart           func()
+	restarting          atomic.Bool
+	effective           EffectiveListeners
+	startupMirrors      map[ProviderID]MirrorConfig
+	providerAdmins      map[ProviderID]http.Handler
+	handler             http.Handler
 }
 
 type listenerSummary struct {
@@ -86,14 +91,15 @@ type listenerSummary struct {
 }
 
 type sessionResponse struct {
-	Authenticated    bool            `json:"authenticated"`
-	Username         string          `json:"username"`
-	CSRFToken        string          `json:"csrf_token"`
-	ExpiresAt        time.Time       `json:"expires_at"`
-	Version          string          `json:"version"`
-	Channel          string          `json:"channel"`
-	RestartSupported bool            `json:"restart_supported"`
-	Listeners        listenerSummary `json:"listeners"`
+	Authenticated          bool            `json:"authenticated"`
+	Username               string          `json:"username"`
+	CSRFToken              string          `json:"csrf_token"`
+	ExpiresAt              time.Time       `json:"expires_at"`
+	Version                string          `json:"version"`
+	Channel                string          `json:"channel"`
+	RestartSupported       bool            `json:"restart_supported"`
+	RequireReauthForReveal bool            `json:"require_reauth_for_reveal"`
+	Listeners              listenerSummary `json:"listeners"`
 }
 
 type providerSummaryView struct {
@@ -127,18 +133,19 @@ type providerSettingsSummary struct {
 }
 
 type hubSettingsView struct {
-	GatewayListen    string                    `json:"gateway_listen"`
-	WebUIListen      string                    `json:"webui_listen"`
-	WebUIEnabled     bool                      `json:"webui_enabled"`
-	PublicGatewayURL string                    `json:"public_gateway_url"`
-	DataDir          string                    `json:"data_dir"`
-	Routing          RoutingConfig             `json:"routing"`
-	Search           searchSettingsView        `json:"search"`
-	Effective        EffectiveListeners        `json:"effective"`
-	RestartRequired  bool                      `json:"restart_required"`
-	RestartFields    []string                  `json:"restart_fields"`
-	PoolSyncWarning  string                    `json:"pool_sync_warning,omitempty"`
-	Providers        []providerSettingsSummary `json:"providers"`
+	GatewayListen          string                    `json:"gateway_listen"`
+	WebUIListen            string                    `json:"webui_listen"`
+	WebUIEnabled           bool                      `json:"webui_enabled"`
+	PublicGatewayURL       string                    `json:"public_gateway_url"`
+	DataDir                string                    `json:"data_dir"`
+	RequireReauthForReveal bool                      `json:"require_reauth_for_reveal"`
+	Routing                RoutingConfig             `json:"routing"`
+	Search                 searchSettingsView        `json:"search"`
+	Effective              EffectiveListeners        `json:"effective"`
+	RestartRequired        bool                      `json:"restart_required"`
+	RestartFields          []string                  `json:"restart_fields"`
+	PoolSyncWarning        string                    `json:"pool_sync_warning,omitempty"`
+	Providers              []providerSettingsSummary `json:"providers"`
 }
 
 func (s *AdminServer) writeReauthRateLimited(w http.ResponseWriter) {
@@ -236,7 +243,9 @@ func NewAdminServer(opts AdminServerOptions) (*AdminServer, error) {
 		opts.Mirror = NewMirrorBroker(opts.Auth.VerifyAdminPassword)
 	}
 	if opts.Gateway == nil {
-		opts.Gateway = NewGatewayRouter(opts.Store, opts.Registry, opts.Keys, opts.Logger)
+		opts.Gateway = NewGatewayRouterWithExtras(opts.Store, opts.Registry, opts.Keys, opts.Logger, GatewayExtras{
+			Compression: opts.Compression,
+		})
 	}
 	if opts.StartedAt.IsZero() {
 		opts.StartedAt = time.Now()
@@ -284,6 +293,8 @@ func NewAdminServer(opts AdminServerOptions) (*AdminServer, error) {
 		releaseApplier: applier,
 		mirror:         opts.Mirror,
 		pool:           opts.Pool,
+		poolProbeSem:   make(chan struct{}, 2),
+		compression:    opts.Compression,
 		bridge:         NewBridgeBroker(opts.Store.DataDir(), nil),
 		localScanner:   NewLocalKeyScanner(),
 		playground:     NewPlaygroundHandler(opts.Registry, opts.Gateway),
@@ -306,7 +317,8 @@ func NewAdminServer(opts AdminServerOptions) (*AdminServer, error) {
 		providerID := p.ID()
 		id := string(providerID)
 		deps := AdminDeps{
-			VerifyPassword: s.auth.VerifyAdminPassword,
+			VerifyPassword:         s.auth.VerifyAdminPassword,
+			RequireReauthForReveal: s.requireReauthForReveal,
 			IssueMirrorTicket: func(target string) (string, error) {
 				return s.mirror.IssueTicket(target)
 			},
@@ -348,6 +360,7 @@ func (s *AdminServer) buildHandler() http.Handler {
 	mux.HandleFunc("POST /api/hub/auth/login", s.handleLogin)
 	mux.Handle("GET /api/hub/auth/session", withAuth(s.handleSession))
 	mux.Handle("POST /api/hub/auth/logout", withCSRF(s.auth.HandleLogout))
+	mux.Handle("PUT /api/hub/auth/reveal-policy", withCSRF(s.handlePutRevealPolicy))
 	mux.Handle("PUT /api/hub/account", withCSRF(s.handleAccount))
 	mux.Handle("GET /api/hub/overview", withAuth(s.handleOverview))
 	mux.Handle("GET /api/hub/providers", withAuth(s.handleProviders))
@@ -369,6 +382,27 @@ func (s *AdminServer) buildHandler() http.Handler {
 	mux.Handle("POST /api/hub/pool/cooldowns/clear", withCSRF(s.handleClearPoolCooldowns))
 	mux.Handle("GET /api/hub/pool/resilience", withAuth(s.handleGetPoolResilience))
 	mux.Handle("PUT /api/hub/pool/resilience", withCSRF(s.handlePutPoolResilience))
+
+	// Context compression settings, combos, Caveman rules, RTK tools, Studio & analytics.
+	mux.Handle("GET /api/hub/compression/settings", withAuth(s.handleGetCompressionSettings))
+	mux.Handle("PUT /api/hub/compression/settings", withCSRF(s.handlePutCompressionSettings))
+	mux.Handle("GET /api/hub/compression/combos", withAuth(s.handleListCompressionCombos))
+	mux.Handle("POST /api/hub/compression/combos", withCSRF(s.handleCreateCompressionCombo))
+	mux.Handle("PUT /api/hub/compression/combos/{id}", withCSRF(s.handleUpdateCompressionCombo))
+	mux.Handle("DELETE /api/hub/compression/combos/{id}", withCSRF(s.handleDeleteCompressionCombo))
+	mux.Handle("POST /api/hub/compression/combos/{id}/activate", withCSRF(s.handleActivateCompressionCombo))
+	mux.Handle("GET /api/hub/compression/caveman/rules", withAuth(s.handleGetCompressionCavemanRules))
+	mux.Handle("GET /api/hub/compression/rtk/filters", withAuth(s.handleGetCompressionRtkFilters))
+	mux.Handle("POST /api/hub/compression/rtk/test", withCSRF(s.handlePostCompressionRtkTest))
+	mux.Handle("POST /api/hub/compression/rtk/import", withCSRF(s.handlePostCompressionRtkImport))
+	mux.Handle("GET /api/hub/compression/rtk/discover", withAuth(s.handleGetCompressionRtkDiscover))
+	mux.Handle("GET /api/hub/compression/rtk/learn", withAuth(s.handleGetCompressionRtkLearn))
+	mux.Handle("GET /api/hub/compression/rtk/raw-output/{id}", withAuth(s.handleGetCompressionRtkRawOutput))
+	mux.Handle("POST /api/hub/compression/preview", withCSRF(s.handlePostCompressionPreview))
+	mux.Handle("POST /api/hub/compression/compare", withCSRF(s.handlePostCompressionCompare))
+	mux.Handle("GET /api/hub/compression/analytics", withAuth(s.handleGetCompressionAnalytics))
+	mux.Handle("GET /api/hub/compression/logs", withAuth(s.handleGetCompressionLogs))
+	mux.Handle("DELETE /api/hub/compression/logs", withCSRF(s.handleDeleteCompressionLogs))
 	mux.Handle("GET /api/hub/api-keys", withAuth(s.handleListKeys))
 	mux.Handle("POST /api/hub/api-keys", withCSRF(s.handleCreateKey))
 	mux.Handle("PATCH /api/hub/api-keys/{id}", withCSRF(s.handlePatchKey))
@@ -505,14 +539,15 @@ func (s *AdminServer) handleSession(w http.ResponseWriter, r *http.Request) {
 
 func (s *AdminServer) enrichSession(info SessionInfo) sessionResponse {
 	return sessionResponse{
-		Authenticated:    true,
-		Username:         info.Username,
-		CSRFToken:        info.CSRFToken,
-		ExpiresAt:        info.ExpiresAt,
-		Version:          buildinfo.Version,
-		Channel:          string(s.channel),
-		RestartSupported: s.onRestart != nil,
-		Listeners:        s.buildListenerSummary(),
+		Authenticated:          true,
+		Username:               info.Username,
+		CSRFToken:              info.CSRFToken,
+		ExpiresAt:              info.ExpiresAt,
+		Version:                buildinfo.Version,
+		Channel:                string(s.channel),
+		RestartSupported:       s.onRestart != nil,
+		RequireReauthForReveal: s.requireReauthForReveal(),
+		Listeners:              s.buildListenerSummary(),
 	}
 }
 

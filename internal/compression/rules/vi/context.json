@@ -1,0 +1,60 @@
+{
+  "language": "vi",
+  "category": "context",
+  "rules": [
+    {
+      "name": "vi_polite_action_request",
+      "pattern": "(?:bạn có thể giúp (?:mình|tôi)|hãy giúp (?:mình|tôi)|bạn giúp (?:mình|tôi)|(?:mình|tôi) muốn bạn|(?:mình|tôi) cần bạn)[ \\t]+(kiểm tra|giải thích|sửa|viết|tạo|phân tích|tối ưu|xem xét|tìm|kiểm thử)",
+      "replacement": "$1",
+      "word_boundary": true,
+      "context": "user",
+      "min_intensity": "lite",
+      "description": "Rewrite verbose Vietnamese polite action requests into direct imperatives."
+    },
+    {
+      "name": "vi_question_opener",
+      "pattern": "(?:cho mình hỏi là|cho tôi hỏi là|cho mình hỏi|cho tôi hỏi|mình muốn hỏi là|tôi muốn hỏi là|xin hỏi là|xin hỏi)[,: \\t]*",
+      "replacement": "",
+      "word_boundary": true,
+      "context": "user",
+      "min_intensity": "lite",
+      "description": "Remove verbose Vietnamese question openers."
+    },
+    {
+      "name": "vi_problem_framing",
+      "pattern": "(?:vấn đề ở đây là|vấn đề hiện tại là|tình huống hiện tại là|ngữ cảnh ở đây là)[,: \\t]*",
+      "replacement": "",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Strip low-information problem framing preambles."
+    },
+    {
+      "name": "vi_code_intro",
+      "pattern": "(?:đây là đoạn mã của mình|đây là đoạn mã của tôi|đây là code của mình|đây là code của tôi|mình có đoạn mã sau|tôi có đoạn mã sau|mình có đoạn code sau|tôi có đoạn code sau|dưới đây là đoạn code|dưới đây là đoạn mã)[,: \\t]*",
+      "replacement": "Code: ",
+      "word_boundary": true,
+      "context": "user",
+      "min_intensity": "lite",
+      "description": "Shorten Vietnamese code introduction phrasing to 'Code:'."
+    },
+    {
+      "name": "vi_goal_framing",
+      "pattern": "(?:mục tiêu của mình là|mục tiêu của tôi là|điều mình muốn làm là|điều tôi muốn làm là|ý định của mình là|ý định của tôi là)[ \\t]*",
+      "replacement": "Mục tiêu: ",
+      "word_boundary": true,
+      "context": "user",
+      "min_intensity": "lite",
+      "description": "Condense Vietnamese goal statements into 'Mục tiêu:'."
+    },
+    {
+      "name": "vi_background_removal",
+      "pattern": "(?:như bạn đã biết|như bạn cũng biết|như chúng ta đã biết)[, \\t]*",
+      "replacement": "",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "full",
+      "description": "Remove redundant shared-background preambles."
+    }
+  ]
+}

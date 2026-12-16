@@ -21,6 +21,7 @@ import {
   Layers,
   LogOut,
   Menu,
+  Minimize2,
   Monitor,
   Moon,
   PanelLeftClose,
@@ -76,6 +77,7 @@ export const HUB_TABS: readonly TopTabDef[] = [
   { id: "access", labelKey: "nav.hub.access", icon: Layers },
   { id: "logs", labelKey: "nav.hub.logs", icon: ScrollText },
   { id: "settings", labelKey: "nav.hub.settings", icon: Settings },
+  { id: "compression", labelKey: "nav.hub.compression", icon: Minimize2 },
 ];
 
 export const FREE_MIRROR_TABS: readonly TopTabDef[] = [

@@ -164,4 +164,26 @@ describe("planProxyAssignmentPreview", () => {
     expect(res.items[1]?.status).toBe("skipped");
     expect(res.items[1]?.reason).toBe("no_proxy_left");
   });
+
+  it("never assigns trashed proxies even when skipUnhealthy is false or targeted directly", () => {
+    const accounts = [makeAccount("codebuddy", "cb-1")];
+    const proxies = [
+      makeProxy("px-trash", { enabled: true, paused: false, trashed: true }),
+    ];
+
+    const oneToOne = planProxyAssignmentPreview(accounts, proxies, {
+      mode: "one_to_one",
+      skipUnhealthy: false,
+    });
+    expect(oneToOne.plannedCount).toBe(0);
+    expect(oneToOne.items[0]?.status).toBe("skipped");
+
+    const single = planProxyAssignmentPreview(accounts, proxies, {
+      mode: "single",
+      targetProxyId: "px-trash",
+      skipUnhealthy: false,
+    });
+    expect(single.plannedCount).toBe(0);
+    expect(single.items[0]?.status).toBe("skipped");
+  });
 });

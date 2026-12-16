@@ -15,8 +15,10 @@ import {
 import { useI18n } from "../../../i18n";
 import { Badge, type BadgeTone } from "../../../components/Badge";
 import { Pagination } from "../../../components/Pagination";
+import { ProxyIntelInlineBadges } from "../../../components/ProxyIntelCells";
 import { useToast } from "../../../components/Toast";
 import { copyText, formatNumber, formatProxyDisplay, formatTimeOnly } from "../../../lib/format";
+import { proxyIntelSearchText, type ProxyIntel } from "../../../lib/proxyIntel";
 
 const PROXY_PAGE_SIZE = 25;
 
@@ -33,7 +35,7 @@ export function OverviewRuntimePanels({
   proxyPage: number;
   onProxyPageChange: (page: number) => void;
 }) {
-  const { t, locale } = useI18n();
+  const { t, lang, locale } = useI18n();
   const [proxyFilter, setProxyFilter] = useState<ProxyPoolFilter>("all");
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -56,6 +58,7 @@ export function OverviewRuntimePanels({
       checking: boolean;
       binding: string;
       isWarp: boolean;
+      intel?: ProxyIntel;
       info: ProxyOperationalInfo;
     }> = (resources?.proxies ?? []).map((p) => ({
       key: `p-${p.index}-${p.address}`,
@@ -64,6 +67,7 @@ export function OverviewRuntimePanels({
       checking: Boolean(p.checking),
       binding: `Z ${p.zen_keys} · G ${p.go_keys} · A ${p.anonymous ? t("oc.common.on") : t("oc.common.off")}`,
       isWarp: false,
+      intel: p.intel,
       info: resolveProxyOperationalInfo({ runtimeStatus: p, nowMs }),
     }));
     const warp = resources?.warp;
@@ -108,7 +112,10 @@ export function OverviewRuntimePanels({
     const q = proxySearch.trim().toLowerCase();
     return proxyRows.filter((r) => {
       if (!matchesProxyPoolFilter(r.info, proxyFilter)) return false;
-      if (q && !r.address.toLowerCase().includes(q)) return false;
+      if (q) {
+        const haystack = `${r.address} ${proxyIntelSearchText(r.intel)}`.toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
       return true;
     });
   }, [proxyFilter, proxyRows, proxySearch]);
@@ -238,7 +245,12 @@ export function OverviewRuntimePanels({
                 pagedProxies.map((row) => (
                   <tr key={row.key} className="hover:bg-[var(--surface-2)] transition-colors">
                     <td className="px-2.5 py-1.5 font-mono text-[var(--text-1)] break-all">
-                      {row.address}
+                      <div>{row.address}</div>
+                      {row.intel && (
+                        <div className="mt-0.5">
+                          <ProxyIntelInlineBadges intel={row.intel} lang={lang} />
+                        </div>
+                      )}
                     </td>
                     <td className="px-2.5 py-1.5 whitespace-nowrap">
                       {row.checking ? (

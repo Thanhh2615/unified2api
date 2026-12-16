@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
+  AlertTriangle,
   Download,
   FolderOpen,
   GitBranch,
   Globe,
+  Lock,
+  LockOpen,
   Plus,
   RefreshCw,
   RotateCw,
@@ -13,11 +16,14 @@ import {
   Trash2,
   Upload,
 } from "lucide-react";
-import { apiRequest } from "../../lib/api";
+import { apiRequest, updateRevealPolicy } from "../../lib/api";
 import { formatDateTime } from "../../lib/format";
+import { useSecurityPolicy } from "../../lib/securityPolicy";
 import { useI18n } from "../../i18n";
 import { useToast } from "../../components/Toast";
 import { Badge } from "../../components/Badge";
+import { PromptModal } from "../../components/ConfirmModal";
+import { StatusTag } from "../../components/StatusIndicator";
 import { DataTransferModal, type DataTransferMode } from "../../components/DataTransferModal";
 import { TunnelPublishPanel } from "../../components/TunnelPublishPanel";
 import type { HubSettingsView, RoutingRule, SessionInfo } from "../../types/hub";
@@ -103,6 +109,9 @@ export function HubSettingsPage({
   const tRef = useRef(t);
   tRef.current = t;
   const { pushToast } = useToast();
+  const { requireReauthForReveal, setRequireReauthForReveal } = useSecurityPolicy();
+  const setRequireReauthRef = useRef(setRequireReauthForReveal);
+  setRequireReauthRef.current = setRequireReauthForReveal;
   const [tab, setTab] = useState<HubSettingsTab>(initialTab);
   const [settings, setSettings] = useState<HubSettingsView | null>(null);
   const [gatewayListen, setGatewayListen] = useState("");
@@ -125,6 +134,8 @@ export function HubSettingsPage({
   const [newUsername, setNewUsername] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [updatingAccount, setUpdatingAccount] = useState(false);
+  const [pendingRevealPolicyTarget, setPendingRevealPolicyTarget] = useState<boolean | null>(null);
+  const [updatingRevealPolicy, setUpdatingRevealPolicy] = useState(false);
   const [transferModal, setTransferModal] = useState<{ open: boolean; mode: DataTransferMode }>({
     open: false,
     mode: "export",
@@ -132,6 +143,9 @@ export function HubSettingsPage({
 
   const syncFromView = (res: HubSettingsView) => {
     setSettings(res);
+    if (typeof res.require_reauth_for_reveal === "boolean") {
+      setRequireReauthRef.current(res.require_reauth_for_reveal);
+    }
     setGatewayListen(res.gateway_listen);
     setWebuiListen(res.webui_listen);
     setWebuiEnabled(res.webui_enabled);
@@ -279,6 +293,40 @@ export function HubSettingsPage({
       pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
     } finally {
       setUpdatingAccount(false);
+    }
+  };
+
+  const revealReauthEnabled = settings?.require_reauth_for_reveal ?? requireReauthForReveal;
+
+  const handleRevealPolicySubmit = async (password: string) => {
+    if (pendingRevealPolicyTarget === null) return;
+    const targetValue = pendingRevealPolicyTarget;
+    if (!password.trim()) {
+      pushToast(t("hub.settings.revealPolicy.passwordRequired"), "bad");
+      return;
+    }
+    setUpdatingRevealPolicy(true);
+    try {
+      const res = await updateRevealPolicy({
+        password,
+        require_reauth_for_reveal: targetValue,
+      });
+      const applied = Boolean(res.require_reauth_for_reveal);
+      setRequireReauthForReveal(applied);
+      setSettings((prev) =>
+        prev ? { ...prev, require_reauth_for_reveal: applied } : prev,
+      );
+      setPendingRevealPolicyTarget(null);
+      pushToast(
+        applied
+          ? t("hub.settings.revealPolicy.enabledToast")
+          : t("hub.settings.revealPolicy.disabledToast"),
+        "ok",
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setUpdatingRevealPolicy(false);
     }
   };
 
@@ -847,6 +895,54 @@ export function HubSettingsPage({
               </span>
             </div>
 
+            <div className="rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-2.5 space-y-2">
+              <div className="flex flex-wrap items-start justify-between gap-2">
+                <div className="min-w-0 flex-1 space-y-1">
+                  <div className="flex flex-wrap items-center gap-2">
+                    {revealReauthEnabled ? (
+                      <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--ok)]" strokeWidth={1.75} />
+                    ) : (
+                      <LockOpen className="h-3.5 w-3.5 shrink-0 text-[var(--warn)]" strokeWidth={1.75} />
+                    )}
+                    <span className="text-xs font-semibold text-[var(--text-1)]">
+                      {t("hub.settings.revealPolicy.title")}
+                    </span>
+                    <StatusTag tone={revealReauthEnabled ? "ok" : "warn"}>
+                      {revealReauthEnabled
+                        ? t("hub.settings.revealPolicy.statusRequired")
+                        : t("hub.settings.revealPolicy.statusDisabled")}
+                    </StatusTag>
+                  </div>
+                  <p className="text-[11px] leading-relaxed text-[var(--text-2)]">
+                    {t("hub.settings.revealPolicy.desc")}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={updatingRevealPolicy}
+                  onClick={() => setPendingRevealPolicyTarget(!revealReauthEnabled)}
+                  className={`inline-flex h-7 shrink-0 items-center px-2.5 text-xs font-medium disabled:opacity-50 ${
+                    revealReauthEnabled ? "btn-secondary" : "btn-primary"
+                  }`}
+                >
+                  {revealReauthEnabled
+                    ? t("hub.settings.revealPolicy.disableBtn")
+                    : t("hub.settings.revealPolicy.enableBtn")}
+                </button>
+              </div>
+
+              {!revealReauthEnabled && (
+                <div
+                  role="note"
+                  className="flex items-start gap-2 rounded-[var(--r-sm)] border border-[var(--warn-border)] bg-[var(--warn-bg)] px-2.5 py-1.5 text-[11px] leading-relaxed text-[var(--warn)]"
+                >
+                  <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                  <span>{t("hub.settings.revealPolicy.disabledCaution")}</span>
+                </div>
+              )}
+            </div>
+
             <ul className="space-y-1.5 text-xs text-[var(--text-2)] list-disc pl-4">
               <li>{t("hub.settings.sessionSecurityNote")}</li>
               <li>{t("hub.settings.sessionTtlInfo")}</li>
@@ -855,6 +951,32 @@ export function HubSettingsPage({
           </section>
         </div>
       </div>
+
+      <PromptModal
+        open={pendingRevealPolicyTarget !== null}
+        title={
+          pendingRevealPolicyTarget
+            ? t("hub.settings.revealPolicy.enableModalTitle")
+            : t("hub.settings.revealPolicy.disableModalTitle")
+        }
+        label={
+          pendingRevealPolicyTarget
+            ? t("hub.settings.revealPolicy.enableModalLabel")
+            : t("hub.settings.revealPolicy.disableModalLabel")
+        }
+        inputType="password"
+        confirmLabel={
+          pendingRevealPolicyTarget
+            ? t("hub.settings.revealPolicy.enableConfirm")
+            : t("hub.settings.revealPolicy.disableConfirm")
+        }
+        cancelLabel={t("common.cancel")}
+        busy={updatingRevealPolicy}
+        onSubmit={(pw) => void handleRevealPolicySubmit(pw)}
+        onCancel={() => {
+          if (!updatingRevealPolicy) setPendingRevealPolicyTarget(null);
+        }}
+      />
 
       <DataTransferModal
         open={transferModal.open}

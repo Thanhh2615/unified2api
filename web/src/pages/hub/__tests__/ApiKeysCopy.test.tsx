@@ -17,6 +17,13 @@ vi.mock("react", async (importOriginal) => {
 });
 vi.mock("../../../i18n", () => ({ useI18n: () => ({ locale: "en", t: (key: string) => key }) }));
 vi.mock("../../../components/Toast", () => ({ useToast: () => ({ pushToast }) }));
+vi.mock("../../../lib/securityPolicy", async (importOriginal) => {
+  const original = await importOriginal<typeof import("../../../lib/securityPolicy")>();
+  return {
+    ...original,
+    useSecurityPolicy: () => ({ requireReauthForReveal: true, setRequireReauthForReveal: () => {} }),
+  };
+});
 
 const stateSlots: unknown[] = [];
 const pendingEffects: Array<() => void> = [];

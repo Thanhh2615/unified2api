@@ -41,7 +41,8 @@ CREATE TABLE IF NOT EXISTS proxies (
     fail_count   INTEGER NOT NULL DEFAULT 0,
     last_used    INTEGER,
     last_error   TEXT,
-    created_at   INTEGER NOT NULL
+    created_at   INTEGER NOT NULL,
+    trashed      INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS requests (
@@ -185,6 +186,7 @@ func openDBLocked() error {
 	_, _ = conn.Exec(`ALTER TABLE accounts ADD COLUMN authuser INTEGER NOT NULL DEFAULT 0`)
 	_, _ = conn.Exec(`ALTER TABLE accounts ADD COLUMN cooldown_until INTEGER NOT NULL DEFAULT 0`)
 	_, _ = conn.Exec(`ALTER TABLE accounts ADD COLUMN cooldown_reason TEXT NOT NULL DEFAULT ''`)
+	_, _ = conn.Exec(`ALTER TABLE proxies ADD COLUMN trashed INTEGER NOT NULL DEFAULT 0`)
 
 	db = conn
 	dbw = &dbx{conn}

@@ -18,6 +18,7 @@ import (
 
 	xproxy "golang.org/x/net/proxy"
 
+	"unified2api/internal/proxyintel"
 	"unified2api/internal/security"
 )
 
@@ -84,6 +85,7 @@ type proxyNode struct {
 	lastProbedAt        *time.Time
 	lastRecoveryAt      time.Time
 	lastError           string
+	intel               *proxyintel.Intel
 	probeFlight         *inFlightProbe
 }
 
@@ -103,6 +105,8 @@ type ProxyManager struct {
 	directTransport *http.Transport
 	directClient    *http.Client
 	probeURLs       []string
+	customProbeURLs bool
+	intelStore      *proxyintel.Store
 	probeTimeout    time.Duration
 	nowFn           func() time.Time
 	onEvict         func(proxyID string)
@@ -140,9 +144,19 @@ func (m *ProxyManager) SetProbeURLs(urls []string) {
 	cleaned := DedupeStrings(urls)
 	if len(cleaned) == 0 {
 		m.probeURLs = slices.Clone(defaultProxyProbeURL)
+		m.customProbeURLs = false
 		return
 	}
 	m.probeURLs = cleaned
+	m.customProbeURLs = true
+}
+
+// SetIntelStore wires the shared proxy intelligence store for rich IPv4/IPv6,
+// region, ISP, cleanliness, and speed diagnostics.
+func (m *ProxyManager) SetIntelStore(store *proxyintel.Store) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.intelStore = store
 }
 
 // SetProbeTimeout sets the per-probe timeout (capped at 5s).
@@ -222,39 +236,57 @@ func (m *ProxyManager) UpdateProfiles(profiles []ProxyProfile) error {
 		}
 		cacheKey := profile.ID + "\x00" + cleanURL + "\x00" + kind
 
-		cached, ok := m.transports[cacheKey]
-		if !ok {
-			tr, client, err := buildProxyTransport(cleanURL, rotating)
-			if err != nil {
-				m.mu.Unlock()
-				return fmt.Errorf("proxy %q: %w", profile.ID, err)
+		var (
+			nodeClient    *http.Client
+			nodeTransport *http.Transport
+		)
+		if !profile.Trashed {
+			cached, ok := m.transports[cacheKey]
+			if !ok {
+				tr, client, err := buildProxyTransport(cleanURL, rotating)
+				if err != nil {
+					m.mu.Unlock()
+					return fmt.Errorf("proxy %q: %w", profile.ID, err)
+				}
+				cached = &cachedProxyTransport{
+					key:       cacheKey,
+					proxyID:   profile.ID,
+					transport: tr,
+					client:    client,
+				}
 			}
-			cached = &cachedProxyTransport{
-				key:       cacheKey,
-				proxyID:   profile.ID,
-				transport: tr,
-				client:    client,
-			}
+			nextTransports[cacheKey] = cached
+			nodeClient = cached.client
+			nodeTransport = cached.transport
 		}
-		nextTransports[cacheKey] = cached
 
 		node := &proxyNode{
 			profile:   profile,
 			cleanURL:  cleanURL,
 			kind:      kind,
 			cacheKey:  cacheKey,
-			client:    cached.client,
-			transport: cached.transport,
+			client:    nodeClient,
+			transport: nodeTransport,
 			paused:    profile.Paused,
 		}
 		if prev, exists := m.byID[profile.ID]; exists && prev.cacheKey == cacheKey {
-			node.paused = profile.Paused || prev.paused
-			node.consecutiveFailures = prev.consecutiveFailures
+			if prev.profile.Trashed && !profile.Trashed {
+				node.paused = profile.Paused
+				node.consecutiveFailures = 0
+				node.lastError = ""
+			} else {
+				node.paused = profile.Paused || prev.paused
+				node.consecutiveFailures = prev.consecutiveFailures
+				node.lastError = prev.lastError
+			}
 			node.latencyMS = prev.latencyMS
 			node.exitIP = prev.exitIP
 			node.lastProbedAt = prev.lastProbedAt
 			node.lastRecoveryAt = prev.lastRecoveryAt
-			node.lastError = prev.lastError
+			if prev.intel != nil {
+				cp := prev.intel.Clone()
+				node.intel = &cp
+			}
 		}
 		nextNodes = append(nextNodes, node)
 		nextByID[profile.ID] = node
@@ -267,9 +299,9 @@ func (m *ProxyManager) UpdateProfiles(profiles []ProxyProfile) error {
 		}
 	}
 
-	// Clean sticky pins pointing to removed or disabled nodes.
+	// Clean sticky pins pointing to removed, disabled, or trashed nodes.
 	for sk, pid := range m.stickyPins {
-		if n, ok := nextByID[pid]; !ok || !n.profile.Enabled {
+		if n, ok := nextByID[pid]; !ok || !n.profile.Enabled || n.profile.Trashed {
 			delete(m.stickyPins, sk)
 		}
 	}
@@ -339,7 +371,7 @@ func (m *ProxyManager) clientForOverride(ctx context.Context, proxyID string) (*
 		return nil, "", errors.New("proxy manager is closed")
 	}
 	node, ok := m.byID[proxyID]
-	if !ok || !node.profile.Enabled {
+	if !ok || !node.profile.Enabled || node.profile.Trashed || node.client == nil {
 		m.mu.Unlock()
 		return nil, "", fmt.Errorf("%w: %s", ErrProxyUnavailable, proxyID)
 	}
@@ -368,7 +400,7 @@ func (m *ProxyManager) clientForSticky(ctx context.Context, stickyKey string) (*
 	}
 	if stickyKey != "" {
 		if pinnedID, ok := m.stickyPins[stickyKey]; ok {
-			if node, exists := m.byID[pinnedID]; exists && node.profile.Enabled && !node.paused {
+			if node, exists := m.byID[pinnedID]; exists && node.profile.Enabled && !node.profile.Trashed && !node.paused && node.client != nil {
 				client := node.client
 				m.mu.Unlock()
 				return client, node.profile.ID, nil
@@ -447,7 +479,7 @@ func (m *ProxyManager) rebuildHealthyNodesLocked() {
 		m.healthyNodes = m.healthyNodes[:0]
 	}
 	for _, n := range m.nodes {
-		if n.profile.Enabled && !n.paused {
+		if n.profile.Enabled && !n.profile.Trashed && !n.paused && n.client != nil {
 			m.healthyNodes = append(m.healthyNodes, n)
 		}
 	}
@@ -463,7 +495,7 @@ func (m *ProxyManager) firstRecoverableNodeLocked() *proxyNode {
 }
 
 func (m *ProxyManager) canAttemptRecoveryLocked(node *proxyNode) bool {
-	if node == nil || !node.profile.Enabled || !node.paused {
+	if node == nil || !node.profile.Enabled || node.profile.Trashed || !node.paused || node.client == nil {
 		return false
 	}
 	if node.probeFlight != nil {
@@ -515,6 +547,9 @@ func (m *ProxyManager) trySingleFlightRecovery(ctx context.Context, node *proxyN
 	node.probeFlight = flight
 	node.lastRecoveryAt = m.nowFn()
 	probeURLs := slices.Clone(m.probeURLs)
+	customProbe := m.customProbeURLs
+	intelStore := m.intelStore
+	rawProxyURL := node.profile.URL
 	timeout := m.probeTimeout
 	if timeout <= 0 || timeout > defaultProbeTimeout {
 		timeout = defaultProbeTimeout
@@ -524,12 +559,16 @@ func (m *ProxyManager) trySingleFlightRecovery(ctx context.Context, node *proxyN
 	probeCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	latencyMS, exitIP, err := probeProxyClient(probeCtx, node.client, probeURLs)
+	latencyMS, exitIP, intel, err := probeProxyNode(probeCtx, rawProxyURL, node.client, probeURLs, customProbe, intelStore)
 	now := m.nowFn()
 
 	m.mu.Lock()
 	node.lastProbedAt = &now
 	node.latencyMS = latencyMS
+	if intel != nil {
+		cp := intel.Clone()
+		node.intel = &cp
+	}
 	wasPaused := node.paused
 	if err == nil {
 		node.paused = false
@@ -626,18 +665,44 @@ func (m *ProxyManager) ReportSuccess(proxyID string) {
 
 // ProbeAll runs bounded concurrent health checks against all enabled proxy nodes.
 func (m *ProxyManager) ProbeAll(ctx context.Context, concurrency int) []ProxySnapshot {
+	return m.ProbeIDs(ctx, nil, concurrency)
+}
+
+// ProbeIDs runs bounded concurrent health checks against the specified proxy IDs
+// (or all enabled proxies when ids is empty) and returns the full updated snapshots.
+func (m *ProxyManager) ProbeIDs(ctx context.Context, ids []string, concurrency int) []ProxySnapshot {
 	m.mu.Lock()
 	if m.closed {
 		m.mu.Unlock()
 		return nil
 	}
+	var idSet map[string]struct{}
+	if len(ids) > 0 {
+		idSet = make(map[string]struct{}, len(ids))
+		for _, rawID := range ids {
+			if trimmed := strings.TrimSpace(rawID); trimmed != "" {
+				idSet[trimmed] = struct{}{}
+			}
+		}
+	}
 	var targets []*proxyNode
 	for _, n := range m.nodes {
+		if n.profile.Trashed || n.client == nil {
+			continue
+		}
+		if len(idSet) > 0 {
+			if _, ok := idSet[n.profile.ID]; ok {
+				targets = append(targets, n)
+			}
+			continue
+		}
 		if n.profile.Enabled {
 			targets = append(targets, n)
 		}
 	}
 	probeURLs := slices.Clone(m.probeURLs)
+	customProbe := m.customProbeURLs
+	intelStore := m.intelStore
 	timeout := m.probeTimeout
 	if timeout <= 0 || timeout > defaultProbeTimeout {
 		timeout = defaultProbeTimeout
@@ -673,8 +738,12 @@ func (m *ProxyManager) ProbeAll(ctx context.Context, concurrency int) []ProxySna
 					if !ok {
 						return
 					}
-					probeCtx, cancel := context.WithTimeout(ctx, timeout)
-					latencyMS, exitIP, err := probeProxyClient(probeCtx, node.client, probeURLs)
+					probeBudget := timeout
+					if !customProbe && intelStore != nil && probeBudget < 9*time.Second {
+						probeBudget = 9 * time.Second
+					}
+					probeCtx, cancel := context.WithTimeout(ctx, probeBudget)
+					latencyMS, exitIP, intel, err := probeProxyNode(probeCtx, node.profile.URL, node.client, probeURLs, customProbe, intelStore)
 					cancel()
 
 					if ctx.Err() != nil {
@@ -685,6 +754,10 @@ func (m *ProxyManager) ProbeAll(ctx context.Context, concurrency int) []ProxySna
 					wasPaused := node.paused
 					node.lastProbedAt = &now
 					node.latencyMS = latencyMS
+					if intel != nil {
+						cp := intel.Clone()
+						node.intel = &cp
+					}
 					if err == nil {
 						node.consecutiveFailures = 0
 						node.paused = false
@@ -741,6 +814,9 @@ func (m *ProxyManager) ResolveRawProxyURL(proxyID string) (string, error) {
 	if !node.profile.Enabled {
 		return "", fmt.Errorf("%w: proxy %q is disabled", ErrProxyUnavailable, id)
 	}
+	if node.profile.Trashed {
+		return "", fmt.Errorf("%w: proxy %q is in trash", ErrProxyUnavailable, id)
+	}
 	if node.paused {
 		return "", fmt.Errorf("%w: proxy %q is paused", ErrProxyUnavailable, id)
 	}
@@ -758,19 +834,66 @@ func (m *ProxyManager) Snapshots() []ProxySnapshot {
 			ts := *n.lastProbedAt
 			probedCopy = &ts
 		}
-		out = append(out, ProxySnapshot{
+		var intel *proxyintel.Intel
+		if n.intel != nil {
+			cp := n.intel.Clone()
+			intel = &cp
+		} else if m.intelStore != nil {
+			if cached, ok := m.intelStore.Lookup(n.profile.URL); ok {
+				intel = &cached
+			}
+		}
+		snap := ProxySnapshot{
 			ID:                  n.profile.ID,
 			Name:                n.profile.Name,
 			URL:                 security.RedactURL(n.profile.URL),
 			Kind:                n.kind,
 			Enabled:             n.profile.Enabled,
 			Paused:              n.paused,
+			Trashed:             n.profile.Trashed,
+			TrashedAt:           n.profile.TrashedAt,
 			ConsecutiveFailures: n.consecutiveFailures,
 			LatencyMS:           n.latencyMS,
 			ExitIP:              n.exitIP,
 			LastProbedAt:        probedCopy,
 			LastError:           sanitizeProxyErrorText(n.lastError),
-		})
+		}
+		if intel != nil {
+			if snap.ExitIP == "" {
+				snap.ExitIP = intel.ExitIP
+			}
+			if snap.LatencyMS == 0 && intel.LatencyMS > 0 {
+				snap.LatencyMS = intel.LatencyMS
+			}
+			if snap.LastProbedAt == nil && intel.CheckedAt != nil {
+				ts := *intel.CheckedAt
+				snap.LastProbedAt = &ts
+			}
+			snap.ExitIPv4 = intel.ExitIPv4
+			snap.ExitIPv6 = intel.ExitIPv6
+			snap.IPVersion = intel.IPVersion
+			snap.CountryCode = intel.CountryCode
+			snap.Country = intel.Country
+			snap.Region = intel.Region
+			snap.City = intel.City
+			snap.Timezone = intel.Timezone
+			snap.ISP = intel.ISP
+			snap.Org = intel.Org
+			snap.ASN = intel.ASN
+			snap.IPType = intel.IPType
+			snap.CleanScore = intel.CleanScore
+			snap.CleanLevel = intel.CleanLevel
+			snap.RiskFlags = intel.RiskFlags
+			snap.IPv4LatencyMS = intel.IPv4LatencyMS
+			snap.IPv6LatencyMS = intel.IPv6LatencyMS
+			snap.SpeedTier = intel.SpeedTier
+			snap.IntelSource = intel.Source
+			snap.IntelCheckedAt = intel.CheckedAt
+		}
+		if snap.SpeedTier == "" && snap.LatencyMS > 0 {
+			snap.SpeedTier = proxyintel.SpeedTierForMS(snap.LatencyMS)
+		}
+		out = append(out, snap)
 	}
 	return out
 }
@@ -843,9 +966,11 @@ func buildProxyTransport(cleanURL string, rotating bool) (*http.Transport, *http
 	switch strings.ToLower(u.Scheme) {
 	case "http":
 		tr.Proxy = http.ProxyURL(u)
+		proxyintel.AttachConnectDiagnostics(tr)
 	case "https":
 		tr.ForceAttemptHTTP2 = false
 		tr.Proxy = http.ProxyURL(u)
+		proxyintel.AttachConnectDiagnostics(tr)
 	case "socks5", "socks5h":
 		var auth *xproxy.Auth
 		if u.User != nil {
@@ -889,6 +1014,25 @@ func buildProxyTransport(cleanURL string, rotating bool) (*http.Transport, *http
 	}
 	rejectRedirect := func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return tr, &http.Client{Transport: tr, CheckRedirect: rejectRedirect}, nil
+}
+
+func probeProxyNode(
+	ctx context.Context,
+	rawProxyURL string,
+	client *http.Client,
+	probeURLs []string,
+	customProbe bool,
+	intelStore *proxyintel.Store,
+) (int64, string, *proxyintel.Intel, error) {
+	if !customProbe && intelStore != nil {
+		intel := intelStore.InspectWithClient(ctx, rawProxyURL, client)
+		if intel.Error != "" {
+			return intel.LatencyMS, intel.ExitIP, &intel, errors.New(intel.Error)
+		}
+		return intel.LatencyMS, intel.ExitIP, &intel, nil
+	}
+	latencyMS, exitIP, err := probeProxyClient(ctx, client, probeURLs)
+	return latencyMS, exitIP, nil, err
 }
 
 func probeProxyClient(ctx context.Context, client *http.Client, probeURLs []string) (int64, string, error) {

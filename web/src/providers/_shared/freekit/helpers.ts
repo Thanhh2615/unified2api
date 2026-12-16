@@ -4,6 +4,7 @@ import {
   FREE_MIRROR_PROVIDER_IDS,
   isFreeMirrorProviderId,
 } from "../../../lib/routing";
+import { normalizeProxyIntel } from "../../../lib/proxyIntel";
 import type {
   FreeKitConfigView,
   FreeKitKeyView,
@@ -779,7 +780,9 @@ export function normalizeProxyList(raw: unknown): SharedProxyProfile[] {
         assignedByProvider = next;
       }
     }
+    const intel = normalizeProxyIntel(p);
     return {
+      ...(intel ?? {}),
       id: strVal(p, "id", `proxy-${idx}`),
       name: strVal(p, "name") || strVal(p, "url"),
       url: strVal(p, "url"),
@@ -787,15 +790,31 @@ export function normalizeProxyList(raw: unknown): SharedProxyProfile[] {
       type: strVal(p, "type") || undefined,
       enabled: p["enabled"] !== false,
       paused: p["paused"] === true,
+      trashed: p["trashed"] === true,
+      trashed_at: strVal(p, "trashed_at") || undefined,
       consecutive_failures: numVal(p, "consecutive_failures"),
-      latency_ms: typeof p["latency_ms"] === "number" ? p["latency_ms"] : undefined,
-      exit_ip: strVal(p, "exit_ip") || undefined,
+      latency_ms: typeof p["latency_ms"] === "number" ? p["latency_ms"] : intel?.latency_ms,
+      exit_ip: strVal(p, "exit_ip") || intel?.exit_ip || undefined,
       last_error: strVal(p, "last_error") || undefined,
-      last_checked_at: strVal(p, "last_checked_at") || undefined,
+      last_checked_at: strVal(p, "last_checked_at") || intel?.intel_checked_at || undefined,
       assigned_count: typeof p["assigned_count"] === "number" ? p["assigned_count"] : 0,
       assigned_by_provider: assignedByProvider,
     };
   });
+}
+
+function canonicalProxyEndpointKey(raw: string): string {
+  let clean = raw.trim();
+  if (!clean) return "";
+  const pooled = /^pool\+/i.test(clean) || /#pool$/i.test(clean);
+  clean = clean.replace(/^pool\+/i, "").replace(/#pool$/i, "").trim();
+  try {
+    const u = new URL(clean);
+    if (!u.protocol || !u.host) return "";
+    return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}${pooled ? "#pool" : ""}`;
+  } catch {
+    return "";
+  }
 }
 
 // MENTOR: PUT /api/hub/pool/proxies replaces the whole pool, so a bulk save must
@@ -805,16 +824,25 @@ export function buildProxySavePayload(
   existing: readonly SharedProxyProfile[],
 ): SharedProxyInput[] {
   const byUrl = new Map<string, SharedProxyProfile>();
+  const byEndpoint = new Map<string, SharedProxyProfile | null>();
   for (const profile of existing) {
+    const seenEndpointForProfile = new Set<string>();
     for (const candidate of [profile.url, profile.masked_url]) {
       const trimmed = (candidate ?? "").trim();
-      if (trimmed && !byUrl.has(trimmed)) {
+      if (!trimmed) continue;
+      if (!byUrl.has(trimmed)) {
         byUrl.set(trimmed, profile);
+      }
+      const endpointKey = canonicalProxyEndpointKey(trimmed);
+      if (endpointKey && !seenEndpointForProfile.has(endpointKey)) {
+        seenEndpointForProfile.add(endpointKey);
+        byEndpoint.set(endpointKey, byEndpoint.has(endpointKey) ? null : profile);
       }
     }
   }
-  return lines.map((url, idx) => {
-    const match = byUrl.get(url);
+  const activePayload: SharedProxyInput[] = lines.map((url, idx) => {
+    const endpointKey = canonicalProxyEndpointKey(url);
+    const match = byUrl.get(url) ?? (endpointKey ? (byEndpoint.get(endpointKey) ?? undefined) : undefined);
     if (!match) {
       return { name: `proxy-${idx + 1}`, url, enabled: true, paused: false };
     }
@@ -822,10 +850,25 @@ export function buildProxySavePayload(
       id: match.id,
       name: match.name || `proxy-${idx + 1}`,
       url,
-      enabled: match.enabled,
-      paused: match.paused,
+      enabled: match.trashed ? true : match.enabled,
+      paused: match.trashed ? false : match.paused,
     };
   });
+  // Preserve existing trashed proxies that were not re-added via active bulk paste.
+  const activeIds = new Set(activePayload.map((item) => item.id).filter(Boolean));
+  for (const profile of existing) {
+    if (!profile.trashed || activeIds.has(profile.id)) continue;
+    activePayload.push({
+      id: profile.id,
+      name: profile.name,
+      url: profile.url,
+      enabled: false,
+      paused: profile.paused,
+      trashed: true,
+      trashed_at: profile.trashed_at,
+    });
+  }
+  return activePayload;
 }
 
 export function normalizeResilienceConfig(raw: unknown): SharedResilienceConfig {

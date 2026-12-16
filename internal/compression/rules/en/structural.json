@@ -1,0 +1,104 @@
+{
+  "language": "en",
+  "category": "structural",
+  "rules": [
+    {
+      "name": "redundant_phrasing",
+      "pattern": "\\b(?:make sure to|be sure to)\\b\\s*",
+      "replacement": "ensure ",
+      "context": "all",
+      "min_intensity": "full",
+      "description": "Replace 'make sure to' and 'be sure to' with 'ensure'."
+    },
+    {
+      "name": "redundant_because",
+      "pattern": "\\b(?:due to the fact that|the reason is because)\\b\\s*",
+      "replacement": "because ",
+      "context": "all",
+      "min_intensity": "full",
+      "description": "Shorten wordy causal clauses to 'because'."
+    },
+    {
+      "name": "redundant_directive",
+      "pattern": "\\b(?:it is important to|you should|remember to)\\b\\s*",
+      "replacement": "",
+      "context": "all",
+      "min_intensity": "full",
+      "description": "Drop redundant imperative wrappers."
+    },
+    {
+      "name": "list_conjunction",
+      "pattern": ",\\s*and also\\s+|,\\s*as well as\\s+",
+      "replacement": ", ",
+      "context": "all",
+      "min_intensity": "full",
+      "description": "Simplify verbose list conjunctions to a comma."
+    },
+    {
+      "name": "purpose_phrases",
+      "pattern": "\\b(?:in order to|so as to)\\b\\s*",
+      "replacement": "to ",
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Shorten 'in order to' and 'so as to' to 'to'."
+    },
+    {
+      "name": "redundant_quantifiers",
+      "pattern": "\\b(?:each and every single|each and every)\\b",
+      "replacement": "each",
+      "context": "all",
+      "min_intensity": "full",
+      "description": "Replace redundant 'each and every' quantifiers with 'each'."
+    },
+    {
+      "name": "all_quantifier",
+      "pattern": "\\bany and all\\b",
+      "replacement": "all",
+      "context": "all",
+      "min_intensity": "full",
+      "description": "Replace 'any and all' with 'all'."
+    },
+    {
+      "name": "verbose_connectors",
+      "pattern": "\\b(?:furthermore|additionally|moreover|in addition)\\b\\s*",
+      "replacement": "also ",
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Shorten verbose additive connectors to 'also'."
+    },
+    {
+      "name": "transition_removal",
+      "pattern": "^(?:On the other hand,?\\s*|In contrast,?\\s*|However,?\\s*)",
+      "replacement": "",
+      "multiline": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Remove line-leading rhetorical transition words."
+    },
+    {
+      "name": "emphasis_removal",
+      "pattern": "\\b(?:very|really|extremely|highly|quite)\\s+([a-z])",
+      "replacement": "$1",
+      "passes": 2,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Remove generic emphasis intensifiers before words."
+    },
+    {
+      "name": "passive_voice",
+      "pattern": "\\b(?:is being used|is being called|is being generated|was created|was generated|was implemented)\\b",
+      "replacement": "uses",
+      "replacement_map": {
+        "is being used": "uses",
+        "is being called": "calls",
+        "is being generated": "generated",
+        "was created": "created",
+        "was generated": "generated",
+        "was implemented": "implemented"
+      },
+      "context": "all",
+      "min_intensity": "full",
+      "description": "Condense common passive verb constructions."
+    }
+  ]
+}

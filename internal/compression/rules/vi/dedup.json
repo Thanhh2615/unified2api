@@ -1,0 +1,51 @@
+{
+  "language": "vi",
+  "category": "dedup",
+  "rules": [
+    {
+      "name": "vi_redundant_reason",
+      "pattern": "(?:vì lý do là|bởi vì lý do là|bởi vì lý do|do nguyên nhân là|bởi lẽ là)[ \\t]*",
+      "replacement": "vì ",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Condense verbose causal connectors into 'vì'."
+    },
+    {
+      "name": "vi_redundant_condition",
+      "pattern": "(?:trong trường hợp mà|trong trường hợp nếu|nếu trong trường hợp)[ \\t]*",
+      "replacement": "nếu ",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Condense verbose conditional phrasing into 'nếu'."
+    },
+    {
+      "name": "vi_redundant_purpose",
+      "pattern": "(?:để mà có thể|nhằm mục đích để|với mục đích là để|với mục đích để)[ \\t]*",
+      "replacement": "để ",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Condense verbose purpose connectors into 'để'."
+    },
+    {
+      "name": "vi_repeated_context",
+      "pattern": "(?:như chúng ta đã trao đổi trước đó|như đã đề cập ở trên|như mình đã nói ở trên|như tôi đã nói ở trên|như đã trình bày trước đó)[,. \\t]*",
+      "replacement": "Như trên, ",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Shorten prior-turn Vietnamese references to 'Như trên,'."
+    },
+    {
+      "name": "vi_summary_opener",
+      "pattern": "(?:tóm lại những gì chúng ta đã thảo luận|để tóm tắt lại cuộc trò chuyện này|tóm tắt lại các điểm chính)[,: \\t]*",
+      "replacement": "Tóm tắt: ",
+      "word_boundary": true,
+      "context": "assistant",
+      "min_intensity": "lite",
+      "description": "Shorten assistant recap introductions to 'Tóm tắt:'."
+    }
+  ]
+}

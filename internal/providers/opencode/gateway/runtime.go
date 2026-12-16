@@ -22,6 +22,7 @@ import (
 	"unified2api/internal/providers/opencode/rotation"
 	"unified2api/internal/providers/opencode/telemetry"
 	"unified2api/internal/providers/opencode/warp"
+	"unified2api/internal/proxyintel"
 )
 
 // gatewayRuntime is one applied configuration: the Gateway built from it, that
@@ -85,8 +86,33 @@ type RuntimeController struct {
 	availabilitySweep chan struct{}
 	// warpPool is the pool shared by successive runtimes when the WARP size
 	// and stack are unchanged. warpKey is the identity used for that reuse.
-	warpPool *warp.Pool
-	warpKey  string
+	warpPool   *warp.Pool
+	warpKey    string
+	proxyIntel atomic.Pointer[proxyintel.Store]
+}
+
+// SetProxyIntelStore attaches the shared proxy intelligence cache/inspector.
+func (m *RuntimeController) SetProxyIntelStore(store *proxyintel.Store) {
+	if m == nil {
+		return
+	}
+	m.proxyIntel.Store(store)
+}
+
+// LookupProxyIntel returns cached proxy intelligence for rawProxy without network I/O.
+func (m *RuntimeController) LookupProxyIntel(rawProxy string) *proxyintel.Intel {
+	if m == nil {
+		return nil
+	}
+	store := m.proxyIntel.Load()
+	if store == nil {
+		return nil
+	}
+	in, ok := store.Lookup(rawProxy)
+	if !ok {
+		return nil
+	}
+	return &in
 }
 
 // EffectiveListeners are the listener settings the running process actually
@@ -643,19 +669,20 @@ type KeyStatus struct {
 // to it. Anonymous reports whether the anonymous lane, which uses every
 // proxy, is enabled.
 type ProxyStatus struct {
-	ID               string     `json:"id,omitempty"`
-	Index            int        `json:"index"`
-	Address          string     `json:"address"`
-	Healthy          bool       `json:"healthy"`
-	Checking         bool       `json:"checking"`
-	ZenKeys          int        `json:"zen_keys"`
-	GoKeys           int        `json:"go_keys"`
-	Anonymous        bool       `json:"anonymous"`
-	RateLimitedUntil *time.Time `json:"rate_limited_until,omitempty"`
-	RateLimitTier    string     `json:"rate_limit_tier,omitempty"`
-	RateLimitReason  string     `json:"rate_limit_reason,omitempty"`
-	BlockedUntil     *time.Time `json:"blocked_until,omitempty"`
-	EWMALatencyMS    int64      `json:"ewma_latency_ms,omitempty"`
+	ID               string            `json:"id,omitempty"`
+	Index            int               `json:"index"`
+	Address          string            `json:"address"`
+	Healthy          bool              `json:"healthy"`
+	Checking         bool              `json:"checking"`
+	ZenKeys          int               `json:"zen_keys"`
+	GoKeys           int               `json:"go_keys"`
+	Anonymous        bool              `json:"anonymous"`
+	RateLimitedUntil *time.Time        `json:"rate_limited_until,omitempty"`
+	RateLimitTier    string            `json:"rate_limit_tier,omitempty"`
+	RateLimitReason  string            `json:"rate_limit_reason,omitempty"`
+	BlockedUntil     *time.Time        `json:"blocked_until,omitempty"`
+	EWMALatencyMS    int64             `json:"ewma_latency_ms,omitempty"`
+	Intel            *proxyintel.Intel `json:"intel,omitempty"`
 }
 
 // Resources reports the current runtime's servable models, per-key state and
@@ -722,6 +749,7 @@ func (m *RuntimeController) Resources() ResourceSnapshot {
 			Healthy:   proxy.healthy.Load(),
 			Checking:  proxy.checking.Load(),
 			Anonymous: gateway.cfg.Anonymous && !proxy.keysOnly,
+			Intel:     m.LookupProxyIntel(proxy.name),
 		}
 		if untilNano := proxy.blockedUntil.Load(); untilNano > now.UnixNano() {
 			u := time.Unix(0, untilNano).UTC()

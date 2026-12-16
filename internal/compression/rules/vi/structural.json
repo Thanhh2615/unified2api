@@ -1,0 +1,60 @@
+{
+  "language": "vi",
+  "category": "structural",
+  "rules": [
+    {
+      "name": "vi_ensure_directive",
+      "pattern": "(?:hãy đảm bảo rằng|vui lòng đảm bảo rằng|cần đảm bảo rằng|đảm bảo rằng)[ \\t]*",
+      "replacement": "đảm bảo ",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Shorten verbose 'đảm bảo rằng' directives to 'đảm bảo'."
+    },
+    {
+      "name": "vi_note_directive",
+      "pattern": "(?:cần lưu ý rằng|hãy lưu ý rằng|xin lưu ý rằng|nên nhớ rằng)[ \\t]*",
+      "replacement": "lưu ý ",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Shorten verbose reminder directives to 'lưu ý'."
+    },
+    {
+      "name": "vi_purpose_heading",
+      "pattern": "(?:mục đích của việc này là để|mục đích của việc này là|mục đích chính là để)[ \\t]*",
+      "replacement": "mục đích: ",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Condense Vietnamese purpose statements into 'mục đích:'."
+    },
+    {
+      "name": "vi_per_request",
+      "pattern": "(?:đúng theo như yêu cầu|dựa theo như yêu cầu|theo như yêu cầu)[ \\t]*",
+      "replacement": "theo yêu cầu ",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "lite",
+      "description": "Shorten 'theo như yêu cầu' to 'theo yêu cầu'."
+    },
+    {
+      "name": "vi_verbose_connectors",
+      "pattern": "(?:bên cạnh đó thì|ngoài ra thì|hơn nữa thì|thêm vào đó thì|thêm vào đó)[, \\t]*",
+      "replacement": "ngoài ra, ",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "full",
+      "description": "Condense verbose Vietnamese additive transitions."
+    },
+    {
+      "name": "vi_verbose_detail_request",
+      "pattern": "(?:hãy cung cấp một lời giải thích chi tiết về|giải thích một cách chi tiết về|mô tả một cách chi tiết về)[ \\t]*",
+      "replacement": "giải thích ",
+      "word_boundary": true,
+      "context": "all",
+      "min_intensity": "full",
+      "description": "Condense verbose detail requests into 'giải thích'."
+    }
+  ]
+}

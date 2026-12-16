@@ -8,6 +8,7 @@ import {
   type ParsedRoute,
 } from "./lib/routing";
 import { applyThemeMode, getStoredThemeMode, type ThemeMode } from "./lib/theme";
+import { SecurityPolicyProvider } from "./lib/securityPolicy";
 import { I18nProvider, useI18n } from "./i18n";
 import { ToastProvider, useToast } from "./components/Toast";
 import { LoginView } from "./components/LoginView";
@@ -43,6 +44,7 @@ const HubApiKeysPage = lazy(async () => ({ default: (await import("./pages/hub/A
 const HubPlaygroundPage = lazy(async () => ({ default: (await import("./pages/hub/PlaygroundPage")).HubPlaygroundPage }));
 const HubAccessPage = lazy(async () => ({ default: (await import("./pages/hub/AccessPage")).HubAccessPage }));
 const HubSettingsPage = lazy(async () => ({ default: (await import("./pages/hub/SettingsPage")).HubSettingsPage }));
+const HubCompressionPage = lazy(async () => ({ default: (await import("./pages/compression/HubCompressionPage")).HubCompressionPage }));
 const CommandPalette = lazy(async () => ({ default: (await import("./components/CommandPalette")).CommandPalette }));
 const ReleaseUpdateModal = lazy(async () => ({ default: (await import("./components/ReleaseUpdateModal")).ReleaseUpdateModal }));
 const ProcessRestartModal = lazy(async () => ({ default: (await import("./components/ProcessRestartModal")).ProcessRestartModal }));
@@ -124,6 +126,10 @@ function DashboardApp() {
 
   const requestRestart = useCallback((reason?: string) => {
     setRestartModal({ open: true, reason });
+  }, []);
+
+  const handleSetRequireReauthForReveal = useCallback((next: boolean) => {
+    setSession((prev) => (prev ? { ...prev, require_reauth_for_reveal: next } : prev));
   }, []);
 
   const cycleTheme = useCallback(() => {
@@ -320,6 +326,10 @@ function DashboardApp() {
   const restartSupported = Boolean(overviewSnapshot?.restart_supported ?? session.restart_supported);
 
   return (
+    <SecurityPolicyProvider
+      requireReauthForReveal={session.require_reauth_for_reveal ?? true}
+      setRequireReauthForReveal={handleSetRequireReauthForReveal}
+    >
     <div className="min-h-screen lg:h-screen lg:overflow-hidden flex flex-col lg:flex-row bg-[var(--bg)]">
       <a
         href="#main-content"
@@ -403,6 +413,12 @@ function DashboardApp() {
                 setSession(null);
                 setOverviewSnapshot(null);
               }}
+            />
+          )}
+          {route.section === "hub" && route.tab === "compression" && (
+            <HubCompressionPage
+              initialTab={route.query["tab"]}
+              onNavigate={navigate}
             />
           )}
           </Suspense>
@@ -506,6 +522,7 @@ function DashboardApp() {
       )}
       </Suspense>
     </div>
+    </SecurityPolicyProvider>
   );
 }
 

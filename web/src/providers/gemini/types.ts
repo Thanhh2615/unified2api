@@ -1,3 +1,5 @@
+import type { ProxyIntel } from "../../lib/proxyIntel";
+
 export type GeminiTabId =
   | "overview"
   | "accounts"
@@ -181,11 +183,13 @@ export interface GeminiProxyItem {
   name: string;
   url: string;
   enabled: boolean;
+  trashed?: boolean;
   weight: number;
   fail_count: number;
   last_used: number;
   last_error: string;
   created_at: number;
+  intel?: ProxyIntel;
 }
 
 export interface GeminiProxyListResponse {

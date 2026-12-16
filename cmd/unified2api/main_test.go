@@ -52,7 +52,7 @@ func TestFreeProvidersSkipUpstreamRepo(t *testing.T) {
 	}
 	defer sharedHub.Close()
 
-	reg, _, err := registerAllProviders(store, sharedHub, nil)
+	reg, _, err := registerAllProviders(store, sharedHub, nil, nil)
 	if err != nil {
 		t.Fatalf("registerAllProviders: %v", err)
 	}
@@ -131,7 +131,7 @@ func TestMainCorruptFreeProviderConfigBootsDisabled(t *testing.T) {
 	}
 	defer sharedHub.Close()
 
-	reg, poolBackend, err := registerAllProviders(store, sharedHub, nil)
+	reg, poolBackend, err := registerAllProviders(store, sharedHub, nil, nil)
 	if err != nil {
 		t.Fatalf("corrupt free provider config must NOT abort registerAllProviders: %v", err)
 	}
@@ -270,7 +270,7 @@ func TestPoolAdminAssignsChatGPTProxy(t *testing.T) {
 	}
 	defer sharedHub.Close()
 
-	reg, poolBackend, err := registerAllProviders(store, sharedHub, nil)
+	reg, poolBackend, err := registerAllProviders(store, sharedHub, nil, nil)
 	if err != nil {
 		t.Fatalf("registerAllProviders: %v", err)
 	}
@@ -368,7 +368,7 @@ func TestPoolAdminAssignsCodeBuddyProxy(t *testing.T) {
 	}
 	defer sharedHub.Close()
 
-	reg, poolBackend, err := registerAllProviders(store, sharedHub, nil)
+	reg, poolBackend, err := registerAllProviders(store, sharedHub, nil, nil)
 	if err != nil {
 		t.Fatalf("registerAllProviders: %v", err)
 	}

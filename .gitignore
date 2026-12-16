@@ -25,6 +25,7 @@ config.json.bak
 *.log.*
 logs/
 .tmp/
+*.update.lock
 .gocache/
 web/node_modules/
 web/dist/*

@@ -85,6 +85,8 @@ var fixedBackupPaths = []string{
 	"gemini/gemini.db",
 	"chatgpt/chatgpt.db",
 	"cmdcode/usage.json",
+	"compression/rtk/filters.toml",
+	"compression/rtk/filters.json",
 }
 
 func sqliteLogPruneTables(archiveRel string) []string {
@@ -233,7 +235,7 @@ func ExportDataBackupZip(ctx context.Context, store *ConfigStore, appVersion str
 		Version:    DataBackupVersion,
 		ExportedAt: now.Format(time.RFC3339),
 		AppVersion: strings.TrimSpace(appVersion),
-		Excludes:   []string{"logs", "claude.api_logs", "gemini.requests"},
+		Excludes:   []string{"logs", "claude.api_logs", "gemini.requests", "compression.telemetry"},
 		Files:      entries,
 	}
 	manifestBytes, err := json.MarshalIndent(manifest, "", "  ")

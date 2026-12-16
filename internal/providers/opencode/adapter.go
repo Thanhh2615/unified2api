@@ -19,6 +19,7 @@ import (
 	"unified2api/internal/providers/opencode/gateway"
 	"unified2api/internal/providers/opencode/oauth"
 	"unified2api/internal/providers/opencode/telemetry"
+	"unified2api/internal/proxyintel"
 )
 
 const (
@@ -42,17 +43,18 @@ type Provider struct {
 	store         *hub.ConfigStore
 	sidecarPrefix string
 
-	mu       sync.Mutex
-	ctl      *gateway.RuntimeController
-	adminSrv *admin.Server
-	cancel   context.CancelFunc
-	logFile  *telemetry.LogFile
-	monitor  *telemetry.Metrics
-	logs     *telemetry.LogBroker
-	redactor *opencodeconfig.Redactor
-	level    *slog.LevelVar
-	logger   *slog.Logger
-	closed   bool
+	mu         sync.Mutex
+	ctl        *gateway.RuntimeController
+	adminSrv   *admin.Server
+	proxyIntel *proxyintel.Store
+	cancel     context.CancelFunc
+	logFile    *telemetry.LogFile
+	monitor    *telemetry.Metrics
+	logs       *telemetry.LogBroker
+	redactor   *opencodeconfig.Redactor
+	level      *slog.LevelVar
+	logger     *slog.Logger
+	closed     bool
 }
 
 // NewProvider initializes the embedded OpenCode engine against store.
@@ -147,8 +149,25 @@ func (p *Provider) initControllerLocked(cfg opencodeconfig.Config) error {
 	}
 	p.cancel = cancel
 	p.ctl = ctl
+	if p.proxyIntel != nil {
+		ctl.SetProxyIntelStore(p.proxyIntel)
+	}
 	p.adminSrv = admin.New(ctl, p.monitor, p.logs, p.logger)
 	return nil
+}
+
+// SetProxyIntelStore attaches the shared proxy intelligence store to OpenCode.
+func (p *Provider) SetProxyIntelStore(store *proxyintel.Store) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.proxyIntel = store
+	ctl := p.ctl
+	p.mu.Unlock()
+	if ctl != nil {
+		ctl.SetProxyIntelStore(store)
+	}
 }
 
 func (p *Provider) controller() (*gateway.RuntimeController, *admin.Server) {
@@ -373,7 +392,10 @@ func (p *Provider) Secrets() []string {
 			secrets = append(secrets, conn.Credential.RefreshToken)
 		}
 	}
-	for _, rawProxy := range cfg.Proxies {
+	allProxies := make([]string, 0, len(cfg.Proxies)+len(cfg.TrashedProxies))
+	allProxies = append(allProxies, cfg.Proxies...)
+	allProxies = append(allProxies, cfg.TrashedProxies...)
+	for _, rawProxy := range allProxies {
 		trimmed := strings.TrimSpace(rawProxy)
 		if trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "direct") {
 			continue

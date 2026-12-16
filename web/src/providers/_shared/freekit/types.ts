@@ -1,4 +1,5 @@
 import type { ComponentType } from "react";
+import type { ProxyIntel } from "../../../lib/proxyIntel";
 
 export type FreeProviderId = "openrouter" | "cloudflare" | "nvidia-nim";
 export type FreeMirrorProviderId = "claude" | "gemini" | "codebuddy" | "chatgpt" | FreeProviderId;
@@ -223,7 +224,7 @@ export interface FreeKitLogEntry {
   payload?: string;
 }
 
-export interface SharedProxyProfile {
+export interface SharedProxyProfile extends ProxyIntel {
   id: string;
   name: string;
   url: string;
@@ -231,6 +232,8 @@ export interface SharedProxyProfile {
   type?: string;
   enabled: boolean;
   paused: boolean;
+  trashed?: boolean;
+  trashed_at?: string;
   consecutive_failures?: number;
   latency_ms?: number;
   exit_ip?: string;
@@ -290,6 +293,8 @@ export interface SharedProxyInput {
   url: string;
   enabled?: boolean;
   paused?: boolean;
+  trashed?: boolean;
+  trashed_at?: string;
 }
 
 export interface SharedResilienceConfig {
