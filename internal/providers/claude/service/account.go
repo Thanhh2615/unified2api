@@ -248,24 +248,24 @@ func RefreshAccountDetailed(email string) (*repository.Account, bool, error) {
 		if err == nil {
 			err = errors.New("account info missing email")
 			repository.UpdateAccount(account.Email, func(a *repository.Account) { a.Status = "error" })
-			slog.Warn("[账号刷新] 账号信息不完整", "email", account.Email)
+			slog.Warn("[claude-account] account info incomplete during refresh", "email", account.Email)
 			return repository.AccountByEmail(account.Email), false, err
 		}
 		switch classifyRefreshFailure(err) {
 		case refreshOutcomeExpired:
 			if config.Get().RemoveInvalidAccount {
 				repository.DeleteAccount(account.Email)
-				slog.Warn("[账号刷新] 会话失效，已移除账号", "email", account.Email)
+				slog.Warn("[claude-account] removed expired account on refresh", "email", account.Email)
 				return nil, true, err
 			}
 			repository.UpdateAccount(account.Email, func(a *repository.Account) { a.Status = "expired" })
 			return repository.AccountByEmail(account.Email), false, err
 		case refreshOutcomeForbidden:
 			repository.UpdateAccount(account.Email, func(a *repository.Account) { a.Status = "error" })
-			slog.Warn("[账号刷新] 权限失效，标记为 error", "email", account.Email, "err", err)
+			slog.Warn("[claude-account] permission rejected on refresh; marked error", "email", account.Email, "err", err)
 			return repository.AccountByEmail(account.Email), false, err
 		default:
-			slog.Warn("[账号刷新] 暂时性查询失败，保留原状态", "email", account.Email, "status", account.Status, "err", err)
+			slog.Warn("[claude-account] transient refresh failure; keeping existing status", "email", account.Email, "status", account.Status, "err", err)
 			return repository.AccountByEmail(account.Email), false, err
 		}
 	}

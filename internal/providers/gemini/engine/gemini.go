@@ -249,27 +249,21 @@ func applyMode8Slots(inner []interface{}) {
 	inner[98] = 1
 }
 
-// applyNoHangSlots 给付费号容易挂起的 mode 补槽。signedIn 为真表示这次带登录 cookie，
-// paid 为真表示查到这个号是付费档（jSf9Qc 档位 > 1，见 tier.go），tw 是思考档（header 下标 15）。
-func applyNoHangSlots(inner []interface{}, mode int, signedIn, paid bool, tw int) {
+// applyNoHangSlots fills no-hang inner slots for accounts that stall without botguard.
+// tier uses jSf9Qc tier (> 1 paid, tierWorkspace for Workspace accounts, 0 unknown).
+func applyNoHangSlots(inner []interface{}, mode int, signedIn bool, tier int, tw int) {
+	paid := tier > 1
 	if mode == 8 {
 		applyMode8Slots(inner)
 	}
-	// 付费号的 mode 1（4 Hydrogen）/ mode 6（付费号上是 Auto，实测也回报 4 Hydrogen）不带
-	// botguard 时会时不时挂起（#118）。2026-12-02 Ultra 号新旧两版同窗交替各 5 次：不带 49
-	// Hydrogen 一次拖到 48 秒、mode 6 一次 60 秒超时另两次 37 / 48 秒；带 40 全部 5-9 秒。
-	// 看图请求不带 49 这轮 5/5 正常，但它走的也是 mode 1，一并补上。
-	// 思考档不补：不带 49 的 Hydrogen High 这轮 5/5、11-30 3/3 都没挂，带了反而回报普通档。
-	// 免费号不补：免费号不带 49 正常，补了只会让临时对话失效。档位查不到按免费号处理。
 	if signedIn && paid && (mode == 1 || mode == 6) && tw == thinkingNormal {
 		inner[49] = 40
 	}
-	// 4 Neon（mode 3）同理：付费号上不带 botguard（inner[3]/[4]）就挂，inner[49]=40 绕得过去。
-	// 2026-11-30 Ultra 号同一程序交替：不带 49 普通 0/5、-thinking 0/3 全挂到超时；带 40 普通
-	// 5/5、-thinking 3/3，但 -thinking 只回报普通 "4 Neon"（High 没了）。Neon 只有付费号能用，
-	// 所以不用查档位。只在登录态发：匿名带 49=40 会 0.2 秒回空响应。
 	if mode == 3 && signedIn {
 		inner[49] = 40
+	}
+	if signedIn && tier == tierWorkspace && (mode == 3 || mode == 8) {
+		inner[49] = 0
 	}
 }
 
@@ -609,7 +603,7 @@ func acquireSlot(preferProxyID int64) (Proxy, bool, error) {
 		// 悄悄直连等于把这个前提废掉，而且日志上只是几条普通请求，很难发现。
 		// 要可用性优先于隐藏 IP 的部署可以打开 fallback_direct。
 		if ok, reason := trySlotAcquire(0); ok {
-			logf("[proxy] 代理池无可用出口，本次退回直连（fallback_direct 已开）")
+			logf("[proxy] no usable proxy in pool; falling back to direct connection (fallback_direct enabled)")
 			return Proxy{}, true, nil
 		} else {
 			return Proxy{}, false, &RateLimitError{Reason: reason, ProxyID: 0}
@@ -644,9 +638,10 @@ func releaseSlot(proxyID int64) {
 // 再改成完整链接（#111）。半截链接一旦发出，之后每帧都对不上前缀，整段正文被丢掉。
 // 所以帧尾还没稳定的 URL / 自动链接先扣住不发（trimUnstableTrailingLink），等后面的
 // 字符到了再发；回复真以 URL 结尾的，由收尾的 remainingOf 补发。
+// deltaTracker converts cumulative upstream frames into emitted deltas.
 type deltaTracker struct {
 	emitted  string
-	diverged bool // 已记过一次前缀失配，避免每帧刷日志
+	diverged bool
 }
 
 var (
@@ -668,21 +663,19 @@ func trimUnstableTrailingLink(s string) string {
 	return s
 }
 
-// Push 吃进一帧的累积全文，返回相对上一次的增量；没有新增或无法安全 diff 时返回 ""。
-// 前缀失配时不猜续发点（猜错会给客户端发重复或缺字的内容），只记一条日志：位置和长度
-// 够判断是哪种改写，不含正文。
+// Push ingests a cumulative upstream frame and returns the new delta, resyncing on rewrites.
 func (d *deltaTracker) Push(fullText string) string {
 	safe := trimUnstableTrailingLink(cleanGeminiText(fullText))
 	if len(safe) <= len(d.emitted) {
 		return ""
 	}
 	if !strings.HasPrefix(safe, d.emitted) {
-		if !d.diverged {
-			d.diverged = true
-			logf("[stream] 上游改写了已发出的正文，之后的增量无法安全转发：已发 %d 字节，新帧 %d 字节，公共前缀 %d 字节",
-				len(d.emitted), len(safe), commonPrefixLen(safe, d.emitted))
-		}
-		return ""
+		d.diverged = true
+		resume, cp, cost := resyncOffset(d.emitted, safe)
+		logf("[stream] upstream rewrote emitted prefix; resyncing emission (emitted=%d bytes, new=%d bytes, common_prefix=%d, resume=%d, cost=%d)",
+			len(d.emitted), len(safe), cp, resume, cost)
+		d.emitted = safe
+		return safe[resume:]
 	}
 	delta := safe[len(d.emitted):]
 	d.emitted = safe
@@ -931,7 +924,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			if _, _, rerr := rotateAccount(*acct); rerr == nil {
 				if fresh := accountByID(acct.ID); fresh != nil {
 					if tok2, err2 := getXSRF(fresh.Cookie, fresh.AuthUser, proxyURL); err2 == nil {
-						logf("[cookie] 账号 #%d 轮转后恢复可用", acct.ID)
+						logf("[cookie] account #%d recovered after cookie rotation", acct.ID)
 						acct = fresh
 						cookieStr, sapisid, xsrfToken = fresh.Cookie, extractSAPISID(fresh.Cookie), tok2
 						authUser = fresh.AuthUser
@@ -945,11 +938,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		}
 		// 救不回来：是 cookie 的错就记一次失败，让面板上看得出是哪个号该换了；
 		// 断网、出口被拦不记（见 xsrfErrBlamesCookie）。然后换下一个。
-		if xsrfErrBlamesCookie(err) {
-			markCookieByStatus(acct.ID, 401, err.Error())
-		}
+		markXSRFFailure(acct.ID, err)
 		lastCookieErr = err
-		logf("[cookie] 账号 #%d 不可用，换下一个：%v", acct.ID, err)
+		logf("[cookie] account #%d unavailable; switching to next: %v", acct.ID, err)
 		if mc.PinAccountID > 0 {
 			acct = nil // pinned: never switch to another account mid-conversation
 			continue
@@ -984,11 +975,11 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			// 默认报错而不是降级：cookie 失效后上游不会拒绝，只是把你当匿名用户，
 			// 纯文本请求照样 200 —— 于是 3.1 Pro 被静默降级成 3.5 Flash-Lite、
 			// 思考链消失，客户端完全看不出来。宁可明确失败也不给假的成功。
-			return attrib(fmt.Errorf("cookie 池里 %d 个账号都不可用（最后一个：%w）；"+
-				"到面板「Cookie 池」用「检测」按钮逐个排查，或打开 fallback_anon 降级匿名",
+			return attrib(fmt.Errorf("all %d tried cookie accounts are unavailable (last: %w); "+
+				"check accounts in the Cookie pool panel or enable fallback_anon",
 				len(tried), lastCookieErr))
 		}
-		logf("[cookie] 试过的 %d 个账号都不可用，本次降级匿名（能力会退化到匿名档）", len(tried))
+		logf("[cookie] all %d tried accounts unavailable; falling back to anonymous mode", len(tried))
 		cookieID, cookieLabel = 0, ""
 	}
 
@@ -1002,20 +993,49 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		geminiBase(authUser), currentBL(proxyURL), reqid,
 	)
 
-	// 附件上传要 cookie，而且必须走跟正式请求同一个号、同一个出口，所以排在这里。
-	if len(pending) > 0 {
-		if cookieStr == "" {
-			return attrib(fmt.Errorf("attachment input needs a Google account cookie: " +
-				"anonymous uploads succeed but referencing them in a conversation is " +
-				"rejected upstream. Add a cookie in the admin panel (Cookie pool)"))
+	// Attachments and oversized prompt upload share the selected account and egress proxy; upload concurrently when both apply.
+	budget := rtCfg().MaxPromptBytes
+	if len(pending) > 0 && cookieStr == "" {
+		return attrib(fmt.Errorf("attachment input needs a Google account cookie: " +
+			"anonymous uploads succeed but referencing them in a conversation is " +
+			"rejected upstream. Add a cookie in the admin panel (Cookie pool)"))
+	}
+	needCtxFile := budget > 0 && len(prompt) > budget && cookieStr != ""
+
+	var (
+		pendingRefs []fileRef
+		pendingErr  error
+		ctxPrompt   string
+		ctxFiles    []fileRef
+		ctxUsed     bool
+		ctxErr      error
+	)
+	if len(pending) > 0 && needCtxFile {
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			pendingRefs, pendingErr = uploadPendingBatch(cookieStr, authUser, proxyURL, pending)
+		}()
+		go func() {
+			defer wg.Done()
+			ctxPrompt, ctxFiles, ctxUsed, ctxErr = prepareContextFile(prompt, latest, budget, cookieStr, authUser, proxyURL)
+		}()
+		wg.Wait()
+	} else {
+		if len(pending) > 0 {
+			pendingRefs, pendingErr = uploadPendingBatch(cookieStr, authUser, proxyURL, pending)
 		}
+		if pendingErr == nil && needCtxFile {
+			ctxPrompt, ctxFiles, ctxUsed, ctxErr = prepareContextFile(prompt, latest, budget, cookieStr, authUser, proxyURL)
+		}
+	}
+	if pendingErr != nil {
+		return attrib(pendingErr)
+	}
+	if len(pendingRefs) > 0 {
 		nImg, nVid, nAudio, nFile := 0, 0, 0, 0
-		for _, u := range pending {
-			ref, uerr := uploadBytes(cookieStr, authUser, proxyURL, u.Data, u.Name, u.Mime)
-			if uerr != nil {
-				return attrib(fmt.Errorf("上传附件 %s 失败: %w", u.Name, uerr))
-			}
-			files = append(files, fileRef{Ref: ref, Name: u.Name, Kind: u.Kind, Mime: u.Mime})
+		for _, u := range pendingRefs {
 			switch {
 			case u.Kind == 1:
 				nImg++
@@ -1027,17 +1047,15 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				nFile++
 			}
 		}
-		logf("[attachments] 上传了 %d 张图 / %d 个视频 / %d 个音频 / %d 个文件", nImg, nVid, nAudio, nFile)
+		files = append(files, pendingRefs...)
+		logf("[attachments] uploaded %d images, %d videos, %d audio files, %d files", nImg, nVid, nAudio, nFile)
 	}
-
-	// prompt 超长时转成文本附件。要等挑完号和出口才能做：上传要 cookie，
-	// 而且必须走跟正式请求同一个出口。
-	budget := rtCfg().MaxPromptBytes
-	if p, f, used, ferr := prepareContextFile(prompt, latest, budget, cookieStr, authUser, proxyURL); ferr != nil {
-		return attrib(ferr)
-	} else if used {
-		prompt = p
-		files = append(files, f...)
+	if ctxErr != nil {
+		return attrib(ctxErr)
+	}
+	if ctxUsed {
+		prompt = ctxPrompt
+		files = append(files, ctxFiles...)
 	}
 	if budget > 0 && len(prompt) > budget {
 		return attrib(&PromptTooLongError{
@@ -1112,8 +1130,11 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	if tw != thinkingNormal {
 		inner[96] = 1
 	}
-	applyNoHangSlots(inner, mc.Mode, cookieStr != "",
-		cookieStr != "" && paidAccount(cookieStr, sapisid, xsrfToken, proxyURL, authUser), tw)
+	tier := 0
+	if cookieStr != "" {
+		tier = accountTier(cookieStr, sapisid, xsrfToken, proxyURL, authUser)
+	}
+	applyNoHangSlots(inner, mc.Mode, cookieStr != "", tier, tw)
 	// 媒体工具开关。填了服务端就换后端模型出图/出乐（响应里带产物引用，字节要另取）。
 	if mc.Tool > 0 {
 		inner[49] = mc.Tool
@@ -1217,14 +1238,17 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		var setCookie []string
 		var respHeaders http.Header
 		var err error
+		// Use the cookie sent on this attempt, not the latest merged value.
+		sentCookie := geminiHeaders["Cookie"]
 		if useWC {
 			wcReq.Cookie = cookieStr
+			sentCookie = wcReq.Cookie
 			statusCode, raw, ttfb, setCookie, respHeaders, err = doWebChannelRequestWithHeaders(wcReq, proxyURL, lineCB)
 		} else {
 			statusCode, raw, ttfb, setCookie, respHeaders, err = doGeminiRequestFn(endpoint, body, geminiHeaders, proxyURL, lineCB)
 		}
 		if len(setCookie) > 0 && cookieID > 0 {
-			if merged, changed := mergeAndUpdateAccountCookie(cookieID, cookieStr, authUser, setCookie); changed {
+			if merged, changed := mergeAndUpdateAccountCookie(cookieID, sentCookie, authUser, setCookie); changed {
 				cookieStr = merged
 			}
 		}
@@ -1264,7 +1288,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				break
 			}
 			if !retryAfterTimeout(err) {
-				logf("上游超时，retry_on_timeout 关着，不再重试: %v", err)
+				logf("[gemini] upstream timeout with retry_on_timeout disabled; aborting retry: %v", err)
 				break
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
@@ -1280,6 +1304,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				xsrfRetried = true
 				invalidateXSRF(cookieStr)
 				if tok, e := getXSRF(cookieStr, authUser, proxyURL); e == nil {
+					xsrfToken = tok
 					body = buildBody(tok)
 					geminiHeaders = buildGeminiHeaders(cookieStr, sapisid, mc.HexID)
 					setAuthUserHeaders(geminiHeaders, authUser)
@@ -1300,7 +1325,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				}
 				if cookieID > 0 {
 					markAccountCooldown(cookieID, time.Now().Add(cool), kind)
-					logf("[anti-ban] 账号 #%d 触发 %s，已隔离 %s 并换号", cookieID, kind, cool)
+					logf("[anti-ban] account #%d triggered %s; quarantined for %s and rotating", cookieID, kind, cool)
 				}
 				if tracker.emitted == "" && rtracker.emitted == "" {
 					return attrib(&geminiAccountRotateError{AccountID: cookieID, Kind: kind, RetryAfter: cool, Err: lastErr})
@@ -1319,6 +1344,11 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			continue
 		}
 		if !hasContentFrame(string(raw)) && !videoAccepted(mc.Tool, string(raw)) {
+			if hasBardError(string(raw), 1061) {
+				lastErr = errAccountNoGemini
+				logf("[gemini] account #%d returned BardErrorInfo 1061 (Gemini unavailable); skipping retry", cookieID)
+				break
+			}
 			lastErr = fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(raw))
 			if kind, cool := classifyGeminiUpstreamFailure(statusCode, string(raw), respHeaders, lastErr, time.Now()); kind == "ip_sorry" || kind == "rate_limit" || kind == "account_challenge" {
 				if kind == "ip_sorry" && pickedOK {
@@ -1326,7 +1356,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				}
 				if cookieID > 0 {
 					markAccountCooldown(cookieID, time.Now().Add(cool), kind)
-					logf("[anti-ban] 账号 #%d 空帧触发 %s，已隔离 %s 并换号", cookieID, kind, cool)
+					logf("[anti-ban] account #%d empty frame triggered %s; quarantined for %s and rotating", cookieID, kind, cool)
 				}
 				if tracker.emitted == "" && rtracker.emitted == "" {
 					return attrib(&geminiAccountRotateError{AccountID: cookieID, Kind: kind, RetryAfter: cool, Err: lastErr})
@@ -1340,7 +1370,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				break
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
-				logf("retry %d/%d: 空响应（无内容帧，%d 字节）", attempt+1, rtCfg().RetryAttempts, len(raw))
+				logf("retry %d/%d: empty response (no content frame, %d bytes)", attempt+1, rtCfg().RetryAttempts, len(raw))
 				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
 			}
 			continue
@@ -1395,11 +1425,11 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				cookieStr, sapisid, xsrfToken, proxyURL, mime, authUser)
 			result.ConvRCID = rcid
 			if aerr != nil {
-				logf("[media] 取回产物失败: %v", aerr)
+				logf("[media] artifact retrieval failed: %v", aerr)
 				result.MediaErr = aerr
 			} else {
 				result.Artifacts = arts
-				logf("[media] 取回 %d 份产物", len(arts))
+				logf("[media] retrieved %d artifacts", len(arts))
 			}
 		}
 		fetchUnrequestedMedia(mc, result, cookieStr, sapisid, xsrfToken, proxyURL, authUser)
@@ -1789,6 +1819,21 @@ func textsInLine(line string) []string {
 // 不是模型真回答（#68）。
 var errUpstreamFailureReply = errors.New("upstream returned a failure reply (inner[31] set)")
 
+// errAccountNoGemini marks BardErrorInfo 1061 (deterministic account+mode shape mismatch; do not retry).
+var errAccountNoGemini = errors.New("upstream: Gemini isn't available for this account (BardErrorInfo 1061)")
+
+var bardErrorCodeRe = regexp.MustCompile(`BardErrorInfo\\?",\[(\d+)`)
+
+func hasBardError(raw string, code int) bool {
+	want := strconv.Itoa(code)
+	for _, m := range bardErrorCodeRe.FindAllStringSubmatch(raw, -1) {
+		if m[1] == want {
+			return true
+		}
+	}
+	return false
+}
+
 // errUpstreamTimeout 标记新协议（processSession）等满 request_timeout_sec 的超时；
 // 老协议的超时由 http 客户端报出，靠 net.Error.Timeout() 认（见 isUpstreamTimeout）。
 var errUpstreamTimeout = errors.New("upstream timeout")
@@ -2021,7 +2066,7 @@ func probeGemini(prompt, proxyURL string) ProbeResult {
 		req, e := http.NewRequest("POST", endpoint, strings.NewReader(body))
 		if e != nil {
 			res.Status = "network_error"
-			res.Diagnostic = "构建请求失败: " + e.Error()
+			res.Diagnostic = "failed building request: " + e.Error()
 			return res
 		}
 		applyChromeHeaders(req)
@@ -2032,7 +2077,7 @@ func probeGemini(prompt, proxyURL string) ProbeResult {
 		resp, e := client.Do(req)
 		if e != nil {
 			res.Status = "network_error"
-			res.Diagnostic = "网络层错误（DNS/TCP/TLS 失败）: " + e.Error()
+			res.Diagnostic = "network error (DNS/TCP/TLS failed): " + e.Error()
 			return res
 		}
 		defer resp.Body.Close()
@@ -2043,7 +2088,7 @@ func probeGemini(prompt, proxyURL string) ProbeResult {
 		req, e := fhttp.NewRequest("POST", endpoint, strings.NewReader(body))
 		if e != nil {
 			res.Status = "network_error"
-			res.Diagnostic = "构建请求失败: " + e.Error()
+			res.Diagnostic = "failed building request: " + e.Error()
 			return res
 		}
 		applyBrowserFHeaders(req)
@@ -2054,7 +2099,7 @@ func probeGemini(prompt, proxyURL string) ProbeResult {
 		resp, e := client.Do(req)
 		if e != nil {
 			res.Status = "network_error"
-			res.Diagnostic = "网络层错误（DNS/TCP/TLS 失败）: " + e.Error()
+			res.Diagnostic = "network error (DNS/TCP/TLS failed): " + e.Error()
 			return res
 		}
 		defer resp.Body.Close()
@@ -2069,30 +2114,29 @@ func probeGemini(prompt, proxyURL string) ProbeResult {
 	switch {
 	case statusCode == 302:
 		res.Status = "blocked_sorry"
-		res.Diagnostic = "IP 被 Google 风控（重定向到 sorry/index）。" +
-			"通常 6-24 小时解除，或换 VPN/代理 IP 立即恢复。Location: " + truncate(locHeader, 200)
+		res.Diagnostic = "IP blocked by Google (redirected to sorry/index). " +
+			"Usually clears in 6-24 hours, or switch VPN/proxy exit IP. Location: " + truncate(locHeader, 200)
 		return res
 	case statusCode == 429:
 		res.Status = "rate_limited"
-		res.Diagnostic = "Google 直接返回 429 限流。同样是 IP 嫌疑，但风控分支不同（朴素 SDK 路径）。"
+		res.Diagnostic = "Google returned HTTP 429 rate limit on upstream exit."
 		return res
 	case statusCode != 200:
 		res.Status = "upstream_error"
-		res.Diagnostic = fmt.Sprintf("上游返回非 200 (HTTP %d)，可能是协议变更或临时故障。", statusCode)
+		res.Diagnostic = fmt.Sprintf("Upstream returned HTTP %d (possible protocol change or transient failure).", statusCode)
 		return res
 	}
 
 	text := extractResponseText(string(raw))
 	if text == "" {
 		res.Status = "upstream_error"
-		res.Diagnostic = "上游 200 但只回了结束帧、没有内容帧，通常是请求被服务端拒绝" +
-			"（例如带了不被接受的会话 id 或工具开关），不是帧格式变更。"
+		res.Diagnostic = "Upstream returned HTTP 200 with no content frames; request was likely rejected by server parameters."
 		return res
 	}
 
 	res.OK = true
 	res.Status = "success"
 	res.ResponseText = truncate(text, 200)
-	res.Diagnostic = "调用成功。延迟 / 内容见上面字段。"
+	res.Diagnostic = "Request succeeded. See latency and response details above."
 	return res
 }

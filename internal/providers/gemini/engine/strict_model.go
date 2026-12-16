@@ -76,7 +76,7 @@ func markDowngraded(accountID int64, mc ModelConfig) {
 			downgradeUntil[key] = until
 		}
 		downgradeMu.Unlock()
-		logf("[strict_model] 账号 #%d 额度已用完，%s 冷却到 %s", accountID, mc.Upstream, until.Format(time.RFC3339))
+		logf("[strict_model] account #%d quota exhausted; cooling %s until %s", accountID, mc.Upstream, until.Format(time.RFC3339))
 	}()
 }
 
@@ -166,7 +166,7 @@ func retryOnAnotherAccount(res *StreamResult, err error, mc ModelConfig, exclude
 	}
 	markDowngraded(mde.AccountID, mc)
 	exclude[mde.AccountID] = true
-	logf("[strict_model] 账号 #%d 在 %s 上被降级成 %s", mde.AccountID, mc.Upstream, mde.Reported)
+	logf("[strict_model] account #%d downgraded on %s -> %s", mde.AccountID, mc.Upstream, mde.Reported)
 	return res == nil || (res.Emitted == "" && res.EmittedReasoning == "")
 }
 

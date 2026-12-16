@@ -28,7 +28,26 @@ func NewLogRing() *LogRing {
 	return &LogRing{entries: make([]LogEntry, 0, maxLogRingEntries)}
 }
 
+func normalizeCodeBuddyLogLevel(level string) string {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "error", "err":
+		return "error"
+	case "warn", "warning":
+		return "warn"
+	default:
+		return "info"
+	}
+}
+
 func (r *LogRing) Add(level, msg string) {
+	if r == nil {
+		return
+	}
+	cleaned := strings.TrimSpace(strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(security.ScrubURLCredentials(msg)))
+	if cleaned == "" {
+		return
+	}
+	lvl := normalizeCodeBuddyLogLevel(level)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.entries) >= maxLogRingEntries {
@@ -37,8 +56,8 @@ func (r *LogRing) Add(level, msg string) {
 	}
 	r.entries = append(r.entries, LogEntry{
 		Time:    time.Now().UTC(),
-		Level:   level,
-		Message: msg,
+		Level:   lvl,
+		Message: cleaned,
 	})
 }
 
@@ -57,6 +76,17 @@ type AccountPool struct {
 	accounts []*Account
 	byID     map[string]*Account
 	cursor   uint64
+	ring     *LogRing
+}
+
+// SetLogRing wires the runtime log ring so pool cooldowns and failures emit structured logs.
+func (p *AccountPool) SetLogRing(ring *LogRing) {
+	if p == nil {
+		return
+	}
+	p.mu.Lock()
+	p.ring = ring
+	p.mu.Unlock()
 }
 
 func NewAccountPool(initial []Account) *AccountPool {
@@ -505,6 +535,42 @@ func (p *AccountPool) PickCandidates(preferredRegion string, scope AccountScope)
 	return fallback
 }
 
+// ShortestCooldownRemaining returns the shortest remaining cooldown among enabled
+// accounts matching scope, or 0 if any matching account is immediately available
+// or none are enabled for scope.
+func (p *AccountPool) ShortestCooldownRemaining(scope AccountScope) time.Duration {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	now := time.Now().UTC()
+	var shortest time.Duration
+	for _, a := range p.accounts {
+		if !a.Enabled || !MatchScope(*a, scope) {
+			continue
+		}
+		if a.CooldownUntil == nil || !a.CooldownUntil.After(now) {
+			return 0
+		}
+		rem := a.CooldownUntil.Sub(now)
+		if shortest == 0 || rem < shortest {
+			shortest = rem
+		}
+	}
+	return shortest
+}
+
+func progressiveServerCooldown(failCount int) time.Duration {
+	switch {
+	case failCount <= 1:
+		return 2 * time.Second
+	case failCount == 2:
+		return 5 * time.Second
+	case failCount == 3:
+		return 15 * time.Second
+	default:
+		return 30 * time.Second
+	}
+}
+
 func (p *AccountPool) RecordSuccess(id string, promptTokens, completionTokens int64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -522,16 +588,18 @@ func (p *AccountPool) RecordSuccess(id string, promptTokens, completionTokens in
 }
 
 func (p *AccountPool) RecordFailure(id string, statusCode int, errMsg string, retryAfter time.Duration) {
+	errMsg = security.ScrubURLCredentials(errMsg)
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	a, ok := p.byID[id]
 	if !ok {
+		p.mu.Unlock()
 		return
 	}
 	a.FailCount++
 	a.LastError = truncateStr(errMsg, 300)
+	var dur time.Duration
 	if statusCode == http.StatusTooManyRequests || statusCode >= 500 || statusCode == http.StatusUnauthorized {
-		dur := retryAfter
+		dur = retryAfter
 		if dur <= 0 {
 			switch {
 			case statusCode == http.StatusTooManyRequests:
@@ -539,13 +607,35 @@ func (p *AccountPool) RecordFailure(id string, statusCode int, errMsg string, re
 			case statusCode == http.StatusUnauthorized:
 				dur = 5 * time.Minute
 			default:
-				dur = 30 * time.Second
+				dur = progressiveServerCooldown(a.FailCount)
 			}
 		}
 		until := time.Now().UTC().Add(dur)
 		a.CooldownUntil = &until
 	}
 	a.UpdatedAt = time.Now().UTC()
+	ring := p.ring
+	acctLabel := firstNonEmpty(strings.TrimSpace(a.Name), strings.TrimSpace(a.Email), strings.TrimSpace(a.ID))
+	failCount := a.FailCount
+	trimmedErr := truncateStr(errMsg, 160)
+	p.mu.Unlock()
+
+	if ring == nil {
+		return
+	}
+	if dur > 0 {
+		lvl := "error"
+		if statusCode == http.StatusTooManyRequests {
+			lvl = "warn"
+		}
+		ring.Add(lvl, fmt.Sprintf("[CodeBuddy] Cooldown applied | Account = %s | Status = %d | Cooldown = %s | FailCount = %d | Error = %s",
+			acctLabel, statusCode, dur, failCount, trimmedErr))
+		return
+	}
+	if statusCode > 0 {
+		ring.Add("error", fmt.Sprintf("[CodeBuddy] Account failure recorded | Account = %s | Status = %d | FailCount = %d | Error = %s",
+			acctLabel, statusCode, failCount, trimmedErr))
+	}
 }
 
 // ParseRetryAfter extracts a Retry-After duration from HTTP response headers.

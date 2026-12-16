@@ -8,9 +8,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
+
+	"unified2api/internal/security"
 )
 
 const chatCompletionsPath = "/v2/chat/completions"
@@ -33,6 +37,7 @@ type CollectedCompletion struct {
 	FinishReason     string
 	PromptTokens     int64
 	CompletionTokens int64
+	accountName      string
 }
 
 type upstreamAttempt struct {
@@ -42,7 +47,27 @@ type upstreamAttempt struct {
 	model       string
 }
 
+func setRetryAfterHeader(w http.ResponseWriter, status int, retryAfter time.Duration) {
+	if retryAfter <= 0 {
+		return
+	}
+	if status != http.StatusTooManyRequests && status != http.StatusServiceUnavailable {
+		return
+	}
+	secs := int(math.Ceil(retryAfter.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+}
+
 func writeGatewayError(w http.ResponseWriter, status int, errType, msg string) {
+	writeGatewayErrorWithRetryAfter(w, status, errType, msg, 0)
+}
+
+func writeGatewayErrorWithRetryAfter(w http.ResponseWriter, status int, errType, msg string, retryAfter time.Duration) {
+	msg = security.ScrubURLCredentials(msg)
+	setRetryAfterHeader(w, status, retryAfter)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -54,6 +79,12 @@ func writeGatewayError(w http.ResponseWriter, status int, errType, msg string) {
 }
 
 func writeAnthropicError(w http.ResponseWriter, status int, errType, msg string) {
+	writeAnthropicErrorWithRetryAfter(w, status, errType, msg, 0)
+}
+
+func writeAnthropicErrorWithRetryAfter(w http.ResponseWriter, status int, errType, msg string, retryAfter time.Duration) {
+	msg = security.ScrubURLCredentials(msg)
+	setRetryAfterHeader(w, status, retryAfter)
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(status)
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -65,17 +96,92 @@ func writeAnthropicError(w http.ResponseWriter, status int, errType, msg string)
 	})
 }
 
+func isContextEnded(ctx context.Context, err error) bool {
+	if errors.Is(err, context.Canceled) {
+		return true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return true
+	}
+	return false
+}
+
+func contextEndedStatus(ctx context.Context, err error) int {
+	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
+		return http.StatusGatewayTimeout
+	}
+	return 499
+}
+
+func isTransientUpstreamStatus(status int) bool {
+	switch status {
+	case http.StatusInternalServerError,
+		http.StatusBadGateway,
+		http.StatusServiceUnavailable,
+		http.StatusGatewayTimeout:
+		return true
+	default:
+		return false
+	}
+}
+
+func waitWithContext(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx == nil || ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	if ctx == nil {
+		<-timer.C
+		return true
+	}
+	select {
+	case <-ctx.Done():
+		return false
+	case <-timer.C:
+		return true
+	}
+}
+
+func (rt *Runtime) transientRetryBackoff(round int) time.Duration {
+	base := rt.retryBaseDelay
+	if base <= 0 {
+		base = 250 * time.Millisecond
+	}
+	switch round {
+	case 0:
+		return base
+	case 1:
+		return base*2 + base/2
+	default:
+		return base * 4
+	}
+}
+
 // HandleModels serves GET /v1/models scoped to the caller's API key.
-func (rt *Runtime) HandleModels(w http.ResponseWriter, _ *http.Request, scope AccountScope) {
+func (rt *Runtime) HandleModels(w http.ResponseWriter, r *http.Request, scope AccountScope) {
+	if r != nil {
+		rt.EnsureCatalogLoaded(r.Context())
+	}
 	models := rt.Models(scope)
 	data := make([]map[string]any, 0, len(models))
 	for _, m := range models {
-		data = append(data, map[string]any{
+		entry := map[string]any{
 			"id":       m.ID,
 			"object":   "model",
 			"created":  0,
 			"owned_by": "codebuddy",
-		})
+		}
+		if m.Name != "" {
+			entry["name"] = m.Name
+		}
+		if m.ContextWindow > 0 {
+			entry["context_window"] = m.ContextWindow
+		}
+		if m.MaxOutputTokens > 0 && (m.ContextWindow == 0 || m.MaxOutputTokens < m.ContextWindow) {
+			entry["max_output_tokens"] = m.MaxOutputTokens
+		}
+		data = append(data, entry)
 	}
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(map[string]any{
@@ -86,14 +192,19 @@ func (rt *Runtime) HandleModels(w http.ResponseWriter, _ *http.Request, scope Ac
 
 // executeUpstreamStream selects an eligible account, ensures fresh OAuth token,
 // sanitizes the request, sends stream:true to CodeBuddy /v2/chat/completions,
-// performs one-shot retry on sensitive-content/11133 rejections, and fails over
-// across accounts on 401/429/5xx.
+// performs one-shot retry on sensitive-content/11133 rejections, fails over
+// across accounts on 401/429/5xx, and retries transient 5xx/transport errors
+// with bounded context-aware backoff without penalizing accounts on client cancel.
 func (rt *Runtime) executeUpstreamStream(
 	ctx context.Context,
 	rawBody map[string]any,
 	clientHeaders http.Header,
 	scope AccountScope,
-) (*upstreamAttempt, int, string) {
+) (*upstreamAttempt, int, string, time.Duration) {
+	if ctx != nil && ctx.Err() != nil {
+		return nil, contextEndedStatus(ctx, ctx.Err()), ctx.Err().Error(), 0
+	}
+
 	cfg := rt.ConfigSnapshot()
 	reqModel := strings.TrimSpace(stringVal(rawBody["model"]))
 	modelInfo, suffixEffort := rt.catalog.Lookup(reqModel)
@@ -120,7 +231,23 @@ func (rt *Runtime) executeUpstreamStream(
 
 	candidates := rt.pool.PickCandidates(preferredRegion, scope)
 	if len(candidates) == 0 {
-		return nil, http.StatusServiceUnavailable, "no active CodeBuddy accounts available"
+		wait := rt.pool.ShortestCooldownRemaining(scope)
+		// If an account is only in a brief transient cooldown, wait for it once before returning 503.
+		if wait > 0 && wait <= 3*time.Second {
+			if !waitWithContext(ctx, wait) {
+				return nil, contextEndedStatus(ctx, ctx.Err()), ctx.Err().Error(), 0
+			}
+			candidates = rt.pool.PickCandidates(preferredRegion, scope)
+		}
+		if len(candidates) == 0 {
+			wait = rt.pool.ShortestCooldownRemaining(scope)
+			if wait > 0 {
+				rt.logErrf("[CodeBuddy] No active CodeBuddy accounts available | Model = %s | RetryAfter = %ds", firstNonEmpty(reqModel, baseModel), max(1, int(math.Ceil(wait.Seconds()))))
+			} else {
+				rt.logErrf("[CodeBuddy] No active CodeBuddy accounts available | Model = %s", firstNonEmpty(reqModel, baseModel))
+			}
+			return nil, http.StatusServiceUnavailable, "no active CodeBuddy accounts available", wait
+		}
 	}
 
 	bodyForSanitize := deepCopyMap(rawBody)
@@ -136,93 +263,157 @@ func (rt *Runtime) executeUpstreamStream(
 
 	var lastStatus = http.StatusBadGateway
 	var lastMsg = "upstream request failed"
+	var lastRetryAfter time.Duration
 
-	for _, acct := range candidates {
-		// Refresh OAuth token proactively if expiring soon.
-		if NeedsRefresh(acct, time.Now().UTC()) {
-			if refreshed, err := rt.oauth.RefreshAccount(ctx, acct); err == nil {
-				applied, ok := rt.pool.ApplyRefreshedAccount(acct, refreshed)
-				if !ok {
-					lastStatus = http.StatusConflict
-					lastMsg = "account credentials changed during refresh"
-					continue
-				}
-				acct = applied
-				_ = rt.PersistConfig()
-				rt.notifySecretsChanged()
+	maxRounds := 1 + max(0, rt.maxRetries)
+	for round := 0; round < maxRounds; round++ {
+		var transientCandidates []Account
+
+		for _, acct := range candidates {
+			if ctx != nil && ctx.Err() != nil {
+				return nil, contextEndedStatus(ctx, ctx.Err()), ctx.Err().Error(), 0
 			}
-		}
-
-		resp, status, errBody, retryAfter, err := rt.sendChatRequest(ctx, acct, sanitized.Body, clientHeaders)
-		if err != nil {
-			rt.pool.RecordFailure(acct.ID, http.StatusBadGateway, err.Error(), 0)
-			lastStatus = http.StatusBadGateway
-			lastMsg = err.Error()
-			continue
-		}
-
-		// Reactive OAuth refresh once on 401.
-		if status == http.StatusUnauthorized && acct.AuthKind == AuthKindOAuth && acct.RefreshToken != "" {
-			if refreshed, rerr := rt.oauth.RefreshAccount(ctx, acct); rerr == nil {
-				applied, ok := rt.pool.ApplyRefreshedAccount(acct, refreshed)
-				if !ok {
-					lastStatus = http.StatusConflict
-					lastMsg = "account credentials changed during refresh"
-					continue
-				}
-				acct = applied
-				_ = rt.PersistConfig()
-				rt.notifySecretsChanged()
-				resp, status, errBody, retryAfter, err = rt.sendChatRequest(ctx, acct, sanitized.Body, clientHeaders)
-				if err != nil {
-					rt.pool.RecordFailure(acct.ID, http.StatusBadGateway, err.Error(), 0)
-					lastStatus = http.StatusBadGateway
-					lastMsg = err.Error()
-					continue
+			acctName := codeBuddyAccountLabel(acct)
+			// Refresh OAuth token proactively if expiring soon.
+			if NeedsRefresh(acct, time.Now().UTC()) {
+				if refreshed, err := rt.oauth.RefreshAccount(ctx, acct); err == nil {
+					applied, ok := rt.pool.ApplyRefreshedAccount(acct, refreshed)
+					if !ok {
+						lastStatus = http.StatusConflict
+						lastMsg = "account credentials changed during refresh"
+						continue
+					}
+					acct = applied
+					acctName = codeBuddyAccountLabel(acct)
+					_ = rt.PersistConfig()
+					rt.logf("[CodeBuddy] Proactive OAuth refresh succeeded | Account = %s", acctName)
+					rt.notifySecretsChanged()
+				} else if isContextEnded(ctx, err) {
+					return nil, contextEndedStatus(ctx, err), err.Error(), 0
+				} else {
+					rt.logWarnf("[CodeBuddy] Proactive OAuth refresh failed | Account = %s | Error = %v", acctName, err)
 				}
 			}
-		}
 
-		// One-shot retry on sensitive-content or 11133 schema rejection with neutral system prompt + compacted tools.
-		if resp == nil && IsSensitiveOrSchemaRejection(status, errBody) {
-			rt.logf("[CodeBuddy] Upstream 400 sensitive/schema rejection for %s; retrying once with neutral prompt and compacted tools", acct.Name)
-			retrySanitized := SanitizeChatBody(bodyForSanitize, SanitizeOptions{
-				ModelInfo:          modelInfo,
-				SuffixEffort:       suffixEffort,
-				SanitizeAgent:      true,
-				ThinkingLadder:     cfg.ThinkingLadderActive(),
-				PromptCache:        cfg.PromptCacheActive(),
-				ForceNeutralSystem: true,
-				CompactTools:       true,
-			})
-			resp, status, errBody, retryAfter, err = rt.sendChatRequest(ctx, acct, retrySanitized.Body, clientHeaders)
-			if err == nil && resp != nil {
-				sanitized = retrySanitized
-			}
-		}
-
-		if resp != nil {
-			return &upstreamAttempt{
-				resp:        resp,
-				account:     acct,
-				toolAliases: sanitized.ToolAliases,
-				model:       firstNonEmpty(reqModel, baseModel),
-			}, http.StatusOK, ""
-		}
-
-		lastStatus = status
-		lastMsg = errBody
-		if status == http.StatusUnauthorized || status == http.StatusTooManyRequests || status >= 500 || retryAfter > 0 {
-			rt.pool.RecordFailure(acct.ID, status, errBody, retryAfter)
-			if status == http.StatusUnauthorized || status == http.StatusTooManyRequests || status >= 500 {
+			resp, status, errBody, retryAfter, err := rt.sendChatRequest(ctx, acct, sanitized.Body, clientHeaders)
+			if err != nil {
+				if isContextEnded(ctx, err) {
+					return nil, contextEndedStatus(ctx, err), err.Error(), 0
+				}
+				rt.logErrf("[CodeBuddy] Upstream transport error | Account = %s | Model = %s | Error = %v", acctName, baseModel, err)
+				rt.pool.RecordFailure(acct.ID, http.StatusBadGateway, err.Error(), 0)
+				lastStatus = http.StatusBadGateway
+				lastMsg = err.Error()
+				lastRetryAfter = 0
+				transientCandidates = append(transientCandidates, acct)
 				continue
 			}
+
+			// Reactive OAuth refresh once on 401.
+			if status == http.StatusUnauthorized && acct.AuthKind == AuthKindOAuth && acct.RefreshToken != "" {
+				if refreshed, rerr := rt.oauth.RefreshAccount(ctx, acct); rerr == nil {
+					applied, ok := rt.pool.ApplyRefreshedAccount(acct, refreshed)
+					if !ok {
+						lastStatus = http.StatusConflict
+						lastMsg = "account credentials changed during refresh"
+						continue
+					}
+					acct = applied
+					acctName = codeBuddyAccountLabel(acct)
+					_ = rt.PersistConfig()
+					rt.logf("[CodeBuddy] Reactive OAuth refresh succeeded | Account = %s", acctName)
+					rt.notifySecretsChanged()
+					resp, status, errBody, retryAfter, err = rt.sendChatRequest(ctx, acct, sanitized.Body, clientHeaders)
+					if err != nil {
+						if isContextEnded(ctx, err) {
+							return nil, contextEndedStatus(ctx, err), err.Error(), 0
+						}
+						rt.logErrf("[CodeBuddy] Upstream transport error after refresh | Account = %s | Model = %s | Error = %v", acctName, baseModel, err)
+						rt.pool.RecordFailure(acct.ID, http.StatusBadGateway, err.Error(), 0)
+						lastStatus = http.StatusBadGateway
+						lastMsg = err.Error()
+						lastRetryAfter = 0
+						transientCandidates = append(transientCandidates, acct)
+						continue
+					}
+				} else if isContextEnded(ctx, rerr) {
+					return nil, contextEndedStatus(ctx, rerr), rerr.Error(), 0
+				} else {
+					rt.logWarnf("[CodeBuddy] Reactive OAuth refresh failed | Account = %s | Error = %v", acctName, rerr)
+				}
+			}
+
+			// One-shot retry on sensitive-content or 11133 schema rejection with neutral system prompt + compacted tools.
+			if resp == nil && IsSensitiveOrSchemaRejection(status, errBody) {
+				rt.logWarnf("[CodeBuddy] Upstream 400 sensitive/schema rejection for %s; retrying once with neutral prompt and compacted tools", acctName)
+				retrySanitized := SanitizeChatBody(bodyForSanitize, SanitizeOptions{
+					ModelInfo:          modelInfo,
+					SuffixEffort:       suffixEffort,
+					SanitizeAgent:      true,
+					ThinkingLadder:     cfg.ThinkingLadderActive(),
+					PromptCache:        cfg.PromptCacheActive(),
+					ForceNeutralSystem: true,
+					CompactTools:       true,
+				})
+				resp, status, errBody, retryAfter, err = rt.sendChatRequest(ctx, acct, retrySanitized.Body, clientHeaders)
+				if err != nil && isContextEnded(ctx, err) {
+					return nil, contextEndedStatus(ctx, err), err.Error(), 0
+				}
+				if err == nil && resp != nil {
+					sanitized = retrySanitized
+				}
+			}
+
+			if resp != nil {
+				return &upstreamAttempt{
+					resp:        resp,
+					account:     acct,
+					toolAliases: sanitized.ToolAliases,
+					model:       firstNonEmpty(reqModel, baseModel),
+				}, http.StatusOK, "", 0
+			}
+
+			lastStatus = status
+			lastMsg = errBody
+			lastRetryAfter = retryAfter
+			if status == http.StatusTooManyRequests {
+				rt.logWarnf("[CodeBuddy] Upstream rate-limited | Account = %s | Model = %s | Status = %d | Error = %s", acctName, baseModel, status, truncateStr(errBody, 160))
+			} else {
+				rt.logErrf("[CodeBuddy] Upstream error | Account = %s | Model = %s | Status = %d | Error = %s", acctName, baseModel, status, truncateStr(errBody, 160))
+			}
+			if status == http.StatusUnauthorized || status == http.StatusTooManyRequests || status >= 500 || retryAfter > 0 {
+				rt.pool.RecordFailure(acct.ID, status, errBody, retryAfter)
+				if isTransientUpstreamStatus(status) {
+					transientCandidates = append(transientCandidates, acct)
+				}
+				if status == http.StatusUnauthorized || status == http.StatusTooManyRequests || status >= 500 {
+					continue
+				}
+			}
+			// Non-retryable 4xx (e.g. invalid request payload): return directly.
+			return nil, status, errBody, retryAfter
 		}
-		// Non-retryable 4xx (e.g. invalid request payload): return directly.
-		return nil, status, errBody
+
+		if round >= maxRounds-1 || len(transientCandidates) == 0 {
+			break
+		}
+		if ctx != nil && ctx.Err() != nil {
+			return nil, contextEndedStatus(ctx, ctx.Err()), ctx.Err().Error(), 0
+		}
+		backoff := rt.transientRetryBackoff(round)
+		rt.logWarnf("[CodeBuddy] Retrying transient upstream failure | Model = %s | Round = %d/%d | LastStatus = %d | Backoff = %s",
+			firstNonEmpty(reqModel, baseModel), round+1, maxRounds-1, lastStatus, backoff)
+		if !waitWithContext(ctx, backoff) {
+			return nil, contextEndedStatus(ctx, ctx.Err()), ctx.Err().Error(), 0
+		}
+		if fresh := rt.pool.PickCandidates(preferredRegion, scope); len(fresh) > 0 {
+			candidates = fresh
+		} else {
+			candidates = transientCandidates
+		}
 	}
 
-	return nil, lastStatus, lastMsg
+	return nil, lastStatus, lastMsg, lastRetryAfter
 }
 
 func (rt *Runtime) sendChatRequest(
@@ -279,7 +470,10 @@ func collectSSEResponse(body io.Reader, fallbackModel string, toolAliases map[st
 			continue
 		}
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
-		if data == "" || data == "[DONE]" {
+		if data == "[DONE]" {
+			break
+		}
+		if data == "" {
 			continue
 		}
 		var chunk map[string]any
@@ -396,6 +590,8 @@ func collectSSEResponse(body io.Reader, fallbackModel string, toolAliases map[st
 		} else {
 			res.FinishReason = "stop"
 		}
+	} else if res.FinishReason == "stop" && len(res.ToolCalls) > 0 {
+		res.FinishReason = "tool_calls"
 	}
 	return res, nil
 }
@@ -410,34 +606,62 @@ func restoreToolAlias(name string, aliases map[string]string) string {
 	return name
 }
 
+func (rt *Runtime) logGatewaySuccess(channel, model, account string, latency time.Duration, promptTok, compTok int64) {
+	rt.logf("[CodeBuddy] Request completed | Channel = %s | Model = %s | Account = %s | Status = 200 | Latency = %dms | Tokens = %d+%d",
+		channel, firstNonEmpty(strings.TrimSpace(model), "-"), firstNonEmpty(strings.TrimSpace(account), "-"), latency.Milliseconds(), promptTok, compTok)
+}
+
+func (rt *Runtime) logGatewayFailure(channel, model string, status int, latency time.Duration, errMsg string) {
+	if status == 499 {
+		rt.logf("[CodeBuddy] Request canceled by client | Channel = %s | Model = %s | Latency = %dms",
+			channel, firstNonEmpty(strings.TrimSpace(model), "-"), latency.Milliseconds())
+		return
+	}
+	if status == http.StatusTooManyRequests {
+		rt.logWarnf("[CodeBuddy] Request failed | Channel = %s | Model = %s | Status = %d | Latency = %dms | Error = %s",
+			channel, firstNonEmpty(strings.TrimSpace(model), "-"), status, latency.Milliseconds(), truncateStr(errMsg, 180))
+		return
+	}
+	rt.logErrf("[CodeBuddy] Request failed | Channel = %s | Model = %s | Status = %d | Latency = %dms | Error = %s",
+		channel, firstNonEmpty(strings.TrimSpace(model), "-"), status, latency.Milliseconds(), truncateStr(errMsg, 180))
+}
+
 func (rt *Runtime) collectUpstreamCompletion(
 	ctx context.Context,
 	body map[string]any,
 	clientHeaders http.Header,
 	scope AccountScope,
-) (*CollectedCompletion, int, string) {
-	attempt, status, errMsg := rt.executeUpstreamStream(ctx, body, clientHeaders, scope)
+) (*CollectedCompletion, int, string, time.Duration) {
+	attempt, status, errMsg, retryAfter := rt.executeUpstreamStream(ctx, body, clientHeaders, scope)
 	if attempt == nil {
-		return nil, status, errMsg
+		return nil, status, errMsg, retryAfter
 	}
 	defer attempt.resp.Body.Close()
 	collected, err := collectSSEResponse(attempt.resp.Body, attempt.model, attempt.toolAliases)
 	if err != nil {
+		if isContextEnded(ctx, err) {
+			return nil, contextEndedStatus(ctx, err), err.Error(), 0
+		}
+		rt.logErrf("[CodeBuddy] Upstream SSE stream failed | Account = %s | Model = %s | Error = %v", codeBuddyAccountLabel(attempt.account), attempt.model, err)
 		rt.pool.RecordFailure(attempt.account.ID, http.StatusBadGateway, err.Error(), 0)
-		return nil, http.StatusBadGateway, "upstream stream read failed: " + err.Error()
+		return nil, http.StatusBadGateway, "upstream stream read failed: " + err.Error(), 0
 	}
+	collected.accountName = codeBuddyAccountLabel(attempt.account)
 	rt.pool.RecordSuccess(attempt.account.ID, collected.PromptTokens, collected.CompletionTokens)
-	return collected, http.StatusOK, ""
+	return collected, http.StatusOK, "", 0
 }
 
 // HandleChatCompletions serves POST /v1/chat/completions (streaming & non-streaming,
 // including optional server-side web_search/web_fetch loop).
 func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request, scope AccountScope) {
+	started := time.Now()
 	var body map[string]any
 	if err := json.NewDecoder(io.LimitReader(r.Body, MaxChatRequestBytes)).Decode(&body); err != nil {
+		rt.logErrf("[CodeBuddy] Request rejected | Channel = openai_chat | Status = 400 | Latency = %dms | Error = %v", time.Since(started).Milliseconds(), err)
 		writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON body: "+err.Error())
 		return
 	}
+	reqModel := stringVal(body["model"])
 	wantStream, _ := body["stream"].(bool)
 	cfg := rt.ConfigSnapshot()
 
@@ -463,42 +687,52 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 	if len(activeSpec) > 0 {
 		var lastStatus = http.StatusBadGateway
 		var lastErr = ""
+		var lastRetryAfter time.Duration
 		cb := rt.WebTools()
 		collected, _, err := RunServerToolLoop(r.Context(), body, activeSpec, cb, func(ctx context.Context, roundBody map[string]any) (*CollectedCompletion, error) {
-			c, st, em := rt.collectUpstreamCompletion(ctx, roundBody, r.Header, scope)
+			c, st, em, ra := rt.collectUpstreamCompletion(ctx, roundBody, r.Header, scope)
 			if c == nil {
 				lastStatus = st
 				lastErr = em
+				lastRetryAfter = ra
 				return nil, errors.New(em)
 			}
 			return c, nil
 		})
 		if err != nil {
-			writeGatewayError(w, lastStatus, "upstream_error", firstNonEmpty(lastErr, err.Error()))
+			msg := firstNonEmpty(lastErr, err.Error())
+			rt.logGatewayFailure("openai_chat", reqModel, lastStatus, time.Since(started), msg)
+			writeGatewayErrorWithRetryAfter(w, lastStatus, "upstream_error", msg, lastRetryAfter)
 			return
 		}
+		ch := "openai_chat"
 		if wantStream {
+			ch = "openai_chat_stream"
 			writeCollectedAsOpenAISSE(w, collected)
-			return
+		} else {
+			writeCollectedAsOpenAIJSON(w, collected)
 		}
-		writeCollectedAsOpenAIJSON(w, collected)
+		rt.logGatewaySuccess(ch, firstNonEmpty(collected.Model, reqModel), collected.accountName, time.Since(started), collected.PromptTokens, collected.CompletionTokens)
 		return
 	}
 
 	// Standard direct path: non-streaming collects forced upstream SSE; streaming passes through normalized SSE.
 	if !wantStream {
-		collected, status, errMsg := rt.collectUpstreamCompletion(r.Context(), body, r.Header, scope)
+		collected, status, errMsg, retryAfter := rt.collectUpstreamCompletion(r.Context(), body, r.Header, scope)
 		if collected == nil {
-			writeGatewayError(w, status, "upstream_error", errMsg)
+			rt.logGatewayFailure("openai_chat", reqModel, status, time.Since(started), errMsg)
+			writeGatewayErrorWithRetryAfter(w, status, "upstream_error", errMsg, retryAfter)
 			return
 		}
 		writeCollectedAsOpenAIJSON(w, collected)
+		rt.logGatewaySuccess("openai_chat", firstNonEmpty(collected.Model, reqModel), collected.accountName, time.Since(started), collected.PromptTokens, collected.CompletionTokens)
 		return
 	}
 
-	attempt, status, errMsg := rt.executeUpstreamStream(r.Context(), body, r.Header, scope)
+	attempt, status, errMsg, retryAfter := rt.executeUpstreamStream(r.Context(), body, r.Header, scope)
 	if attempt == nil {
-		writeGatewayError(w, status, "upstream_error", errMsg)
+		rt.logGatewayFailure("openai_chat_stream", reqModel, status, time.Since(started), errMsg)
+		writeGatewayErrorWithRetryAfter(w, status, "upstream_error", errMsg, retryAfter)
 		return
 	}
 	defer attempt.resp.Body.Close()
@@ -513,6 +747,10 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 	scanner := bufio.NewScanner(attempt.resp.Body)
 	scanner.Buffer(make([]byte, 64*1024), 4*1024*1024)
 	sawDone := false
+	sawToolCalls := false
+	sawFinishReason := false
+	var lastChunkID, lastChunkModel string
+	var lastCreated int64
 	for scanner.Scan() {
 		line := scanner.Text()
 		trimmed := strings.TrimSpace(line)
@@ -522,15 +760,20 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 		data := strings.TrimSpace(strings.TrimPrefix(trimmed, "data:"))
 		if data == "[DONE]" {
 			sawDone = true
-			_, _ = io.WriteString(w, "data: [DONE]\n\n")
-			if flusher != nil {
-				flusher.Flush()
-			}
-			continue
+			break
 		}
 		var chunk map[string]any
 		if err := json.Unmarshal([]byte(data), &chunk); err != nil {
 			continue
+		}
+		if id := stringVal(chunk["id"]); id != "" {
+			lastChunkID = id
+		}
+		if m := stringVal(chunk["model"]); m != "" {
+			lastChunkModel = m
+		}
+		if cr, ok := floatVal(chunk["created"]); ok {
+			lastCreated = int64(cr)
 		}
 		if usage, ok := chunk["usage"].(map[string]any); ok {
 			if pt, ok := floatVal(usage["prompt_tokens"]); ok {
@@ -540,7 +783,7 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 				compTok = int64(ct)
 			}
 		}
-		normalizeStreamChunk(chunk, attempt.model, attempt.toolAliases)
+		normalizeStreamChunkWithState(chunk, attempt.model, attempt.toolAliases, &sawToolCalls, &sawFinishReason)
 		outBytes, err := json.Marshal(chunk)
 		if err != nil {
 			continue
@@ -550,16 +793,33 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 			flusher.Flush()
 		}
 	}
-	if !sawDone {
-		_, _ = io.WriteString(w, "data: [DONE]\n\n")
-		if flusher != nil {
-			flusher.Flush()
+	// A terminal event completes the protocol even if the transport closes abruptly.
+	streamErr := r.Context().Err()
+	if streamErr == nil && !sawDone {
+		streamErr = scanner.Err()
+	}
+	if err := streamErr; err != nil {
+		// Do not synthesize a clean finish or record success on a truncated/failed stream.
+		if isContextEnded(r.Context(), err) {
+			rt.logGatewayFailure("openai_chat_stream", reqModel, contextEndedStatus(r.Context(), err), time.Since(started), err.Error())
+		} else {
+			rt.pool.RecordFailure(attempt.account.ID, http.StatusBadGateway, err.Error(), 0)
+			rt.logGatewayFailure("openai_chat_stream", reqModel, http.StatusBadGateway, time.Since(started), err.Error())
 		}
+		return
+	}
+	if !sawFinishReason {
+		emitSyntheticOpenAIFinishChunk(w, flusher, lastChunkID, lastChunkModel, lastCreated, sawToolCalls)
+	}
+	_, _ = io.WriteString(w, "data: [DONE]\n\n")
+	if flusher != nil {
+		flusher.Flush()
 	}
 	rt.pool.RecordSuccess(attempt.account.ID, promptTok, compTok)
+	rt.logGatewaySuccess("openai_chat_stream", firstNonEmpty(attempt.model, reqModel), codeBuddyAccountLabel(attempt.account), time.Since(started), promptTok, compTok)
 }
 
-func normalizeStreamChunk(chunk map[string]any, model string, toolAliases map[string]string) {
+func normalizeStreamChunkWithState(chunk map[string]any, model string, toolAliases map[string]string, sawToolCalls *bool, sawFinishReason *bool) {
 	if model != "" {
 		chunk["model"] = model
 	}
@@ -569,17 +829,29 @@ func normalizeStreamChunk(chunk map[string]any, model string, toolAliases map[st
 		if !ok {
 			continue
 		}
-		if fr, ok := choice["finish_reason"].(string); ok && strings.TrimSpace(fr) == "" {
-			choice["finish_reason"] = nil
-		}
 		delta, _ := choice["delta"].(map[string]any)
-		if delta == nil {
-			continue
-		}
-		if len(toolAliases) > 0 {
-			if tcs, ok := delta["tool_calls"].([]any); ok {
-				for _, rawTC := range tcs {
-					if tcm, ok := rawTC.(map[string]any); ok {
+		if delta != nil {
+			if role, exists := delta["role"]; exists {
+				if s, ok := role.(string); ok && strings.TrimSpace(s) == "" {
+					delete(delta, "role")
+				}
+			}
+			if tcs, ok := delta["tool_calls"].([]any); ok && len(tcs) > 0 {
+				if sawToolCalls != nil {
+					*sawToolCalls = true
+				}
+				for idx, rawTC := range tcs {
+					tcm, ok := rawTC.(map[string]any)
+					if !ok {
+						continue
+					}
+					if _, hasType := tcm["type"]; !hasType || strings.TrimSpace(stringVal(tcm["type"])) == "" {
+						tcm["type"] = "function"
+					}
+					if _, hasIdx := tcm["index"]; !hasIdx {
+						tcm["index"] = idx
+					}
+					if len(toolAliases) > 0 {
 						if fn, ok := tcm["function"].(map[string]any); ok {
 							if name := stringVal(fn["name"]); name != "" {
 								fn["name"] = restoreToolAlias(name, toolAliases)
@@ -589,7 +861,56 @@ func normalizeStreamChunk(chunk map[string]any, model string, toolAliases map[st
 				}
 			}
 		}
+		if fr, ok := choice["finish_reason"].(string); ok {
+			if strings.TrimSpace(fr) == "" {
+				choice["finish_reason"] = nil
+			} else {
+				if sawToolCalls != nil && *sawToolCalls && fr == "stop" {
+					choice["finish_reason"] = "tool_calls"
+				}
+				if sawFinishReason != nil {
+					*sawFinishReason = true
+				}
+			}
+		} else if choice["finish_reason"] != nil {
+			if sawFinishReason != nil {
+				*sawFinishReason = true
+			}
+		}
 	}
+}
+
+func emitSyntheticOpenAIFinishChunk(w http.ResponseWriter, flusher http.Flusher, id, model string, created int64, sawToolCalls bool) bool {
+	finishReason := "stop"
+	if sawToolCalls {
+		finishReason = "tool_calls"
+	}
+	if id == "" {
+		id = "chatcmpl-codebuddy"
+	}
+	if created == 0 {
+		created = time.Now().Unix()
+	}
+	chunk := map[string]any{
+		"id":      id,
+		"object":  "chat.completion.chunk",
+		"created": created,
+		"model":   model,
+		"choices": []map[string]any{{
+			"index":         0,
+			"delta":         map[string]any{},
+			"finish_reason": finishReason,
+		}},
+	}
+	outBytes, err := json.Marshal(chunk)
+	if err != nil {
+		return false
+	}
+	_, _ = fmt.Fprintf(w, "data: %s\n\n", outBytes)
+	if flusher != nil {
+		flusher.Flush()
+	}
+	return true
 }
 
 func writeCollectedAsOpenAIJSON(w http.ResponseWriter, c *CollectedCompletion) {
@@ -702,11 +1023,14 @@ func writeCollectedAsOpenAISSE(w http.ResponseWriter, c *CollectedCompletion) {
 // HandleResponses serves POST /v1/responses by translating OpenAI Responses API
 // requests to/from CodeBuddy's Chat Completions backend.
 func (rt *Runtime) HandleResponses(w http.ResponseWriter, r *http.Request, scope AccountScope) {
+	started := time.Now()
 	var body map[string]any
 	if err := json.NewDecoder(io.LimitReader(r.Body, MaxChatRequestBytes)).Decode(&body); err != nil {
+		rt.logErrf("[CodeBuddy] Request rejected | Channel = openai_responses | Status = 400 | Latency = %dms | Error = %v", time.Since(started).Milliseconds(), err)
 		writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON body: "+err.Error())
 		return
 	}
+	reqModel := stringVal(body["model"])
 	wantStream, _ := body["stream"].(bool)
 	chatBody, activeSpec := translateResponsesToChat(body, rt.ConfigSnapshot().ServerToolsActive())
 
@@ -715,37 +1039,46 @@ func (rt *Runtime) HandleResponses(w http.ResponseWriter, r *http.Request, scope
 	if len(activeSpec) > 0 {
 		var lastStatus = http.StatusBadGateway
 		var lastErr = ""
+		var lastRetryAfter time.Duration
 		var err error
 		collected, records, err = RunServerToolLoop(r.Context(), chatBody, activeSpec, rt.WebTools(), func(ctx context.Context, roundBody map[string]any) (*CollectedCompletion, error) {
-			c, st, em := rt.collectUpstreamCompletion(ctx, roundBody, r.Header, scope)
+			c, st, em, ra := rt.collectUpstreamCompletion(ctx, roundBody, r.Header, scope)
 			if c == nil {
 				lastStatus = st
 				lastErr = em
+				lastRetryAfter = ra
 				return nil, errors.New(em)
 			}
 			return c, nil
 		})
 		if err != nil {
-			writeGatewayError(w, lastStatus, "upstream_error", firstNonEmpty(lastErr, err.Error()))
+			msg := firstNonEmpty(lastErr, err.Error())
+			rt.logGatewayFailure("openai_responses", reqModel, lastStatus, time.Since(started), msg)
+			writeGatewayErrorWithRetryAfter(w, lastStatus, "upstream_error", msg, lastRetryAfter)
 			return
 		}
 	} else {
 		var status int
 		var errMsg string
-		collected, status, errMsg = rt.collectUpstreamCompletion(r.Context(), chatBody, r.Header, scope)
+		var retryAfter time.Duration
+		collected, status, errMsg, retryAfter = rt.collectUpstreamCompletion(r.Context(), chatBody, r.Header, scope)
 		if collected == nil {
-			writeGatewayError(w, status, "upstream_error", errMsg)
+			rt.logGatewayFailure("openai_responses", reqModel, status, time.Since(started), errMsg)
+			writeGatewayErrorWithRetryAfter(w, status, "upstream_error", errMsg, retryAfter)
 			return
 		}
 	}
 
 	respObj := buildResponsesObject(collected, records)
+	ch := "openai_responses"
 	if !wantStream {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(respObj)
-		return
+	} else {
+		ch = "openai_responses_stream"
+		writeResponsesSSE(w, collected, respObj)
 	}
-	writeResponsesSSE(w, collected, respObj)
+	rt.logGatewaySuccess(ch, firstNonEmpty(collected.Model, reqModel), collected.accountName, time.Since(started), collected.PromptTokens, collected.CompletionTokens)
 }
 
 func translateResponsesToChat(body map[string]any, allowServerTools bool) (map[string]any, map[string]ServerToolConfig) {
@@ -1007,11 +1340,14 @@ func writeResponsesSSE(w http.ResponseWriter, c *CollectedCompletion, respObj ma
 
 // HandleAnthropicMessages serves POST /v1/messages (Claude Code & Anthropic SDK bridge).
 func (rt *Runtime) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request, scope AccountScope) {
+	started := time.Now()
 	var body map[string]any
 	if err := json.NewDecoder(io.LimitReader(r.Body, MaxChatRequestBytes)).Decode(&body); err != nil {
+		rt.logErrf("[CodeBuddy] Request rejected | Channel = anthropic_messages | Status = 400 | Latency = %dms | Error = %v", time.Since(started).Milliseconds(), err)
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", "invalid JSON body: "+err.Error())
 		return
 	}
+	reqModel := stringVal(body["model"])
 	wantStream, _ := body["stream"].(bool)
 	chatBody, activeSpec := translateAnthropicToChat(body, rt.ConfigSnapshot().ServerToolsActive())
 
@@ -1020,37 +1356,46 @@ func (rt *Runtime) HandleAnthropicMessages(w http.ResponseWriter, r *http.Reques
 	if len(activeSpec) > 0 {
 		var lastStatus = http.StatusBadGateway
 		var lastErr = ""
+		var lastRetryAfter time.Duration
 		var err error
 		collected, records, err = RunServerToolLoop(r.Context(), chatBody, activeSpec, rt.WebTools(), func(ctx context.Context, roundBody map[string]any) (*CollectedCompletion, error) {
-			c, st, em := rt.collectUpstreamCompletion(ctx, roundBody, r.Header, scope)
+			c, st, em, ra := rt.collectUpstreamCompletion(ctx, roundBody, r.Header, scope)
 			if c == nil {
 				lastStatus = st
 				lastErr = em
+				lastRetryAfter = ra
 				return nil, errors.New(em)
 			}
 			return c, nil
 		})
 		if err != nil {
-			writeAnthropicError(w, lastStatus, "api_error", firstNonEmpty(lastErr, err.Error()))
+			msg := firstNonEmpty(lastErr, err.Error())
+			rt.logGatewayFailure("anthropic_messages", reqModel, lastStatus, time.Since(started), msg)
+			writeAnthropicErrorWithRetryAfter(w, lastStatus, "api_error", msg, lastRetryAfter)
 			return
 		}
 	} else {
 		var status int
 		var errMsg string
-		collected, status, errMsg = rt.collectUpstreamCompletion(r.Context(), chatBody, r.Header, scope)
+		var retryAfter time.Duration
+		collected, status, errMsg, retryAfter = rt.collectUpstreamCompletion(r.Context(), chatBody, r.Header, scope)
 		if collected == nil {
-			writeAnthropicError(w, status, "api_error", errMsg)
+			rt.logGatewayFailure("anthropic_messages", reqModel, status, time.Since(started), errMsg)
+			writeAnthropicErrorWithRetryAfter(w, status, "api_error", errMsg, retryAfter)
 			return
 		}
 	}
 
 	msgObj := buildAnthropicMessage(collected, records)
+	ch := "anthropic_messages"
 	if !wantStream {
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(msgObj)
-		return
+	} else {
+		ch = "anthropic_messages_stream"
+		writeAnthropicSSE(w, collected, msgObj)
 	}
-	writeAnthropicSSE(w, collected, msgObj)
+	rt.logGatewaySuccess(ch, firstNonEmpty(collected.Model, reqModel), collected.accountName, time.Since(started), collected.PromptTokens, collected.CompletionTokens)
 }
 
 func translateAnthropicToChat(body map[string]any, allowServerTools bool) (map[string]any, map[string]ServerToolConfig) {

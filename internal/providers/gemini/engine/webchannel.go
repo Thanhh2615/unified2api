@@ -118,14 +118,14 @@ func webChannelAPIKey(proxyURL string) (string, error) {
 		if wcKey != "" {
 			return wcKey, nil // 抓页失败先用旧的，key 很少变
 		}
-		return "", fmt.Errorf("取 processSession API key: %w", err)
+		return "", fmt.Errorf("get processSession API key: %w", err)
 	}
 	m := wcKeyRe.FindSubmatch(body)
 	if m == nil {
 		if wcKey != "" {
 			return wcKey, nil
 		}
-		return "", errors.New("取 processSession API key: 页面里没有 d2zJAe")
+		return "", errors.New("get processSession API key: missing d2zJAe in page")
 	}
 	wcKey, wcKeyAt = string(m[1]), time.Now()
 	return wcKey, nil
@@ -465,7 +465,7 @@ func doWebChannelRequestWithHeaders(r wcRequest, proxyURL string, onLine func(st
 	})
 	gsid := hs.sessionID
 	if sid == "" || gsid == "" {
-		return 502, []byte("processSession 握手没拿到会话: " + truncate(string(hsBody), 200)), 0, setCookie, hs.headers, nil
+		return 502, []byte("processSession handshake returned no session: " + truncate(string(hsBody), 200)), 0, setCookie, hs.headers, nil
 	}
 	sess := fmt.Sprintf("gsessionid=%s&SID=%s", url.QueryEscape(gsid), url.QueryEscape(sid))
 
@@ -489,7 +489,7 @@ func doWebChannelRequestWithHeaders(r wcRequest, proxyURL string, onLine func(st
 			if g.status != 200 {
 				b, _ := io.ReadAll(io.LimitReader(g.body, 4096))
 				g.body.Close()
-				getErr <- fmt.Errorf("processSession 下行 HTTP %d: %s", g.status, truncate(string(b), 200))
+				getErr <- fmt.Errorf("processSession downstream HTTP %d: %s", g.status, truncate(string(b), 200))
 				return
 			}
 			readyOnce.Do(func() { close(getReady) })
@@ -541,7 +541,7 @@ func doWebChannelRequestWithHeaders(r wcRequest, proxyURL string, onLine func(st
 		b, _ := io.ReadAll(io.LimitReader(resp.body, 4096))
 		resp.body.Close()
 		if resp.status != 200 {
-			return fmt.Errorf("processSession 上行 ofs=%d HTTP %d: %s", ofs, resp.status, truncate(string(b), 200))
+			return fmt.Errorf("processSession upstream ofs=%d HTTP %d: %s", ofs, resp.status, truncate(string(b), 200))
 		}
 		return nil
 	}
@@ -556,7 +556,7 @@ func doWebChannelRequestWithHeaders(r wcRequest, proxyURL string, onLine func(st
 	case e := <-getErr:
 		return 0, nil, 0, setCookie, nil, e
 	case <-ctx.Done():
-		return 0, nil, 0, setCookie, nil, fmt.Errorf("processSession 下行没建立（%s）: %w", timeout, errUpstreamTimeout)
+		return 0, nil, 0, setCookie, nil, fmt.Errorf("processSession downstream failed to establish (%s): %w", timeout, errUpstreamTimeout)
 	}
 	if err := post(0, ofs0); err != nil {
 		return 0, nil, 0, setCookie, nil, err
@@ -594,7 +594,7 @@ func doWebChannelRequestWithHeaders(r wcRequest, proxyURL string, onLine func(st
 				}
 				if ctx.Err() != nil {
 					return 0, []byte(raw.String()), ttfbOr(ttfb, sendAt), setCookie, nil,
-						fmt.Errorf("processSession 超时（%s）: %w", timeout, errUpstreamTimeout)
+						fmt.Errorf("processSession timeout (%s): %w", timeout, errUpstreamTimeout)
 				}
 				return 200, []byte(raw.String()), ttfbOr(ttfb, sendAt), setCookie, nil, nil
 			}
@@ -628,7 +628,7 @@ func doWebChannelRequestWithHeaders(r wcRequest, proxyURL string, onLine func(st
 			}
 		case <-ctx.Done():
 			return 0, []byte(raw.String()), ttfbOr(ttfb, sendAt), setCookie, nil,
-				fmt.Errorf("processSession 超时（%s）: %w", timeout, errUpstreamTimeout)
+				fmt.Errorf("processSession timeout (%s): %w", timeout, errUpstreamTimeout)
 		}
 	}
 }

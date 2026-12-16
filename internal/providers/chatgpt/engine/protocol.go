@@ -23,6 +23,17 @@ import (
 func StaticFallbackModels() []ModelInfo {
 	return []ModelInfo{
 		{ID: "auto", Name: "ChatGPT Auto", Category: "chat", ContextWindow: 128000},
+		{ID: "gpt-6-2", Name: "GPT-6.2", Category: "chat", ContextWindow: 262144},
+		{ID: "gpt-6-2-instant", Name: "GPT-6.2 Instant", Category: "chat", ContextWindow: 262144},
+		{ID: "gpt-6-2-thinking", Name: "GPT-6.2 Thinking", Category: "reasoning", ContextWindow: 262144},
+		{ID: "gpt-6", Name: "GPT-6", Category: "chat", ContextWindow: 262144},
+		{ID: "gpt-6-instant", Name: "GPT-6 Instant", Category: "chat", ContextWindow: 262144},
+		{ID: "gpt-6-thinking", Name: "GPT-6 Thinking", Category: "reasoning", ContextWindow: 262144},
+		{ID: "gpt-6-mini", Name: "GPT-6 Mini", Category: "chat", ContextWindow: 262144},
+		{ID: "gpt-5-6", Name: "GPT-5.6", Category: "chat", ContextWindow: 262144},
+		{ID: "gpt-5-6-instant", Name: "GPT-5.6 Instant", Category: "chat", ContextWindow: 262144},
+		{ID: "gpt-5-6-thinking", Name: "GPT-5.6 Thinking", Category: "reasoning", ContextWindow: 262144},
+		{ID: "gpt-5-6-mini", Name: "GPT-5.6 Mini", Category: "chat", ContextWindow: 262144},
 		{ID: "gpt-5-3", Name: "GPT-5.3", Category: "chat", ContextWindow: 256000},
 		{ID: "gpt-5-2", Name: "GPT-5.2", Category: "chat", ContextWindow: 256000},
 		{ID: "gpt-5", Name: "GPT-5", Category: "chat", ContextWindow: 256000},
@@ -409,22 +420,94 @@ func writeAnthropicError(w http.ResponseWriter, status int, errType, msg string)
 	})
 }
 
-func (rt *Runtime) HandleModels(w http.ResponseWriter, _ *http.Request, scope AccountScope) {
+func (rt *Runtime) HandleModels(w http.ResponseWriter, r *http.Request, scope AccountScope) {
+	if r != nil {
+		rt.EnsureCatalogLoaded(r.Context())
+	}
 	models := rt.Models(scope)
 	data := make([]map[string]any, 0, len(models))
 	now := time.Now().Unix()
 	for _, m := range models {
-		data = append(data, map[string]any{
+		entry := map[string]any{
 			"id":       m.ID,
 			"object":   "model",
 			"created":  now,
 			"owned_by": "openai",
-		})
+		}
+		if m.Name != "" {
+			entry["name"] = m.Name
+		}
+		if m.ContextWindow > 0 {
+			entry["context_window"] = m.ContextWindow
+		}
+		if len(m.Plans) > 0 {
+			entry["plans"] = m.Plans
+		}
+		data = append(data, entry)
 	}
 	writeGatewayJSON(w, http.StatusOK, map[string]any{
 		"object": "list",
 		"data":   data,
 	})
+}
+
+type turnMeta struct {
+	Account        string
+	UpstreamStatus int
+	Attempts       int
+}
+
+func upstreamStatusFromErr(err error) int {
+	var httpErr *UpstreamHTTPError
+	if errors.As(err, &httpErr) && httpErr.StatusCode > 0 {
+		return httpErr.StatusCode
+	}
+	return 0
+}
+
+func firstNonZero(vals ...int) int {
+	for _, v := range vals {
+		if v > 0 {
+			return v
+		}
+	}
+	return 0
+}
+
+func channelLabel(scope AccountScope, proto string) string {
+	if strings.TrimSpace(scope.PinnedID) != "" {
+		return "mirror/" + proto
+	}
+	return proto
+}
+
+func (rt *Runtime) logGatewayRequest(
+	scope AccountScope,
+	proto string,
+	model string,
+	account string,
+	status int,
+	latency time.Duration,
+	pTok int,
+	cTok int,
+	err error,
+) {
+	ch := channelLabel(scope, proto)
+	m := firstNonEmpty(strings.TrimSpace(model), "-")
+	acct := firstNonEmpty(strings.TrimSpace(account), strings.TrimSpace(scope.PinnedID), "-")
+	ms := latency.Milliseconds()
+	if err != nil {
+		if status == http.StatusTooManyRequests || IsRateLimitError(err) {
+			rt.logWarnf("[ChatGPT] Request failed | Channel = %s | Model = %s | Account = %s | Status = %d | Latency = %dms | Error = %v",
+				ch, m, acct, status, ms, err)
+			return
+		}
+		rt.logErrf("[ChatGPT] Request failed | Channel = %s | Model = %s | Account = %s | Status = %d | Latency = %dms | Error = %v",
+			ch, m, acct, status, ms, err)
+		return
+	}
+	rt.logf("[ChatGPT] Request completed | Channel = %s | Model = %s | Account = %s | Status = %d | Latency = %dms | Tokens = %d+%d",
+		ch, m, acct, status, ms, pTok, cTok)
 }
 
 func (rt *Runtime) runTextTurn(
@@ -436,12 +519,25 @@ func (rt *Runtime) runTextTurn(
 	search bool,
 	onDelta func(string) error,
 ) (string, int, int, error) {
+	text, pTok, cTok, _, err := rt.runTextTurnWithMeta(ctx, scope, model, messages, effort, search, onDelta)
+	return text, pTok, cTok, err
+}
+
+func (rt *Runtime) runTextTurnWithMeta(
+	ctx context.Context,
+	scope AccountScope,
+	model string,
+	messages []map[string]any,
+	effort string,
+	search bool,
+	onDelta func(string) error,
+) (string, int, int, turnMeta, error) {
 	cfg := rt.ConfigSnapshot()
 	if strings.TrimSpace(model) == "" {
 		model = cfg.DefaultModel
 	}
 	if isDisallowedMediaModel(model) {
-		return "", 0, 0, fmt.Errorf("model %q is not enabled in text-only ChatGPT mode", model)
+		return "", 0, 0, turnMeta{}, fmt.Errorf("model %q is not enabled in text-only ChatGPT mode", model)
 	}
 	if cfg.SystemPrompt != "" {
 		messages = append([]map[string]any{{"role": "system", "content": cfg.SystemPrompt}}, messages...)
@@ -451,6 +547,7 @@ func (rt *Runtime) runTextTurn(
 	allowedPlans := rt.PlansForModel(model)
 	excluded := map[string]bool{}
 	var lastErr error
+	var meta turnMeta
 
 	for attempts := 0; attempts < 5; attempts++ {
 		acct, err := rt.repo.NextActiveAccount(ctx, scope, excluded, allowedPlans)
@@ -462,12 +559,15 @@ func (rt *Runtime) runTextTurn(
 			}
 			if err != nil {
 				if lastErr != nil {
-					return "", promptTokens, 0, lastErr
+					return "", promptTokens, 0, meta, lastErr
 				}
-				return "", promptTokens, 0, errors.New("no active ChatGPT account available in pool")
+				return "", promptTokens, 0, meta, errors.New("no active ChatGPT account available in pool")
 			}
 		}
 		excluded[acct.ID] = true
+		acctName := accountDisplayLabel(acct)
+		meta.Account = acctName
+		meta.Attempts = attempts + 1
 
 		// Refresh proactively if near expiration.
 		if refreshed, changed, rerr := rt.oauth.RefreshAccountToken(ctx, acct, false); rerr == nil && changed {
@@ -480,6 +580,7 @@ func (rt *Runtime) runTextTurn(
 				"last_refresh_at": acct.LastRefreshAt,
 				"last_error":      "",
 			})
+			rt.logf("[ChatGPT] Proactive token refresh | Account = %s", acctName)
 			rt.notifySecretsChanged()
 		}
 
@@ -517,11 +618,19 @@ func (rt *Runtime) runTextTurn(
 					_ = c.DeleteConversation(delCtx, id)
 				})
 			}
-			return out.String(), promptTokens, compTokens, nil
+			meta.UpstreamStatus = http.StatusOK
+			return out.String(), promptTokens, compTokens, meta, nil
 		}
 
 		lastErr = err
-		rt.logf("[ChatGPT] Upstream error for %s: %v", acct.Email, err)
+		meta.UpstreamStatus = upstreamStatusFromErr(err)
+		if IsRateLimitError(err) {
+			rt.logWarnf("[ChatGPT] Upstream rate-limited | Account = %s | Status = %d | Error = %v",
+				acctName, firstNonZero(meta.UpstreamStatus, http.StatusTooManyRequests), err)
+		} else {
+			rt.logErrf("[ChatGPT] Upstream error | Account = %s | Status = %d | Error = %v",
+				acctName, meta.UpstreamStatus, err)
+		}
 		if IsInvalidTokenError(err) {
 			if refreshed, changed, rerr := rt.oauth.RefreshAccountToken(ctx, acct, true); rerr == nil && changed {
 				_, _ = rt.repo.UpdateAccountFields(ctx, acct.ID, map[string]any{
@@ -532,6 +641,7 @@ func (rt *Runtime) runTextTurn(
 					"last_error":      "",
 				})
 				delete(excluded, acct.ID)
+				rt.logf("[ChatGPT] Reactive token refresh recovered | Account = %s", acctName)
 				rt.notifySecretsChanged()
 				if !emitted {
 					continue
@@ -539,6 +649,7 @@ func (rt *Runtime) runTextTurn(
 			}
 			if cfg.AutoRemoveInvalid {
 				_ = rt.repo.DeleteAccount(ctx, acct.ID)
+				rt.logWarnf("[ChatGPT] Auto-removed invalid account | Account = %s", acctName)
 				rt.notifySecretsChanged()
 			} else {
 				rt.repo.RecordFailure(ctx, acct.ID, StatusError, err.Error())
@@ -550,13 +661,13 @@ func (rt *Runtime) runTextTurn(
 		}
 
 		if emitted {
-			return out.String(), promptTokens, EstimateTokens(out.String()), err
+			return out.String(), promptTokens, EstimateTokens(out.String()), meta, err
 		}
 	}
 	if lastErr == nil {
 		lastErr = errors.New("all ChatGPT accounts failed")
 	}
-	return "", promptTokens, 0, lastErr
+	return "", promptTokens, 0, meta, lastErr
 }
 
 func decodeGatewayJSON(r *http.Request) (map[string]any, error) {
@@ -575,8 +686,10 @@ func decodeGatewayJSON(r *http.Request) (map[string]any, error) {
 }
 
 func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request, scope AccountScope) {
+	started := time.Now()
 	body, err := decodeGatewayJSON(r)
 	if err != nil {
+		rt.logGatewayRequest(scope, "openai_chat", "", "", http.StatusBadRequest, time.Since(started), 0, 0, err)
 		writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -609,7 +722,7 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 		w.WriteHeader(http.StatusOK)
 
 		sentRole := false
-		_, pTok, cTok, err := rt.runTextTurn(r.Context(), scope, model, messages, effort, search, func(chunk string) error {
+		_, pTok, cTok, meta, err := rt.runTextTurnWithMeta(r.Context(), scope, model, messages, effort, search, func(chunk string) error {
 			delta := map[string]any{"content": chunk}
 			if !sentRole {
 				delta["role"] = "assistant"
@@ -628,6 +741,11 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 			}
 			return nil
 		})
+		if err != nil {
+			rt.logGatewayRequest(scope, "openai_chat_stream", model, meta.Account, firstNonZero(meta.UpstreamStatus, http.StatusBadGateway), time.Since(started), pTok, cTok, err)
+		} else {
+			rt.logGatewayRequest(scope, "openai_chat_stream", model, meta.Account, http.StatusOK, time.Since(started), pTok, cTok, nil)
+		}
 		if err != nil && !sentRole {
 			errChunk, _ := json.Marshal(map[string]any{"error": map[string]any{"message": err.Error()}})
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", errChunk)
@@ -649,8 +767,9 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 		return
 	}
 
-	text, pTok, cTok, err := rt.runTextTurn(r.Context(), scope, model, messages, effort, search, nil)
+	text, pTok, cTok, meta, err := rt.runTextTurnWithMeta(r.Context(), scope, model, messages, effort, search, nil)
 	if err != nil {
+		rt.logGatewayRequest(scope, "openai_chat", model, meta.Account, firstNonZero(meta.UpstreamStatus, http.StatusBadGateway), time.Since(started), pTok, cTok, err)
 		writeGatewayError(w, http.StatusBadGateway, "upstream_error", err.Error())
 		return
 	}
@@ -707,9 +826,11 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 		if flusher != nil {
 			flusher.Flush()
 		}
+		rt.logGatewayRequest(scope, "openai_chat_stream", model, meta.Account, http.StatusOK, time.Since(started), pTok, cTok, nil)
 		return
 	}
 
+	rt.logGatewayRequest(scope, "openai_chat", model, meta.Account, http.StatusOK, time.Since(started), pTok, cTok, nil)
 	writeGatewayJSON(w, http.StatusOK, map[string]any{
 		"id":      cmplID,
 		"object":  "chat.completion",
@@ -721,8 +842,10 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 }
 
 func (rt *Runtime) HandleResponses(w http.ResponseWriter, r *http.Request, scope AccountScope) {
+	started := time.Now()
 	body, err := decodeGatewayJSON(r)
 	if err != nil {
+		rt.logGatewayRequest(scope, "openai_responses", "", "", http.StatusBadRequest, time.Since(started), 0, 0, err)
 		writeGatewayError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -740,8 +863,9 @@ func (rt *Runtime) HandleResponses(w http.ResponseWriter, r *http.Request, scope
 		hasTools = true
 	}
 
-	text, pTok, cTok, err := rt.runTextTurn(r.Context(), scope, model, messages, effort, search, nil)
+	text, pTok, cTok, meta, err := rt.runTextTurnWithMeta(r.Context(), scope, model, messages, effort, search, nil)
 	if err != nil {
+		rt.logGatewayRequest(scope, "openai_responses", model, meta.Account, firstNonZero(meta.UpstreamStatus, http.StatusBadGateway), time.Since(started), pTok, cTok, err)
 		writeGatewayError(w, http.StatusBadGateway, "upstream_error", err.Error())
 		return
 	}
@@ -822,15 +946,19 @@ func (rt *Runtime) HandleResponses(w http.ResponseWriter, r *http.Request, scope
 		if flusher != nil {
 			flusher.Flush()
 		}
+		rt.logGatewayRequest(scope, "openai_responses_stream", model, meta.Account, http.StatusOK, time.Since(started), pTok, cTok, nil)
 		return
 	}
 
+	rt.logGatewayRequest(scope, "openai_responses", model, meta.Account, http.StatusOK, time.Since(started), pTok, cTok, nil)
 	writeGatewayJSON(w, http.StatusOK, respObj)
 }
 
 func (rt *Runtime) HandleAnthropicMessages(w http.ResponseWriter, r *http.Request, scope AccountScope) {
+	started := time.Now()
 	body, err := decodeGatewayJSON(r)
 	if err != nil {
+		rt.logGatewayRequest(scope, "anthropic_messages", "", "", http.StatusBadRequest, time.Since(started), 0, 0, err)
 		writeAnthropicError(w, http.StatusBadRequest, "invalid_request_error", err.Error())
 		return
 	}
@@ -850,8 +978,9 @@ func (rt *Runtime) HandleAnthropicMessages(w http.ResponseWriter, r *http.Reques
 		hasTools = true
 	}
 
-	text, pTok, cTok, err := rt.runTextTurn(r.Context(), scope, model, messages, effort, search, nil)
+	text, pTok, cTok, meta, err := rt.runTextTurnWithMeta(r.Context(), scope, model, messages, effort, search, nil)
 	if err != nil {
+		rt.logGatewayRequest(scope, "anthropic_messages", model, meta.Account, firstNonZero(meta.UpstreamStatus, http.StatusBadGateway), time.Since(started), pTok, cTok, err)
 		writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
 		return
 	}
@@ -951,9 +1080,11 @@ func (rt *Runtime) HandleAnthropicMessages(w http.ResponseWriter, r *http.Reques
 		if flusher != nil {
 			flusher.Flush()
 		}
+		rt.logGatewayRequest(scope, "anthropic_messages_stream", model, meta.Account, http.StatusOK, time.Since(started), pTok, cTok, nil)
 		return
 	}
 
+	rt.logGatewayRequest(scope, "anthropic_messages", model, meta.Account, http.StatusOK, time.Since(started), pTok, cTok, nil)
 	writeGatewayJSON(w, http.StatusOK, msgObj)
 }
 

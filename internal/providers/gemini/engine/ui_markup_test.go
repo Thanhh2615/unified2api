@@ -236,7 +236,7 @@ func TestRenderUIMarkupImageTagsStripResolveAndStreamingPrefix(t *testing.T) {
 	innerJSON, _ := json.Marshal(inner)
 	line, _ := json.Marshal([]interface{}{[]interface{}{"wrb.fr", nil, string(innerJSON)}})
 	imgMap := imagesInLine(string(line))
-	if imgMap["image_agent_tag_99"] != "https://images.example.com/p.webp" {
+	if imgMap["image_agent_tag_99"].Thumb != "https://images.example.com/p.webp" {
 		t.Fatalf("imagesInLine = %+v, want image_agent_tag_99 URL", imgMap)
 	}
 }
@@ -256,5 +256,237 @@ func TestRenderUIMarkupLeadingImageTagWithTrailingTextOnSameLine(t *testing.T) {
 	wantResolved := "![Portrait](https://example.com/a.jpg) Trailing explanation on the same line."
 	if resolved != wantResolved {
 		t.Fatalf("leading resolved Image + trailing text = %q, want %q", resolved, wantResolved)
+	}
+}
+
+func TestRenderUIMarkupTimeline(t *testing.T) {
+	in := "Note that the school week runs **Sunday to Thursday**.\n\n<Timeline>\n" +
+		"<TimelineEvent title=\"Term 2 starts (Winter Term)\" time=\"4 January 2027\">\n" +
+		"Students return after the winter break.\nRamadan runs from 8 February to 4 March.\n" +
+		"</TimelineEvent>\n" +
+		"<TimelineEvent title=\"Spring Term Break\" time=\"7 – 16 March 2027\">\n" +
+		"Ten-day break between Term 2 and Term 3.\n" +
+		"</TimelineEvent>\n" +
+		"<TimelineEvent title=\"Last day &amp; prizegiving\"/>\n" +
+		"</Timeline>\n\nAfter."
+	want := "Note that the school week runs **Sunday to Thursday**.\n\n" +
+		"- **Term 2 starts (Winter Term)**\n  *4 January 2027*\n\n" +
+		"  Students return after the winter break.\n  Ramadan runs from 8 February to 4 March.\n\n" +
+		"- **Spring Term Break**\n  *7 – 16 March 2027*\n\n" +
+		"  Ten-day break between Term 2 and Term 3.\n\n" +
+		"- **Last day & prizegiving**\n\nAfter."
+	if got := renderUIMarkupData(in, uiFrameData{}, true); got != want {
+		t.Fatalf("got:\n%s\nwant:\n%s", got, want)
+	}
+	final := renderUIMarkupData(in, uiFrameData{}, true)
+	for i := 1; i <= len(in); i++ {
+		got := renderUIMarkupData(in[:i], uiFrameData{}, false)
+		if !strings.HasPrefix(final, got) || strings.Contains(got, "<Timeline") {
+			t.Fatalf("prefix %d bytes: %q", i, got)
+		}
+	}
+	bad := "<Timeline>\n<TimelineEvent title=\"a\" time=\"b\">\nx\n</TimelineEvent>\nstray text\n</Timeline>"
+	if got := renderUIMarkupData(bad, uiFrameData{}, true); got != bad {
+		t.Fatalf("malformed block kept: %q", got)
+	}
+}
+
+var uiImageEntries = []string{
+	`[[["https://virtualtours-assets.parliament.uk/elizabeth-tower/assets/images/facebook.jpg?v=1.6"],null,1260,630],[["https://virtualtours-assets.parliament.uk/elizabeth-tower/index.html"],"Big Ben | Virtual Tour",7,null,null,"UK Parliament"],null,[["https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcT78GIW05Sf40bWozYxnnxWAatinTkeyy0PxjOKSJ9sM1Gq6R58YbJWW4hT&s=10"],null,447,223],null,null,null,["http://googleusercontent.com/image_agent_tag_3219832779690115382",null,"Big Ben Elizabeth Tower London_iss_1",null,null,1]]`,
+	`[[["https://www.europeanheritageawards.eu/wp-content/uploads/2026/04/HA2026-UK-Elizabeth-Tower-Big-Ben-scaled.jpg"],null,2560,1920],[["https://www.europeanheritageawards.eu/winners/elizabeth-tower-big-ben/"],"Elizabeth Tower - Big Ben - European Heritage Awards / Europa ...",7,null,null,"European Heritage Awards / Europa Nostra Awards"],null,[["https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQOkMYP3kdNLQypnxWwsiLdnbBrQoU3a0ECIR1UUt-OnIOReAHioLA1-J8&s=10"],null,640,480],null,null,null,["http://googleusercontent.com/image_agent_tag_3219832779690117396",null,"Big Ben Elizabeth Tower London",null,null,1]]`,
+	`[[["https://encrypted-tbn2.gstatic.com/licensed-image?q=tbn:ANd9GcQhbEC32P8v8ul2CnmEx5OlM5QDoNxP93p2Q6bcpEqMMgsPlS3z16bsH9UvDwehwsbqktJmQqMof5VA6EA"],null,1360,2048,null,null,null,null,"getty:477339659","getty","Getty Images",null,null,null,"anmalkov"],[["https://www.gettyimages.com/detail/photo/lighting-the-eiffel-tower-july-31-2011-in-paris-royalty-free-image/477339659"],"",8],null,[["https://encrypted-tbn2.gstatic.com/licensed-image?q=tbn:ANd9GcQhbEC32P8v8ul2CnmEx5OlM5QDoNxP93p2Q6bcpEqMMgsPlS3z16bsH9UvDwehwsbqktJmQqMof5VA6EA"],null,1360,2048],null,null,null,["http://googleusercontent.com/image_agent_tag_1733091010594445788",null,"Eiffel Tower illuminated at night golden lights",null,null,1]]`,
+}
+
+func uiFrameWithImages(t *testing.T, text string) string {
+	t.Helper()
+	var entries []interface{}
+	for _, s := range uiImageEntries {
+		var e interface{}
+		if err := json.Unmarshal([]byte(s), &e); err != nil {
+			t.Fatal(err)
+		}
+		entries = append(entries, e)
+	}
+	cand := make([]interface{}, 13)
+	cand[0] = "rc_1"
+	cand[1] = []interface{}{text}
+	cand[12] = []interface{}{nil, entries}
+	inner := make([]interface{}, 5)
+	inner[4] = []interface{}{cand}
+	innerJSON, _ := json.Marshal(inner)
+	line, _ := json.Marshal([]interface{}{[]interface{}{"wrb.fr", nil, string(innerJSON)}})
+	return string(line)
+}
+
+const uiImageText = `Completed in 1859.
+
+<Image alt="Close-up view of the restored Elizabeth Tower clock face and spire" caption="Elizabeth Tower clock face" src="image_agent_tag_3219832779690117396"/>
+
+---
+
+<Image alt="The Eiffel Tower glowing in golden illumination" caption="Golden illumination and summit beacon" src="image_agent_tag_1733091010594445788"/>
+
+<Image alt="Missing one" caption="Not in this frame" src="image_agent_tag_999"/>
+
+<Image alt="e-commerce product photography of a white ceramic mug" src="image_generation_content/6044758292959010225"/>
+
+The end.`
+
+const uiImageWant = `Completed in 1859.
+
+[![Close-up view of the restored Elizabeth Tower clock face and spire](https://encrypted-tbn0.gstatic.com/images?q=tbn:ANd9GcQOkMYP3kdNLQypnxWwsiLdnbBrQoU3a0ECIR1UUt-OnIOReAHioLA1-J8&s=10)](https://www.europeanheritageawards.eu/winners/elizabeth-tower-big-ben/)
+
+*Elizabeth Tower clock face — European Heritage Awards / Europa Nostra Awards*
+
+---
+
+[![The Eiffel Tower glowing in golden illumination](https://encrypted-tbn2.gstatic.com/licensed-image?q=tbn:ANd9GcQhbEC32P8v8ul2CnmEx5OlM5QDoNxP93p2Q6bcpEqMMgsPlS3z16bsH9UvDwehwsbqktJmQqMof5VA6EA)](https://www.gettyimages.com/detail/photo/lighting-the-eiffel-tower-july-31-2011-in-paris-royalty-free-image/477339659)
+
+*Golden illumination and summit beacon — Getty Images*
+
+*Not in this frame*
+
+The end.`
+
+func TestRenderUIImages(t *testing.T) {
+	got := renderedTextsInLine(uiFrameWithImages(t, uiImageText), true)
+	if len(got) != 1 || got[0] != uiImageWant {
+		t.Fatalf("got:\n%s", strings.Join(got, "\n====\n"))
+	}
+}
+
+func TestRenderUIImagesStreamingPrefix(t *testing.T) {
+	for i := 1; i <= len(uiImageText); i++ {
+		got := renderedTextsInLine(uiFrameWithImages(t, uiImageText[:i]), false)
+		if len(got) != 1 {
+			t.Fatalf("prefix %d bytes: %d parts", i, len(got))
+		}
+		if !strings.HasPrefix(uiImageWant, got[0]) {
+			t.Fatalf("prefix %d bytes broken:\n%s", i, got[0])
+		}
+		if strings.Contains(got[0], "<Image") || strings.Contains(got[0], "<Ima") {
+			t.Fatalf("prefix %d bytes leaked tag:\n%s", i, got[0])
+		}
+	}
+}
+
+func TestImagesInLine(t *testing.T) {
+	got := imagesInLine(uiFrameWithImages(t, "x"))
+	if len(got) != 3 {
+		t.Fatalf("got %d images: %+v", len(got), got)
+	}
+	if g := got["image_agent_tag_3219832779690115382"]; g.Credit != "UK Parliament" ||
+		g.Page != "https://virtualtours-assets.parliament.uk/elizabeth-tower/index.html" {
+		t.Errorf("web image: %+v", g)
+	}
+	if g := got["image_agent_tag_1733091010594445788"]; g.Credit != "Getty Images" ||
+		!strings.HasPrefix(g.Thumb, "https://encrypted-tbn2.gstatic.com/licensed-image?") {
+		t.Errorf("licensed image: %+v", g)
+	}
+}
+
+func TestRenderUIImageEdges(t *testing.T) {
+	unknown := `<Image alt="a" src="something_else_1"/>`
+	if got := renderUIMarkupData(unknown, uiFrameData{}, true); got != unknown {
+		t.Errorf("unknown src should stay intact: %q", got)
+	}
+	fenced := "```jsx\n<Image alt=\"a\" src=\"image_agent_tag_1\"/>\n```"
+	if got := renderUIMarkupData(fenced, uiFrameData{}, true); got != fenced {
+		t.Errorf("fenced code should stay intact: %q", got)
+	}
+	data := uiFrameData{images: map[string]uiImage{"image_agent_tag_1": {
+		Thumb: "https://t.example/x y", Page: "https://en.wikipedia.org/wiki/Big_Ben_(disambiguation)"}}}
+	got := renderUIMarkupData(`<Image alt="a [b] *c*" caption="x*y" src="http://googleusercontent.com/image_agent_tag_1"/>`, data, true)
+	want := `[![a \[b\] \*c\*](https://t.example/x%20y)](https://en.wikipedia.org/wiki/Big_Ben_%28disambiguation%29)` +
+		"\n\n*x\\*y*"
+	if got != want {
+		t.Errorf("got  %q\nwant %q", got, want)
+	}
+}
+
+func TestRenderUIImageGenerationTagOnly(t *testing.T) {
+	for _, in := range []string{
+		`<Image alt="product photo of a red apple on a white table" src="image_generation_content/5187112988395251214"/>`,
+		`<Image alt="a mug" src="http://googleusercontent.com/image_generation_content/5187112988395251214"/>` + "\n",
+	} {
+		if got := renderUIMarkupData(in, uiFrameData{}, true); strings.TrimSpace(got) != "" {
+			t.Errorf("%q -> %q", in, got)
+		}
+	}
+}
+
+func TestStripActionCardPlaceholder(t *testing.T) {
+	in := "Playing cheerful music for you!\nhttp://googleusercontent.com/action_card_content/0"
+	want := "Playing cheerful music for you!\n"
+	final := stripImagePlaceholders(in, true)
+	if final != want {
+		t.Fatalf("got %q", final)
+	}
+	for i := 1; i <= len(in); i++ {
+		got := stripImagePlaceholders(in[:i], false)
+		if !strings.HasPrefix(final, got) {
+			t.Fatalf("prefix %d bytes broken: %q", i, got)
+		}
+		if strings.Contains(got, "googleusercontent") || strings.HasSuffix(got, "http") {
+			t.Fatalf("prefix %d bytes leaked placeholder: %q", i, got)
+		}
+	}
+	other := "see http://googleusercontent.com/other_content/0"
+	if got := stripImagePlaceholders(other, true); got != other {
+		t.Fatalf("got %q", got)
+	}
+}
+
+const uiChartText = `London dominates the UK's urban hierarchy.
+
+<TemplateWidget header_title="Largest UK cities" hide_header="true" templateName="component_library" component_placeholder_id="im_3fed4ff8a1a5a1e7">
+` + "```" + `json
+{"v": 1, "recipe": "ranking_bars", "children": [{"type": "heading", "title": "Five Largest Cities in the UK", "subtitle": "Core built-up area populations (2026 estimates)"}, {"type": "stack", "gap": "s", "children": [{"type": "progress", "label": "1. London", "value": 9.15, "max": 9.15, "value_label": "9.15M"}, {"type": "progress", "label": "2. Birmingham", "value": 1.18, "max": 9.15, "value_label": "1.18M"}, {"type": "progress", "label": "3. Glasgow", "value": 0.69, "max": 9.15, "value_label": "688K"}, {"type": "progress", "label": "4. Leeds", "value": 0.58, "max": 9.15, "value_label": "579K"}, {"type": "progress", "label": "5. Edinburgh", "value": 0.54, "max": 9.15, "value_label": "543K"}]}, {"type": "text", "text": "World Population Review 2026 built-up area figures.", "tone": "muted"}]}
+` + "```" + `
+</TemplateWidget>
+
+UK city rankings shift depending on which statistical boundary is used.`
+
+const uiChartWant = `London dominates the UK's urban hierarchy.
+
+**Five Largest Cities in the UK**
+
+*Core built-up area populations (2026 estimates)*
+
+1. London — 9.15M
+2. Birmingham — 1.18M
+3. Glasgow — 688K
+4. Leeds — 579K
+5. Edinburgh — 543K
+
+*World Population Review 2026 built-up area figures.*
+
+UK city rankings shift depending on which statistical boundary is used.`
+
+func TestRenderUIComponentLibrary(t *testing.T) {
+	final := renderUIMarkupData(uiChartText, uiFrameData{}, true)
+	if final != uiChartWant {
+		t.Fatalf("got:\n%s", final)
+	}
+	for i := 1; i <= len(uiChartText); i++ {
+		got := renderUIMarkupData(uiChartText[:i], uiFrameData{}, false)
+		if !strings.HasPrefix(final, got) {
+			t.Fatalf("prefix %d bytes broken:\n%s", i, got)
+		}
+	}
+}
+
+func TestRenderUIComponentLibraryUnknownKept(t *testing.T) {
+	js := `{"v":1,"children":[{"type":"heading","title":"T"},{"type":"line_chart","series":[1,2]}]}`
+	in := "<TemplateWidget header_title=\"H\" hide_header=\"true\" templateName=\"component_library\">\n```json\n" + js + "\n```\n</TemplateWidget>"
+	want := "**H**\n\n```json\n" + js + "\n```"
+	if got := renderUIMarkupData(in, uiFrameData{}, true); got != want {
+		t.Fatalf("got:\n%s", got)
+	}
+	ok := `{"v":1,"children":[{"type":"stack","children":[{"type":"progress","label":"A","value":2.5},{"type":"progress","label":"B *x*","value_label":"3"}]},{"type":"text","text":"plain"}]}`
+	in = "<TemplateWidget header_title=\"H\" templateName=\"component_library\">\n```json\n" + ok + "\n```\n</TemplateWidget>"
+	want = "**H**\n\n- A — 2.5\n- B *x* — 3\n\nplain"
+	if got := renderUIMarkupData(in, uiFrameData{}, true); got != want {
+		t.Fatalf("got:\n%q", got)
 	}
 }

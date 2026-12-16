@@ -464,7 +464,7 @@ func TestInferenceRefreshDoesNotOverwriteReplacedCredential(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				_, _, _ = rt.executeUpstreamStream(context.Background(), map[string]any{"model": "example"}, nil, AccountScope{})
+				_, _, _, _ = rt.executeUpstreamStream(context.Background(), map[string]any{"model": "example"}, nil, AccountScope{})
 			}()
 			select {
 			case <-started:

@@ -194,6 +194,7 @@ func (rt *Runtime) handleAdminAccountAdd(cb AdminCallbacks) http.HandlerFunc {
 		if cb.RefreshSecrets != nil {
 			cb.RefreshSecrets()
 		}
+		rt.triggerCatalogRefreshAsync()
 		rt.logf("[CodeBuddy] Added account %q (region=%s, auth=%s)", saved.Name, saved.Region, saved.AuthKind)
 		writeAdminJSON(w, http.StatusCreated, toAccountView(&saved, time.Now().UTC()))
 	}
@@ -235,6 +236,9 @@ func (rt *Runtime) handleAdminAccountsImport(cb AdminCallbacks) http.HandlerFunc
 		rt.notifySecretsChanged()
 		if cb.RefreshSecrets != nil {
 			cb.RefreshSecrets()
+		}
+		if added > 0 || updated > 0 {
+			rt.triggerCatalogRefreshAsync()
 		}
 		rt.logf("[CodeBuddy] Imported credentials (added=%d, updated=%d)", added, updated)
 		writeAdminJSON(w, http.StatusOK, map[string]any{
@@ -298,6 +302,7 @@ func (rt *Runtime) handleAdminAccountPatch(cb AdminCallbacks) http.HandlerFunc {
 			writeAdminError(w, http.StatusInternalServerError, "saving config failed: "+err.Error())
 			return
 		}
+		rt.logf("[CodeBuddy] Updated account | Account = %s", codeBuddyAccountLabel(updated))
 		if proxyMutated {
 			rt.notifySecretsChanged()
 			if cb.RefreshSecrets != nil {
@@ -317,9 +322,11 @@ func (rt *Runtime) handleAdminAccountDelete(cb AdminCallbacks) http.HandlerFunc 
 		}
 		rt.setInvalidByTest(id, false)
 		if err := rt.PersistConfig(); err != nil {
+			rt.logErrf("[CodeBuddy] Failed saving config after deleting account %s | Error = %v", id, err)
 			writeAdminError(w, http.StatusInternalServerError, "saving config failed: "+err.Error())
 			return
 		}
+		rt.logf("[CodeBuddy] Deleted account | ID = %s", id)
 		rt.notifySecretsChanged()
 		if cb.RefreshSecrets != nil {
 			cb.RefreshSecrets()
@@ -416,6 +423,7 @@ func (rt *Runtime) handleAdminAccountRefresh(cb AdminCallbacks) http.HandlerFunc
 		}
 		refreshed, err := rt.oauth.RefreshAccount(r.Context(), acct)
 		if err != nil {
+			rt.logErrf("[CodeBuddy] OAuth refresh failed | Account = %s | Error = %v", codeBuddyAccountLabel(acct), err)
 			writeAdminError(w, http.StatusBadGateway, err.Error())
 			return
 		}
@@ -430,6 +438,7 @@ func (rt *Runtime) handleAdminAccountRefresh(cb AdminCallbacks) http.HandlerFunc
 			a.CooldownUntil = nil
 		})
 		_ = rt.PersistConfig()
+		rt.logf("[CodeBuddy] Refreshed OAuth token | Account = %s", codeBuddyAccountLabel(updated))
 		rt.notifySecretsChanged()
 		if cb.RefreshSecrets != nil {
 			cb.RefreshSecrets()
@@ -544,9 +553,11 @@ func (rt *Runtime) handleAdminOAuthStart(w http.ResponseWriter, r *http.Request)
 	region := NormalizeRegion(firstNonEmpty(body.Region, cfg.DefaultRegion))
 	sess, err := rt.oauth.StartLogin(r.Context(), region)
 	if err != nil {
+		rt.logErrf("[CodeBuddy] OAuth login start failed | Region = %s | Error = %v", region, err)
 		writeAdminError(w, http.StatusBadGateway, err.Error())
 		return
 	}
+	rt.logf("[CodeBuddy] OAuth login started | Region = %s", region)
 	writeAdminJSON(w, http.StatusOK, sess)
 }
 
@@ -561,26 +572,55 @@ func (rt *Runtime) handleAdminOAuthPoll(cb AdminCallbacks) http.HandlerFunc {
 			_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body)
 			state = firstNonEmpty(body.AuthState, body.State)
 		}
-		sess, acct, err := rt.oauth.PollLogin(r.Context(), state)
+		sess, err := rt.oauth.PollLoginWithCommit(r.Context(), state, func(acct Account) (Account, error) {
+			saved, _, uerr := rt.pool.Upsert(acct, true)
+			if uerr != nil {
+				rt.logErrf("[CodeBuddy] OAuth upsert failed | Error = %v", uerr)
+				return Account{}, fmt.Errorf("save oauth account: %w", uerr)
+			}
+			if perr := rt.PersistConfig(); perr != nil {
+				rt.logErrf("[CodeBuddy] OAuth persist config failed | Account = %s | Error = %v", saved.Name, perr)
+				return Account{}, fmt.Errorf("persist oauth account: %w", perr)
+			}
+			rt.notifySecretsChanged()
+			if cb.RefreshSecrets != nil {
+				cb.RefreshSecrets()
+			}
+			rt.triggerCatalogRefreshAsync()
+			rt.logf("[CodeBuddy] OAuth login succeeded for %s (region=%s)", saved.Name, saved.Region)
+			return saved, nil
+		})
 		if err != nil {
+			if IsTransientOAuthPollError(err) {
+				rt.logWarnf("[CodeBuddy] OAuth poll temporary failure | Error = %v", err)
+				if sess != nil {
+					pending := *sess
+					pending.Status = "pending"
+					pending.Error = err.Error()
+					writeAdminJSON(w, http.StatusOK, &pending)
+					return
+				}
+				writeAdminJSON(w, http.StatusOK, map[string]any{
+					"auth_state": state,
+					"status":     "pending",
+					"error":      err.Error(),
+				})
+				return
+			}
+			rt.logWarnf("[CodeBuddy] OAuth poll failed | Error = %v", err)
+			if sess != nil {
+				failed := *sess
+				failed.Status = "error"
+				failed.Error = err.Error()
+				writeAdminJSON(w, http.StatusOK, &failed)
+				return
+			}
 			writeAdminJSON(w, http.StatusOK, map[string]any{
-				"status": "error",
-				"error":  err.Error(),
+				"auth_state": state,
+				"status":     "error",
+				"error":      err.Error(),
 			})
 			return
-		}
-		if acct != nil {
-			saved, _, uerr := rt.pool.Upsert(*acct, true)
-			if uerr == nil {
-				_ = rt.PersistConfig()
-				rt.notifySecretsChanged()
-				if cb.RefreshSecrets != nil {
-					cb.RefreshSecrets()
-				}
-				sess.AccountID = saved.ID
-				sess.AccountName = saved.Name
-				rt.logf("[CodeBuddy] OAuth login succeeded for %s (region=%s)", saved.Name, saved.Region)
-			}
 		}
 		writeAdminJSON(w, http.StatusOK, sess)
 	}
@@ -594,10 +634,16 @@ func (rt *Runtime) handleAdminOAuthCancel(w http.ResponseWriter, r *http.Request
 		_ = json.NewDecoder(io.LimitReader(r.Body, 64<<10)).Decode(&body)
 	}
 	rt.oauth.Cancel(strings.TrimSpace(body.AuthState))
+	rt.logf("[CodeBuddy] OAuth login canceled")
 	writeAdminJSON(w, http.StatusOK, map[string]any{"cancelled": true})
 }
 
-func (rt *Runtime) handleAdminModelsGet(w http.ResponseWriter, _ *http.Request) {
+func (rt *Runtime) handleAdminModelsGet(w http.ResponseWriter, r *http.Request) {
+	rt.EnsureCatalogLoaded(r.Context())
+	rt.writeAdminModelsResponse(w)
+}
+
+func (rt *Runtime) writeAdminModelsResponse(w http.ResponseWriter) {
 	cfg := rt.ConfigSnapshot()
 	catalog := rt.catalog.Get()
 	items := make([]map[string]any, 0, len(catalog))
@@ -625,6 +671,7 @@ func (rt *Runtime) handleAdminModelsGet(w http.ResponseWriter, _ *http.Request) 
 		"exclude_models":     cfg.ExcludeModels,
 		"expose_models":      cfg.ExposeModels,
 		"catalog_error":      rt.catalog.LastError(),
+		"dynamic_count":      rt.catalog.DynamicCount(),
 	})
 }
 
@@ -665,15 +712,18 @@ func (rt *Runtime) handleAdminModelsPut(w http.ResponseWriter, r *http.Request) 
 		writeAdminError(w, http.StatusInternalServerError, "saving config failed: "+err.Error())
 		return
 	}
-	rt.handleAdminModelsGet(w, r)
+	rt.logf("[CodeBuddy] Updated model visibility | Exposed = %d", len(exposedSet))
+	rt.writeAdminModelsResponse(w)
 }
 
 func (rt *Runtime) handleAdminModelsRefresh(w http.ResponseWriter, r *http.Request) {
-	_, err := rt.catalog.Refresh(r.Context(), rt.pool.SnapshotAccounts())
+	count, err := rt.RefreshCatalog(r.Context())
 	if err != nil {
-		rt.logf("[CodeBuddy] Model catalog refresh failed: %v", err)
+		rt.logErrf("[CodeBuddy] Model catalog refresh failed: %v", err)
+	} else {
+		rt.logf("[CodeBuddy] Model catalog refreshed | Models = %d", count)
 	}
-	rt.handleAdminModelsGet(w, r)
+	rt.writeAdminModelsResponse(w)
 }
 
 func (rt *Runtime) handleAdminSettingsGet(w http.ResponseWriter, _ *http.Request) {

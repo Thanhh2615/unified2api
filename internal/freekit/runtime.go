@@ -1006,9 +1006,23 @@ func (rt *Runtime) RefreshModels(ctx context.Context) ([]ModelEntry, error) {
 	return rt.catalog.Visible(cfg), nil
 }
 
+// ProxyClientFor returns an HTTP client honoring either an explicit per-key proxy override
+// or the runtime's configured ProxyMode, failing closed if a requested proxy is unavailable.
+func (rt *Runtime) ProxyClientFor(ctx context.Context, keyProxyID, stickyKey string) (*http.Client, error) {
+	cfg := rt.Config()
+	client, _, err := rt.proxyClient(ctx, cfg.ProxyMode, strings.TrimSpace(keyProxyID), stickyKey)
+	if err != nil {
+		return nil, err
+	}
+	return client, nil
+}
+
 func (rt *Runtime) proxyClient(ctx context.Context, mode, keyProxyID, stickyKey string) (*http.Client, string, error) {
 	if rt.sharedHub != nil && rt.sharedHub.ProxyManager() != nil {
 		return rt.sharedHub.ProxyManager().ClientForContext(ctx, mode, keyProxyID, stickyKey)
+	}
+	if strings.TrimSpace(keyProxyID) != "" {
+		return nil, "", fmt.Errorf("%w: %s", ErrProxyUnavailable, strings.TrimSpace(keyProxyID))
 	}
 	return http.DefaultClient, "", nil
 }
@@ -1583,6 +1597,9 @@ func FetchOpenAIModelsFiltered(
 		mo := int(item.Get("max_output").Int())
 		if mo == 0 {
 			mo = int(item.Get("max_completion_tokens").Int())
+		}
+		if cw > 0 && mo >= cw {
+			mo = 0
 		}
 		free := true
 		if isFree != nil {

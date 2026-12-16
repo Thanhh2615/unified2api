@@ -31,7 +31,7 @@ func LatestVersion() (string, error) {
 	versionCache.latest, versionCache.err = fetchLatestVersion()
 	versionCache.checkedAt = time.Now()
 	if versionCache.err != nil {
-		slog.Warn("[版本检查] 读取 GitHub VERSION 失败", "err", utils.RedactMedia(versionCache.err.Error()))
+		slog.Warn("[claude-version] failed fetching GitHub VERSION", "err", utils.RedactMedia(versionCache.err.Error()))
 	}
 	return versionCache.latest, versionCache.err
 }
@@ -51,10 +51,10 @@ func fetchLatestVersion() (string, error) {
 	}
 	var latest string
 	if _, err := fmt.Sscan(string(body), &latest); err != nil {
-		return "", fmt.Errorf("GitHub VERSION 解析失败: %w，response=%s", err, body)
+		return "", fmt.Errorf("failed parsing GitHub VERSION: %w, response=%s", err, body)
 	}
 	if !semver.IsValid(latest) {
-		return "", fmt.Errorf("GitHub VERSION 不是语义化版本: %s", body)
+		return "", fmt.Errorf("invalid semver GitHub VERSION: %s", body)
 	}
 	return latest, nil
 }

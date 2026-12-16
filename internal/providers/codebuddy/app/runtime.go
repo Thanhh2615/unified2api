@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -37,9 +38,12 @@ type Runtime struct {
 	onSave           func(PersistedConfig) error
 	onSecretsChanged func()
 	isEnabled        func() bool
+	logMu            sync.RWMutex
 	slog             *slog.Logger
 	startedAt        time.Time
 	catalogInterval  time.Duration
+	retryBaseDelay   time.Duration
+	maxRetries       int
 
 	customHTTPClient *http.Client
 
@@ -72,9 +76,10 @@ type Runtime struct {
 	cancel context.CancelFunc
 	wg     sync.WaitGroup
 
-	stateMu sync.Mutex
-	started bool
-	closed  bool
+	stateMu       sync.Mutex
+	catalogInitMu sync.Mutex
+	started       bool
+	closed        bool
 }
 
 func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
@@ -95,6 +100,8 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		slog:                 opts.Logger,
 		startedAt:            time.Now().UTC(),
 		catalogInterval:      catInterval,
+		retryBaseDelay:       250 * time.Millisecond,
+		maxRetries:           2,
 		customHTTPClient:     opts.HTTPClient,
 		cfg:                  cfg,
 		ring:                 NewLogRing(),
@@ -108,6 +115,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	}
 
 	rt.rebuildClientsLocked(cfg.ProxyURL)
+	rt.pool.SetLogRing(rt.ring)
 	rt.catalog = NewCatalogStore(rt.baseClient())
 	rt.catalog.SetAccountClientResolver(func(a Account) *http.Client {
 		return rt.httpClientForAccount(a, 15*time.Second)
@@ -139,6 +147,7 @@ func (rt *Runtime) rebuildClientsLocked(proxyURL string) {
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	if trimmed := NormalizeProxyURL(proxyURL); trimmed != "" {
+		transport.ForceAttemptHTTP2 = false
 		transport.Proxy = configuredProxy(trimmed)
 	} else {
 		transport.Proxy = nil
@@ -210,6 +219,7 @@ func (rt *Runtime) httpClientForProxy(proxyURL string, timeout time.Duration) *h
 		return existing
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ForceAttemptHTTP2 = false
 	transport.Proxy = configuredProxy(norm)
 	cl := &http.Client{Timeout: timeout, Transport: transport}
 	rt.proxyClients[key] = cl
@@ -290,12 +300,84 @@ func (rt *Runtime) notifySecretsChanged() {
 	}
 }
 
+var zeroFailedPattern = regexp.MustCompile(`\bfailed\s*=\s*0\b`)
+
+func classifyCodeBuddyLogLevel(msg string) string {
+	lower := strings.ToLower(strings.TrimSpace(msg))
+	if lower == "" {
+		return "info"
+	}
+	// Strip zero-failure summary counters ("Failed = 0") before failure keyword checks.
+	normalized := zeroFailedPattern.ReplaceAllString(lower, "")
+	for _, kw := range []string{
+		" failed", "failure", "error", "unauthorized", "revoked", "panicked", "panic",
+		"http 401", "http 403", "http 500", "http 502", "http 503",
+		"status = 401", "status = 403", "status = 500", "status = 502", "status = 503",
+		"status=401", "status=403", "status=500", "status=502", "status=503",
+	} {
+		if strings.Contains(normalized, kw) {
+			return "error"
+		}
+	}
+	for _, kw := range []string{
+		"warn", "rate-limit", "rate limit", "rate_limit", "cooldown", "throttl",
+		"retrying", "rejection", "http 429", "status = 429", "status=429",
+	} {
+		if strings.Contains(normalized, kw) {
+			return "warn"
+		}
+	}
+	return "info"
+}
+
+// SetLogger attaches or replaces the structured logger used to mirror provider events.
+func (rt *Runtime) SetLogger(logger *slog.Logger) {
+	if rt == nil {
+		return
+	}
+	rt.logMu.Lock()
+	rt.slog = logger
+	rt.logMu.Unlock()
+}
+
+func (rt *Runtime) logger() *slog.Logger {
+	rt.logMu.RLock()
+	l := rt.slog
+	rt.logMu.RUnlock()
+	return l
+}
+
+func (rt *Runtime) logWithLevel(level, format string, args ...any) {
+	msg := security.ScrubURLCredentials(fmt.Sprintf(format, args...))
+	lvl := normalizeCodeBuddyLogLevel(level)
+	rt.ring.Add(lvl, msg)
+	if l := rt.logger(); l != nil {
+		switch lvl {
+		case "error":
+			l.Error(msg)
+		case "warn":
+			l.Warn(msg)
+		default:
+			l.Info(msg)
+		}
+	}
+}
+
 func (rt *Runtime) logf(format string, args ...any) {
 	msg := fmt.Sprintf(format, args...)
-	rt.ring.Add("info", msg)
-	if rt.slog != nil {
-		rt.slog.Info(msg)
-	}
+	rt.logWithLevel(classifyCodeBuddyLogLevel(msg), "%s", msg)
+}
+
+func (rt *Runtime) logWarnf(format string, args ...any) {
+	rt.logWithLevel("warn", format, args...)
+}
+
+func (rt *Runtime) logErrf(format string, args ...any) {
+	rt.logWithLevel("error", format, args...)
+}
+
+func codeBuddyAccountLabel(acct Account) string {
+	return firstNonEmpty(strings.TrimSpace(acct.Name), strings.TrimSpace(acct.Email), strings.TrimSpace(acct.ID), "unknown")
 }
 
 // EnsureStarted launches background catalog refresh and daily check-in loops once.
@@ -315,6 +397,94 @@ func (rt *Runtime) EnsureStarted() {
 	}()
 }
 
+func (rt *Runtime) fetchModelsForAccount(ctx context.Context, acct Account) (Account, []ModelInfo, error) {
+	refreshAccount := func() error {
+		refreshed, err := rt.oauth.RefreshAccount(ctx, acct)
+		if err != nil {
+			return err
+		}
+		updated, applied := rt.pool.ApplyRefreshedAccount(acct, refreshed)
+		if !applied {
+			return errors.New("account credentials changed during refresh")
+		}
+		acct = updated
+		_ = rt.PersistConfig()
+		rt.notifySecretsChanged()
+		return nil
+	}
+	if NeedsRefresh(acct, time.Now().UTC()) {
+		if err := refreshAccount(); err != nil {
+			return acct, nil, err
+		}
+	}
+	models, err := rt.catalog.FetchForAccount(ctx, acct)
+	var statusErr catalogHTTPStatusError
+	if errors.As(err, &statusErr) && statusErr.status == http.StatusUnauthorized && acct.AuthKind == AuthKindOAuth && acct.RefreshToken != "" {
+		if rerr := refreshAccount(); rerr != nil {
+			return acct, nil, rerr
+		}
+		models, err = rt.catalog.FetchForAccount(ctx, acct)
+	}
+	return acct, models, err
+}
+
+// HasEnabledAccount reports whether at least one enabled CodeBuddy account is present.
+func (rt *Runtime) HasEnabledAccount() bool {
+	for _, a := range rt.pool.SnapshotAccounts() {
+		if a.Enabled {
+			return true
+		}
+	}
+	return false
+}
+
+// EnsureCatalogLoaded runs a single deduplicated bounded catalog refresh when live models
+// have not yet been loaded and at least one enabled account exists.
+func (rt *Runtime) EnsureCatalogLoaded(ctx context.Context) {
+	if rt.catalog.DynamicCount() > 0 || rt.catalog.LastError() != "" || !rt.HasEnabledAccount() {
+		return
+	}
+	rt.catalogInitMu.Lock()
+	defer rt.catalogInitMu.Unlock()
+	if rt.catalog.DynamicCount() > 0 || rt.catalog.LastError() != "" || !rt.HasEnabledAccount() {
+		return
+	}
+	if ctx == nil {
+		ctx = rt.ctx
+	}
+	refreshCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	defer cancel()
+	_, _ = rt.RefreshCatalog(refreshCtx)
+}
+
+// RefreshCatalog refreshes the live model catalog across all regions with per-region failover
+// and proactive/reactive OAuth token refresh.
+func (rt *Runtime) RefreshCatalog(ctx context.Context) (int, error) {
+	return rt.catalog.RefreshWithAccountFetch(ctx, rt.pool.SnapshotAccounts(), func(c context.Context, acct Account) ([]ModelInfo, error) {
+		_, models, err := rt.fetchModelsForAccount(c, acct)
+		return models, err
+	})
+}
+
+func (rt *Runtime) triggerCatalogRefreshAsync() {
+	if rt.pool.Len() == 0 {
+		return
+	}
+	rt.stateMu.Lock()
+	if rt.closed {
+		rt.stateMu.Unlock()
+		return
+	}
+	rt.wg.Add(1)
+	rt.stateMu.Unlock()
+	go func() {
+		defer rt.wg.Done()
+		refreshCtx, cancel := context.WithTimeout(rt.ctx, 15*time.Second)
+		defer cancel()
+		_, _ = rt.RefreshCatalog(refreshCtx)
+	}()
+}
+
 func (rt *Runtime) backgroundLoop() {
 	catTicker := time.NewTicker(rt.catalogInterval)
 	checkinTicker := time.NewTicker(defaultCheckinInterval)
@@ -324,7 +494,7 @@ func (rt *Runtime) backgroundLoop() {
 	// Initial non-blocking catalog refresh if enabled accounts exist.
 	if rt.Enabled() && rt.pool.Len() > 0 {
 		refreshCtx, cancel := context.WithTimeout(rt.ctx, 15*time.Second)
-		_, _ = rt.catalog.Refresh(refreshCtx, rt.pool.SnapshotAccounts())
+		_, _ = rt.RefreshCatalog(refreshCtx)
 		cancel()
 	}
 
@@ -337,7 +507,7 @@ func (rt *Runtime) backgroundLoop() {
 				continue
 			}
 			refreshCtx, cancel := context.WithTimeout(rt.ctx, 15*time.Second)
-			_, _ = rt.catalog.Refresh(refreshCtx, rt.pool.SnapshotAccounts())
+			_, _ = rt.RefreshCatalog(refreshCtx)
 			cancel()
 		case <-checkinTicker.C:
 			if !rt.Enabled() {
@@ -375,7 +545,11 @@ func (rt *Runtime) runScheduledCheckin(today string) {
 			a.Checkin = &cp
 		})
 		changed = true
-		rt.logf("[CodeBuddy] Auto check-in for %s: %s (%s)", acct.Name, rec.State, rec.Message)
+		if rec.State == "error" || rec.State == "failed" {
+			rt.logWarnf("[CodeBuddy] Auto check-in failed | Account = %s | State = %s | Message = %s", codeBuddyAccountLabel(acct), rec.State, rec.Message)
+		} else {
+			rt.logf("[CodeBuddy] Auto check-in | Account = %s | State = %s | Message = %s", codeBuddyAccountLabel(acct), rec.State, rec.Message)
+		}
 	}
 	if changed {
 		_ = rt.PersistConfig()
@@ -513,8 +687,10 @@ func (rt *Runtime) BindAccountsProxyBatch(updates map[string]string) error {
 	}
 	rt.pool.BindProxyBatch(updates)
 	if err := rt.PersistConfig(); err != nil {
+		rt.logErrf("[CodeBuddy] Failed to persist proxy batch binding | Error = %v", err)
 		return err
 	}
+	rt.logf("[CodeBuddy] Updated account proxy bindings | Count = %d", len(updates))
 	rt.notifySecretsChanged()
 	return nil
 }
@@ -544,34 +720,7 @@ func (rt *Runtime) TestAccount(ctx context.Context, id string) (map[string]any, 
 		return nil, fmt.Errorf("account not found")
 	}
 	started := time.Now()
-	refreshAccount := func() error {
-		refreshed, err := rt.oauth.RefreshAccount(ctx, acct)
-		if err != nil {
-			return err
-		}
-		updated, applied := rt.pool.ApplyRefreshedAccount(acct, refreshed)
-		if !applied {
-			return errors.New("account credentials changed during refresh")
-		}
-		acct = updated
-		_ = rt.PersistConfig()
-		rt.notifySecretsChanged()
-		return nil
-	}
-	var err error
-	if NeedsRefresh(acct, time.Now().UTC()) {
-		err = refreshAccount()
-	}
-	var models []ModelInfo
-	if err == nil {
-		models, err = rt.catalog.FetchForAccount(ctx, acct)
-		var statusErr catalogHTTPStatusError
-		if errors.As(err, &statusErr) && statusErr.status == http.StatusUnauthorized && acct.AuthKind == AuthKindOAuth && acct.RefreshToken != "" {
-			if err = refreshAccount(); err == nil {
-				models, err = rt.catalog.FetchForAccount(ctx, acct)
-			}
-		}
-	}
+	acct, models, err := rt.fetchModelsForAccount(ctx, acct)
 	latency := time.Since(started).Milliseconds()
 	if err != nil {
 		if errors.Is(err, errRefreshTokenRevoked) {
@@ -580,7 +729,7 @@ func (rt *Runtime) TestAccount(ctx context.Context, id string) (map[string]any, 
 			rt.revokedRefreshTokens[acct.ID] = acct.RefreshToken
 			rt.invalidMu.Unlock()
 		}
-		msg := err.Error()
+		msg := security.ScrubURLCredentials(err.Error())
 		statusCode := http.StatusBadGateway
 		var statusErr catalogHTTPStatusError
 		if errors.As(err, &statusErr) {
@@ -594,6 +743,11 @@ func (rt *Runtime) TestAccount(ctx context.Context, id string) (map[string]any, 
 		}
 		rt.pool.RecordFailure(acct.ID, statusCode, msg, 0)
 		_ = rt.PersistConfig()
+		if statusCode == http.StatusTooManyRequests {
+			rt.logWarnf("[CodeBuddy] Account probe rate-limited | Account = %s | Latency = %dms | Error = %s", codeBuddyAccountLabel(acct), latency, msg)
+		} else {
+			rt.logErrf("[CodeBuddy] Account probe failed | Account = %s | Status = %d | Latency = %dms | Error = %s", codeBuddyAccountLabel(acct), statusCode, latency, msg)
+		}
 		return map[string]any{
 			"id":         acct.ID,
 			"name":       acct.Name,
@@ -603,12 +757,16 @@ func (rt *Runtime) TestAccount(ctx context.Context, id string) (map[string]any, 
 		}, nil
 	}
 	rt.setInvalidByTest(acct.ID, false)
+	if len(models) > 0 {
+		rt.catalog.ApplyDiscoveredForRegion(acct.Region, models)
+	}
 	rt.pool.Update(acct.ID, func(a *Account) {
 		a.LastError = ""
 		a.FailCount = 0
 		a.CooldownUntil = nil
 	})
 	_ = rt.PersistConfig()
+	rt.logf("[CodeBuddy] Account probe passed | Account = %s | Models = %d | Latency = %dms", codeBuddyAccountLabel(acct), len(models), latency)
 	return map[string]any{
 		"id":         acct.ID,
 		"name":       acct.Name,
@@ -645,6 +803,11 @@ func (rt *Runtime) TestAllAccounts(ctx context.Context) map[string]any {
 			failed++
 		}
 		results = append(results, res)
+	}
+	if failed > 0 {
+		rt.logWarnf("[CodeBuddy] Account probe sweep completed | Total = %d | Healthy = %d | Failed = %d", total, healthy, failed)
+	} else {
+		rt.logf("[CodeBuddy] Account probe sweep completed | Total = %d | Healthy = %d | Failed = %d", total, healthy, failed)
 	}
 	return map[string]any{
 		"total":   total,
@@ -683,10 +846,12 @@ func (rt *Runtime) DeleteInvalidAccounts() (int, error) {
 	}
 	if removed > 0 {
 		if err := rt.PersistConfig(); err != nil {
+			rt.logErrf("[CodeBuddy] Failed saving config after deleting invalid accounts | Error = %v", err)
 			return removed, err
 		}
 		rt.notifySecretsChanged()
 	}
+	rt.logf("[CodeBuddy] Deleted invalid accounts | Removed = %d", removed)
 	return removed, nil
 }
 
@@ -706,19 +871,17 @@ func (rt *Runtime) TestProxyConnection(ctx context.Context, rawProxy string) map
 			"error":      "proxy_url is required",
 		}
 	}
-	parsed, err := url.Parse(effective)
-	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+	parsed, err := parseConfiguredProxy(effective)
+	if err != nil {
 		return map[string]any{
 			"ok":         false,
 			"status":     0,
 			"latency_ms": time.Since(started).Milliseconds(),
-			"error":      "invalid proxy URL",
+			"error":      err.Error(),
 		}
 	}
-	if strings.EqualFold(parsed.Scheme, "socks") {
-		parsed.Scheme = "socks5h"
-	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
+	transport.ForceAttemptHTTP2 = false
 	transport.Proxy = http.ProxyURL(parsed)
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Timeout: 8 * time.Second, Transport: transport}
@@ -733,15 +896,23 @@ func (rt *Runtime) TestProxyConnection(ctx context.Context, rawProxy string) map
 	}
 	resp, err := client.Do(req)
 	latency := time.Since(started).Milliseconds()
+	redactedProxy := security.RedactURL(effective)
 	if err != nil {
+		errStr := security.ScrubURLCredentials(err.Error())
+		rt.logWarnf("[CodeBuddy] Proxy test failed | Proxy = %s | Latency = %dms | Error = %s", redactedProxy, latency, errStr)
 		return map[string]any{
 			"ok":         false,
 			"status":     0,
 			"latency_ms": latency,
-			"error":      security.RedactURL(err.Error()),
+			"error":      errStr,
 		}
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 500 {
+		rt.logWarnf("[CodeBuddy] Proxy test degraded | Proxy = %s | Status = %d | Latency = %dms", redactedProxy, resp.StatusCode, latency)
+	} else {
+		rt.logf("[CodeBuddy] Proxy test passed | Proxy = %s | Status = %d | Latency = %dms", redactedProxy, resp.StatusCode, latency)
+	}
 	return map[string]any{
 		"ok":         resp.StatusCode < 500,
 		"status":     resp.StatusCode,

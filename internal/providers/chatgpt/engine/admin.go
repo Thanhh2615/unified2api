@@ -68,26 +68,39 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			writeAdminError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		proxyNorm := ""
+		if strings.TrimSpace(body.Proxy) != "" {
+			norm, _, perr := validateAndNormalizeProxyURL(body.Proxy)
+			if perr != nil {
+				writeAdminError(w, http.StatusBadRequest, perr.Error())
+				return
+			}
+			proxyNorm = norm
+		}
 		acct := Account{
 			AccessToken:  body.AccessToken,
 			RefreshToken: body.RefreshToken,
 			IDToken:      body.IDToken,
 			Name:         body.Name,
-			Proxy:        NormalizeProxyURL(body.Proxy),
+			Proxy:        proxyNorm,
 		}
 		if err := ApplyTokenClaims(&acct); err != nil {
+			rt.logErrf("[ChatGPT] Account add rejected | Error = %v", err)
 			writeAdminError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		saved, updated, err := rt.repo.UpsertAccount(r.Context(), acct)
 		if err != nil {
+			rt.logErrf("[ChatGPT] Account add failed | Error = %v", err)
 			writeAdminError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		rt.logf("[ChatGPT] Account added/updated | Account = %s | Updated = %v", accountDisplayLabel(saved), updated)
 		rt.notifySecretsChanged()
 		if cb.RefreshSecrets != nil {
 			cb.RefreshSecrets()
 		}
+		rt.triggerCatalogRefreshAsync()
 		writeGatewayJSON(w, http.StatusOK, map[string]any{
 			"account": saved.View(),
 			"updated": updated,
@@ -104,6 +117,7 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 		}
 		parsed, err := ParseImportPayload(body.Payload)
 		if err != nil {
+			rt.logErrf("[ChatGPT] Account import parse failed | Error = %v", err)
 			writeAdminError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -122,9 +136,17 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 				added++
 			}
 		}
+		if failed > 0 {
+			rt.logWarnf("[ChatGPT] Accounts imported with warnings | Added = %d | Updated = %d | Failed = %d", added, updated, failed)
+		} else {
+			rt.logf("[ChatGPT] Accounts imported | Added = %d | Updated = %d | Failed = %d", added, updated, failed)
+		}
 		rt.notifySecretsChanged()
 		if cb.RefreshSecrets != nil {
 			cb.RefreshSecrets()
+		}
+		if added > 0 || updated > 0 {
+			rt.triggerCatalogRefreshAsync()
 		}
 		writeGatewayJSON(w, http.StatusOK, map[string]any{
 			"added":   added,
@@ -140,6 +162,13 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 		}
 		_ = decodeAdminBody(r, &body)
 		summary := rt.RefreshAllAccounts(r.Context(), body.Force)
+		if summary.Failed > 0 {
+			rt.logWarnf("[ChatGPT] Refresh-all completed | Checked = %d | Refreshed = %d | Failed = %d | Removed = %d",
+				summary.Checked, summary.Refreshed, summary.Failed, summary.Removed)
+		} else {
+			rt.logf("[ChatGPT] Refresh-all completed | Checked = %d | Refreshed = %d | Failed = %d | Removed = %d",
+				summary.Checked, summary.Refreshed, summary.Failed, summary.Removed)
+		}
 		if cb.RefreshSecrets != nil {
 			cb.RefreshSecrets()
 		}
@@ -244,7 +273,12 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			} else {
 				normProxy := ""
 				if trimmedProxy != "" {
-					normProxy = NormalizeProxyURL(trimmedProxy)
+					norm, _, perr := validateAndNormalizeProxyURL(trimmedProxy)
+					if perr != nil {
+						writeAdminError(w, http.StatusBadRequest, perr.Error())
+						return
+					}
+					normProxy = norm
 				}
 				updates["proxy"] = normProxy
 				proxyMutated = true
@@ -276,9 +310,11 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			return
 		}
 		if err != nil {
+			rt.logErrf("[ChatGPT] Account update failed | ID = %s | Error = %v", id, err)
 			writeAdminError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		rt.logf("[ChatGPT] Account updated | Account = %s", accountDisplayLabel(updated))
 		if proxyMutated {
 			rt.notifySecretsChanged()
 			if cb.RefreshSecrets != nil {
@@ -294,9 +330,11 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			writeAdminError(w, http.StatusNotFound, "account not found")
 			return
 		} else if err != nil {
+			rt.logErrf("[ChatGPT] Account deletion failed | ID = %s | Error = %v", id, err)
 			writeAdminError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		rt.logf("[ChatGPT] Account deleted | ID = %s", id)
 		rt.notifySecretsChanged()
 		if cb.RefreshSecrets != nil {
 			cb.RefreshSecrets()
@@ -374,7 +412,9 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			Email string `json:"email"`
 		}
 		_ = decodeAdminBody(r, &body)
-		writeGatewayJSON(w, http.StatusOK, rt.oauth.Start(body.Email))
+		session := rt.oauth.Start(body.Email)
+		rt.logf("[ChatGPT] OAuth flow started | Email = %s", firstNonEmpty(strings.TrimSpace(body.Email), "-"))
+		writeGatewayJSON(w, http.StatusOK, session)
 	})
 
 	mux.HandleFunc("POST /oauth/complete", func(w http.ResponseWriter, r *http.Request) {
@@ -390,14 +430,17 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 		cbValue := firstNonEmpty(body.Callback, body.Code)
 		acct, err := rt.oauth.Finish(r.Context(), body.SessionID, cbValue)
 		if err != nil {
+			rt.logErrf("[ChatGPT] OAuth completion failed | Session = %s | Error = %v", strings.TrimSpace(body.SessionID), err)
 			writeAdminError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		saved, updated, err := rt.repo.UpsertAccount(r.Context(), acct)
 		if err != nil {
+			rt.logErrf("[ChatGPT] OAuth account save failed | Error = %v", err)
 			writeAdminError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		rt.logf("[ChatGPT] OAuth account connected | Account = %s | Updated = %v", accountDisplayLabel(saved), updated)
 		rt.notifySecretsChanged()
 		if cb.RefreshSecrets != nil {
 			cb.RefreshSecrets()
@@ -414,6 +457,7 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 		}
 		_ = decodeAdminBody(r, &body)
 		rt.oauth.Cancel(body.SessionID)
+		rt.logf("[ChatGPT] OAuth flow canceled | Session = %s", firstNonEmpty(strings.TrimSpace(body.SessionID), "-"))
 		writeGatewayJSON(w, http.StatusOK, map[string]any{"ok": true})
 	})
 
@@ -474,9 +518,11 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 		}
 		saved, err := rt.repo.SaveSource(r.Context(), src)
 		if err != nil {
+			rt.logErrf("[ChatGPT] Import source save failed | Name = %s | Error = %v", firstNonEmpty(src.Name, src.Kind), err)
 			writeAdminError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		rt.logf("[ChatGPT] Import source saved | Name = %s | Kind = %s", firstNonEmpty(saved.Name, saved.ID), saved.Kind)
 		rt.notifySecretsChanged()
 		if cb.RefreshSecrets != nil {
 			cb.RefreshSecrets()
@@ -485,13 +531,15 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 	})
 
 	mux.HandleFunc("DELETE /sources/{id}", func(w http.ResponseWriter, r *http.Request) {
-		if err := rt.repo.DeleteSource(r.Context(), r.PathValue("id")); errors.Is(err, ErrNotFound) {
+		id := r.PathValue("id")
+		if err := rt.repo.DeleteSource(r.Context(), id); errors.Is(err, ErrNotFound) {
 			writeAdminError(w, http.StatusNotFound, "source not found")
 			return
 		} else if err != nil {
 			writeAdminError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		rt.logf("[ChatGPT] Import source deleted | ID = %s", id)
 		rt.notifySecretsChanged()
 		if cb.RefreshSecrets != nil {
 			cb.RefreshSecrets()
@@ -533,7 +581,15 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			ProxyURL string `json:"proxy_url"`
 		}
 		_ = decodeAdminBody(r, &body)
-		writeGatewayJSON(w, http.StatusOK, rt.proxy.TestProxy(r.Context(), body.ProxyURL))
+		res := rt.proxy.TestProxy(r.Context(), body.ProxyURL)
+		okVal, _ := res["ok"].(bool)
+		redactedProxy := firstNonEmpty(security.RedactURL(NormalizeProxyURL(body.ProxyURL)), "(global)")
+		if okVal {
+			rt.logf("[ChatGPT] Proxy test passed | Proxy = %s | Status = %v", redactedProxy, res["status"])
+		} else {
+			rt.logWarnf("[ChatGPT] Proxy test failed | Proxy = %s | Error = %v", redactedProxy, res["error"])
+		}
+		writeGatewayJSON(w, http.StatusOK, res)
 	})
 
 	// Models catalog management (text-only)
@@ -573,6 +629,8 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			writeAdminError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		rt.logf("[ChatGPT] Model visibility updated | Default = %s | Exposed = %d | Excluded = %d",
+			updated.NewModelsDefault, len(updated.ExposeModels), len(updated.ExcludeModels))
 		writeGatewayJSON(w, http.StatusOK, map[string]any{
 			"models":             rt.AllModels(),
 			"new_models_default": updated.NewModelsDefault,
@@ -584,6 +642,7 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 	mux.HandleFunc("POST /models/refresh", func(w http.ResponseWriter, r *http.Request) {
 		count, err := rt.RefreshCatalog(r.Context())
 		if err != nil {
+			rt.logErrf("[ChatGPT] Catalog refresh failed | Error = %v", err)
 			writeAdminError(w, http.StatusBadGateway, err.Error())
 			return
 		}
@@ -688,6 +747,8 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			return
 		}
 		rt.proxy.ResetClients()
+		rt.logf("[ChatGPT] Settings updated | DefaultModel = %s | ClearanceMode = %s | Proxy = %s",
+			updated.DefaultModel, updated.ClearanceMode, firstNonEmpty(security.RedactURL(updated.ProxyURL), "none"))
 		rt.notifySecretsChanged()
 		if cb.RefreshSecrets != nil {
 			cb.RefreshSecrets()
@@ -704,9 +765,9 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 
 func settingsView(cfg PersistedConfig) map[string]any {
 	return map[string]any{
-		"default_model":           cfg.DefaultModel,
-		"thinking_effort":         cfg.ThinkingEffort,
-		"system_prompt":           cfg.SystemPrompt,
+		"default_model":   cfg.DefaultModel,
+		"thinking_effort": cfg.ThinkingEffort,
+		"system_prompt":   cfg.SystemPrompt,
 		"proxy_url": func() string {
 			if strings.TrimSpace(cfg.ProxyURL) == "" {
 				return ""

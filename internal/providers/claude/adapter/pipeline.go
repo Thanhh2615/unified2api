@@ -173,6 +173,55 @@ func extractRetryAfter(err error) time.Duration {
 	return 0
 }
 
+func resolveCompletionStatus(res service.CompletionResult, err error) int {
+	if res.StatusCode > 0 {
+		return res.StatusCode
+	}
+	if err == nil {
+		return http.StatusOK
+	}
+	var upstream *service.CompletionError
+	if errors.As(err, &upstream) && upstream != nil && upstream.StatusCode >= 400 {
+		return upstream.StatusCode
+	}
+	var rl *service.RateLimitError
+	if errors.As(err, &rl) && rl != nil {
+		return http.StatusTooManyRequests
+	}
+	return http.StatusBadGateway
+}
+
+func extractRawModelHint(raw json.RawMessage) string {
+	var hint struct {
+		Model string `json:"model"`
+	}
+	if len(raw) > 0 && json.Unmarshal(raw, &hint) == nil {
+		return strings.TrimSpace(hint.Model)
+	}
+	return ""
+}
+
+func logRejectedAPICall(endpoint, model string, raw json.RawMessage, errMsg string) {
+	resolvedModel := strings.TrimSpace(model)
+	if resolvedModel == "" {
+		resolvedModel = extractRawModelHint(raw)
+	}
+	sanitizedErr := utils.RedactMedia(errMsg).(string)
+	slog.Warn("[claude-gateway] rejected request", "endpoint", endpoint, "model", resolvedModel, "status", http.StatusBadRequest, "err", sanitizedErr)
+	log := repository.APILog{
+		Endpoint:   endpoint,
+		Model:      resolvedModel,
+		StatusCode: http.StatusBadRequest,
+		Error:      sanitizedErr,
+	}
+	if config.Get().DetailedAPILog && len(raw) > 0 {
+		if reqLog, logErr := utils.RequestLog(raw); logErr == nil {
+			log.Request = reqLog
+		}
+	}
+	repository.InsertAPILog(log)
+}
+
 func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, output string, res service.CompletionResult, err error, start time.Time, firstTokenMs int64) repository.TextUsage {
 	durationMs := time.Since(start).Milliseconds()
 	record := repository.UsageRecord{Account: res.Account, Model: model}
@@ -183,12 +232,12 @@ func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, o
 	record.Success = err == nil && res.Usage != nil && res.Usage.Success
 	record.DurationMs, record.FirstTokenMs = durationMs, firstTokenMs
 	if saveErr := repository.InsertUsage(record); saveErr != nil {
-		slog.Error("[用量统计] 保存调用用量失败", "account", res.Account, "err", saveErr)
+		slog.Error("[claude-usage] failed saving usage record", "account", res.Account, "err", saveErr)
 	}
 	outputTokens := record.OutputTokens + record.ThinkingTokens
 	log := repository.APILog{
 		Endpoint: endpoint, Model: model, Account: res.Account, Stream: stream,
-		Success: record.Success, StatusCode: res.StatusCode,
+		Success: record.Success, StatusCode: resolveCompletionStatus(res, err),
 		InputTokens: record.InputTokens, OutputTokens: record.OutputTokens, ThinkingTokens: &record.ThinkingTokens,
 		DurationMs: durationMs, FirstTokenMs: firstTokenMs,
 	}
@@ -198,7 +247,7 @@ func logCompletion(endpoint, model string, stream bool, prompt service.Prompt, o
 	if config.Get().DetailedAPILog {
 		request, logErr := utils.RequestLog(prompt.RawRequest)
 		if logErr != nil {
-			slog.Error("[调用日志] 请求脱敏失败", "err", logErr)
+			slog.Error("[claude-log] failed redacting request payload", "err", logErr)
 		}
 		log.Request, log.Response = request, utils.RedactMedia(output).(string)
 	}

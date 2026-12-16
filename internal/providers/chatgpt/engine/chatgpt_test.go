@@ -600,3 +600,157 @@ func TestRedactProxyAndMaskedGuardAndBatchAdmin(t *testing.T) {
 		t.Fatalf("expected 1 invalid account removed, got %+v", delBody)
 	}
 }
+
+func TestHasHiddenModelTagAndModernFallbackCatalog(t *testing.T) {
+	if !hasHiddenModelTag(map[string]any{"slug": "alpha-x", "tags": []any{"hidden", "history_off_approved"}}) {
+		t.Fatalf("expected hidden-tagged model to be filtered out")
+	}
+	if hasHiddenModelTag(map[string]any{"slug": "gpt-6-2", "tags": []any{"default"}}) {
+		t.Fatalf("did not expect public model to be filtered out")
+	}
+	fallback := StaticFallbackModels()
+	seen := map[string]bool{}
+	for _, m := range fallback {
+		seen[strings.ToLower(m.ID)] = true
+	}
+	for _, want := range []string{"gpt-6-2", "gpt-6", "gpt-5-6", "gpt-5", "gpt-4o"} {
+		if !seen[want] {
+			t.Fatalf("expected %q in StaticFallbackModels(), got %d entries", want, len(fallback))
+		}
+	}
+}
+
+func TestRefreshCatalogReplacesStaticFallbackAndSupportsPlanFailover(t *testing.T) {
+	firstAcctFailed := false
+	mockTLS := mockFHTTPDoer{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+		switch req.URL.Path {
+		case "/":
+			return fhttpTextResp(200, "text/html", `<html data-build="build-123"><script src="https://chatgpt.com/backend-api/sentinel/sdk.js"></script></html>`), nil
+		case "/backend-api/models":
+			if !firstAcctFailed {
+				firstAcctFailed = true
+				return fhttpJSONResp(401, map[string]any{"detail": "token expired"}), nil
+			}
+			return fhttpJSONResp(200, map[string]any{
+				"models": []map[string]any{
+					{"slug": "gpt-6-2", "title": "GPT-6.2", "max_tokens": 262144},
+					{"slug": "gpt-6.3-astra-wm", "title": "GPT-6.3 Astra", "max_tokens": 262144},
+				},
+			}), nil
+		default:
+			return fhttpTextResp(404, "text/plain", "not found"), nil
+		}
+	}}
+
+	rt, err := NewRuntime(RuntimeOptions{
+		DataDir:       t.TempDir(),
+		InitialConfig: DefaultPersistedConfig(),
+		TLSClient:     mockTLS,
+		IsEnabled:     func() bool { return true },
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime failed: %v", err)
+	}
+	defer func() { _ = rt.Shutdown(context.Background()) }()
+
+	exp := time.Now().Add(48 * time.Hour).Unix()
+	for _, spec := range []struct {
+		email, uid, aid string
+	}{
+		{"bad@example.com", "u1", "acc1"},
+		{"good@example.com", "u2", "acc2"},
+	} {
+		acct := Account{AccessToken: makeTestJWT(spec.email, "plus", spec.uid, spec.aid, exp)}
+		_ = ApplyTokenClaims(&acct)
+		if _, _, err := rt.Repo().UpsertAccount(context.Background(), acct); err != nil {
+			t.Fatalf("UpsertAccount(%s): %v", spec.email, err)
+		}
+	}
+
+	count, err := rt.RefreshCatalog(context.Background())
+	if err != nil {
+		t.Fatalf("RefreshCatalog should fail over to second plus account, got err=%v", err)
+	}
+	if count != 2 {
+		t.Fatalf("RefreshCatalog count = %d, want 2 live models (without stale StaticFallbackModels)", count)
+	}
+	models := rt.Models(AccountScope{})
+	ids := make(map[string]bool, len(models))
+	for _, m := range models {
+		ids[m.ID] = true
+	}
+	for _, stale := range []string{"gpt-4o", "gpt-4o-mini", "gpt-5", "o3", "o4-mini", "auto"} {
+		if ids[stale] {
+			t.Fatalf("retired static fallback model %q must not remain after live catalog refresh; got=%v", stale, ids)
+		}
+	}
+	if !ids["gpt-6-2"] || !ids["gpt-6.3-astra-wm"] {
+		t.Fatalf("expected live models gpt-6-2 and gpt-6.3-astra-wm, got=%v", ids)
+	}
+}
+
+func TestEnsureCatalogLoadedAndHandleModels(t *testing.T) {
+	calls := 0
+	mockTLS := mockFHTTPDoer{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+		switch req.URL.Path {
+		case "/":
+			return fhttpTextResp(200, "text/html", `<html data-build="build-123"><script src="https://chatgpt.com/backend-api/sentinel/sdk.js"></script></html>`), nil
+		case "/backend-api/models":
+			calls++
+			return fhttpJSONResp(200, map[string]any{
+				"models": []map[string]any{
+					{"slug": "gpt-6.3-astra-wm", "title": "GPT-6.3 Astra", "max_tokens": 262144},
+				},
+			}), nil
+		default:
+			return fhttpTextResp(404, "text/plain", "not found"), nil
+		}
+	}}
+
+	rt, err := NewRuntime(RuntimeOptions{
+		DataDir:       t.TempDir(),
+		InitialConfig: DefaultPersistedConfig(),
+		TLSClient:     mockTLS,
+		IsEnabled:     func() bool { return true },
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime failed: %v", err)
+	}
+	defer func() { _ = rt.Shutdown(context.Background()) }()
+
+	exp := time.Now().Add(48 * time.Hour).Unix()
+	acct := Account{AccessToken: makeTestJWT("live@example.com", "plus", "u1", "acc1", exp)}
+	_ = ApplyTokenClaims(&acct)
+	if _, _, err := rt.Repo().UpsertAccount(context.Background(), acct); err != nil {
+		t.Fatalf("UpsertAccount: %v", err)
+	}
+
+	// Even with a canceled request context, EnsureCatalogLoaded detaches and populates live catalog once.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/v1/models", nil).WithContext(canceledCtx)
+	rt.HandleModels(rec, req, AccountScope{})
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HandleModels status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Data []struct {
+			ID            string   `json:"id"`
+			Name          string   `json:"name"`
+			ContextWindow int      `json:"context_window"`
+			Plans         []string `json:"plans"`
+		} `json:"data"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode HandleModels response: %v", err)
+	}
+	if len(payload.Data) != 1 || payload.Data[0].ID != "gpt-6.3-astra-wm" || payload.Data[0].ContextWindow != 262144 {
+		t.Fatalf("expected only live model gpt-6.3-astra-wm with context_window=262144, got %+v", payload.Data)
+	}
+	// Second call must reuse cached live catalog (no extra upstream fetch).
+	rt.EnsureCatalogLoaded(context.Background())
+	if calls != 1 {
+		t.Fatalf("expected EnsureCatalogLoaded to fetch upstream once, got %d", calls)
+	}
+}

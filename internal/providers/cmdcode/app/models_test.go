@@ -101,9 +101,9 @@ func TestRefreshCatalogWorksWhenOnlyAccountQuotaExceededAndReportsErrors(t *test
 	rt, err := NewRuntime(RuntimeOptions{
 		DataDir: t.TempDir(),
 		InitialConfig: PersistedConfig{
-			BaseURL:           srv.URL,
-			NewModelsDefault:  NewModelsExpose,
-			Accounts:          []AccountConfig{{Name: "acct-exceeded", APIKey: "cc-key-1", Enabled: boolPtr(true)}},
+			BaseURL:          srv.URL,
+			NewModelsDefault: NewModelsExpose,
+			Accounts:         []AccountConfig{{Name: "acct-exceeded", APIKey: "cc-key-1", Enabled: boolPtr(true)}},
 		},
 	})
 	if err != nil {
@@ -136,5 +136,25 @@ func TestRefreshCatalogWorksWhenOnlyAccountQuotaExceededAndReportsErrors(t *test
 	rt.AdminHandler(AdminCallbacks{}).ServeHTTP(rec, req)
 	if rec.Code == http.StatusOK {
 		t.Fatalf("expected non-200 status when catalog refresh fails on empty catalog, got %d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestModelInfoFromProviderDropsImpossibleMaxOutputTokens(t *testing.T) {
+	impossible := modelInfoFromProvider(CCProviderModel{
+		ID:              "stealth/glyph-cluster:free",
+		ContextLength:   256000,
+		MaxOutputTokens: 256000,
+	})
+	if impossible.MaxOutputTokens != 0 {
+		t.Fatalf("stealth/glyph-cluster:free MaxOutputTokens = %d, want 0 when >= ContextWindow (256000)", impossible.MaxOutputTokens)
+	}
+
+	valid := modelInfoFromProvider(CCProviderModel{
+		ID:              "deepseek/deepseek-v4.1-flash",
+		ContextLength:   256000,
+		MaxOutputTokens: 64000,
+	})
+	if valid.MaxOutputTokens != 64000 {
+		t.Fatalf("valid MaxOutputTokens = %d, want 64000", valid.MaxOutputTokens)
 	}
 }

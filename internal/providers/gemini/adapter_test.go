@@ -102,7 +102,7 @@ func TestProviderIdentityAndUpstreamRepoMetadata(t *testing.T) {
 	if repo.EmbeddedVersion != engine.Version {
 		t.Fatalf("EmbeddedVersion = %q, want %q", repo.EmbeddedVersion, engine.Version)
 	}
-	if repo.EmbeddedCommit != "579d5d666378bcf4bf2747de8889b91d8995b698" {
+	if repo.EmbeddedCommit != "325faba1732658d86664843c525b43b1d0677639" {
 		t.Fatalf("EmbeddedCommit = %q, want pinned upstream commit", repo.EmbeddedCommit)
 	}
 

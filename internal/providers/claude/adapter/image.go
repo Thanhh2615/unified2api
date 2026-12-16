@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"unified2api/internal/providers/claude/config"
+	"unified2api/internal/providers/claude/service"
 )
 
 const maxImageBytes = 20 << 20
@@ -48,13 +49,13 @@ func imageBytes(source string) ([]byte, error) {
 	if strings.HasPrefix(lower, "data:") {
 		header, payload, ok := strings.Cut(source, ",")
 		if !ok || !strings.Contains(strings.ToLower(header), ";base64") {
-			return nil, fmt.Errorf("图片 Data URI 格式错误")
+			return nil, fmt.Errorf("invalid image data URI format")
 		}
 		source = payload
 	}
 	raw, err := decodeImageBase64(source)
 	if err != nil {
-		return nil, fmt.Errorf("图片 Base64 无效: %w", err)
+		return nil, fmt.Errorf("invalid image base64: %w", err)
 	}
 	return validateImage(raw)
 }
@@ -65,31 +66,40 @@ func downloadImage(source string) ([]byte, error) {
 		return nil, err
 	}
 	transport := http.DefaultTransport.(*http.Transport).Clone()
-	if proxyURL := config.Get().Proxy; proxyURL != "" {
+	if proxyURL := service.NormalizeProxyURL(config.Get().Proxy); proxyURL != "" {
 		proxy, err := url.Parse(proxyURL)
 		if err != nil {
 			return nil, err
 		}
+		switch strings.ToLower(proxy.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			return nil, fmt.Errorf("unsupported proxy scheme %q", proxy.Scheme)
+		}
+		if proxy.Hostname() == "" {
+			return nil, fmt.Errorf("proxy URL missing host")
+		}
+		transport.ForceAttemptHTTP2 = false
 		transport.Proxy = http.ProxyURL(proxy)
 	}
 	client := &http.Client{Transport: transport, Timeout: 30 * time.Second, CheckRedirect: func(req *http.Request, via []*http.Request) error {
 		if len(via) >= 5 {
-			return fmt.Errorf("图片重定向次数过多")
+			return fmt.Errorf("too many image redirects")
 		}
 		_, err := publicImageURL(req.URL.String())
 		return err
 	}}
 	resp, err := client.Get(target.String())
 	if err != nil {
-		return nil, fmt.Errorf("下载图片失败: %w", err)
+		return nil, fmt.Errorf("failed downloading image: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("下载图片 HTTP %d", resp.StatusCode)
+		return nil, fmt.Errorf("image download returned HTTP %d", resp.StatusCode)
 	}
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxImageBytes+1))
 	if err != nil {
-		return nil, fmt.Errorf("读取图片失败: %w", err)
+		return nil, fmt.Errorf("failed reading image response: %w", err)
 	}
 	return validateImage(raw)
 }
@@ -97,19 +107,19 @@ func downloadImage(source string) ([]byte, error) {
 func publicImageURL(raw string) (*url.URL, error) {
 	target, err := url.Parse(raw)
 	if err != nil {
-		return nil, fmt.Errorf("图片 URL 无效")
+		return nil, fmt.Errorf("invalid image URL")
 	}
 	target.Scheme = strings.ToLower(target.Scheme)
 	if (target.Scheme != "http" && target.Scheme != "https") || target.Hostname() == "" || target.User != nil {
-		return nil, fmt.Errorf("图片 URL 无效")
+		return nil, fmt.Errorf("invalid image URL")
 	}
 	ips, err := net.LookupIP(target.Hostname())
 	if err != nil {
-		return nil, fmt.Errorf("解析图片域名失败: %w", err)
+		return nil, fmt.Errorf("failed resolving image hostname: %w", err)
 	}
 	for _, ip := range ips {
 		if !ip.IsGlobalUnicast() || ip.IsPrivate() {
-			return nil, fmt.Errorf("图片 URL 不允许访问内网地址")
+			return nil, fmt.Errorf("private or non-public image URLs are not allowed")
 		}
 	}
 	return target, nil
@@ -121,15 +131,15 @@ func decodeImageBase64(value string) ([]byte, error) {
 			return raw, nil
 		}
 	}
-	return nil, fmt.Errorf("无效 Base64")
+	return nil, fmt.Errorf("invalid base64 payload")
 }
 
 func validateImage(raw []byte) ([]byte, error) {
 	if len(raw) == 0 || len(raw) > maxImageBytes {
-		return nil, fmt.Errorf("图片大小必须在 1 字节到 %d MB 之间", maxImageBytes>>20)
+		return nil, fmt.Errorf("image size must be between 1 byte and %d MB", maxImageBytes>>20)
 	}
 	if _, ok := map[string]bool{"image/jpeg": true, "image/png": true, "image/webp": true, "image/gif": true}[http.DetectContentType(raw)]; !ok {
-		return nil, fmt.Errorf("不支持的图片格式")
+		return nil, fmt.Errorf("unsupported image format")
 	}
 	return raw, nil
 }

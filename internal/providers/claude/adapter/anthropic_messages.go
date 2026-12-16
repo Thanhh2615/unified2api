@@ -35,11 +35,15 @@ func AnthropicMessages(c *gin.Context) {
 	var req anthropicRequest
 	raw, err := bindRequest(c, &req)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "invalid request body: "+err.Error())
+		msg := "invalid request body: " + err.Error()
+		logRejectedAPICall("messages", req.Model, raw, msg)
+		apiError(c, http.StatusBadRequest, msg)
 		return
 	}
 	if len(req.Messages) == 0 {
-		apiError(c, http.StatusBadRequest, "messages must not be empty")
+		msg := "messages must not be empty"
+		logRejectedAPICall("messages", modelOrDefault(req.Model), raw, msg)
+		apiError(c, http.StatusBadRequest, msg)
 		return
 	}
 	model := modelOrDefault(req.Model)
@@ -62,7 +66,9 @@ func AnthropicMessages(c *gin.Context) {
 
 	prompt, err := buildPrompt(msgs, images, tools, true, req.ToolChoice)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "image processing failed: "+err.Error())
+		msg := "image processing failed: " + err.Error()
+		logRejectedAPICall("messages", model, raw, msg)
+		apiError(c, http.StatusBadRequest, msg)
 		return
 	}
 	prompt.ForceInline = true

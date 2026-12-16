@@ -46,10 +46,12 @@ type Runtime struct {
 	cfgMu sync.RWMutex
 	cfg   PersistedConfig
 
-	catMu            sync.RWMutex
-	catalog          []ModelInfo
-	planMap          map[string]map[string]bool
-	catalogUpdatedAt *time.Time
+	catInitMu         sync.Mutex
+	catMu             sync.RWMutex
+	catalog           []ModelInfo
+	planMap           map[string]map[string]bool
+	catalogUpdatedAt  *time.Time
+	catalogRetryAfter time.Time
 
 	bgMu      sync.Mutex
 	bgStarted bool
@@ -133,8 +135,16 @@ func (rt *Runtime) logf(format string, args ...any) {
 	rt.logs.Add("info", fmt.Sprintf(format, args...))
 }
 
+func (rt *Runtime) logWarnf(format string, args ...any) {
+	rt.logs.Add("warn", fmt.Sprintf(format, args...))
+}
+
 func (rt *Runtime) logErrf(format string, args ...any) {
 	rt.logs.Add("error", fmt.Sprintf(format, args...))
+}
+
+func accountDisplayLabel(acct Account) string {
+	return firstNonEmpty(strings.TrimSpace(acct.Email), strings.TrimSpace(acct.Name), strings.TrimSpace(acct.ID), "unknown")
 }
 
 func (rt *Runtime) EnsureStarted() {
@@ -151,6 +161,12 @@ func (rt *Runtime) EnsureStarted() {
 	rt.bgMu.Unlock()
 
 	go rt.backgroundLoop(ctx)
+	rt.runBackgroundTask(20*time.Second, func(bgCtx context.Context) {
+		if !rt.IsEnabled() {
+			return
+		}
+		_, _ = rt.RefreshCatalog(bgCtx)
+	})
 }
 
 func (rt *Runtime) runBackgroundTask(timeout time.Duration, fn func(context.Context)) {
@@ -206,6 +222,7 @@ func (rt *Runtime) backgroundLoop(ctx context.Context) {
 				rt.logf("[ChatGPT] Auto-refresh sweep completed | Checked = %d, Refreshed = %d, Failed = %d, Removed = %d",
 					summary.Checked, summary.Refreshed, summary.Failed, summary.Removed)
 			}
+			_, _ = rt.RefreshCatalog(ctx)
 		}
 	}
 }
@@ -266,9 +283,19 @@ func (rt *Runtime) AccountLabels(ctx context.Context) map[string]string {
 }
 
 func (rt *Runtime) BindAccountsProxyBatch(ctx context.Context, updates map[string]string) error {
-	if err := rt.repo.BindAccountsProxyBatch(ctx, updates); err != nil {
+	normalized := make(map[string]string, len(updates))
+	for id, raw := range updates {
+		norm, _, err := validateAndNormalizeProxyURL(raw)
+		if err != nil {
+			return err
+		}
+		normalized[id] = norm
+	}
+	if err := rt.repo.BindAccountsProxyBatch(ctx, normalized); err != nil {
+		rt.logErrf("[ChatGPT] Failed to bind account proxies | Error = %v", err)
 		return err
 	}
+	rt.logf("[ChatGPT] Updated account proxy bindings | Count = %d", len(normalized))
 	rt.notifySecretsChanged()
 	return nil
 }
@@ -376,13 +403,57 @@ func (rt *Runtime) CatalogUpdatedAt() *time.Time {
 	return &t
 }
 
-// RefreshCatalog queries /backend-api/models for one active account per plan and merges text-only models.
+// EnsureCatalogLoaded performs a singleflight initial live catalog refresh before
+// serving /v1/models when active accounts exist and no live refresh has completed yet.
+// Caller cancellation is detached so one aborted client request never poisons catalog init,
+// and transient upstream failures use a short retry cooldown instead of latching forever.
+func (rt *Runtime) EnsureCatalogLoaded(ctx context.Context) {
+	rt.catMu.RLock()
+	ready := rt.catalogUpdatedAt != nil || time.Now().Before(rt.catalogRetryAfter)
+	rt.catMu.RUnlock()
+	if ready {
+		return
+	}
+	rt.catInitMu.Lock()
+	defer rt.catInitMu.Unlock()
+	rt.catMu.RLock()
+	ready = rt.catalogUpdatedAt != nil || time.Now().Before(rt.catalogRetryAfter)
+	rt.catMu.RUnlock()
+	if ready {
+		return
+	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	refreshCtx, cancel := context.WithTimeout(baseCtx, 8*time.Second)
+	defer cancel()
+	accts, err := rt.repo.ListAccounts(refreshCtx)
+	if err != nil {
+		return
+	}
+	hasActive := false
+	for _, a := range accts {
+		if a.Enabled && a.Status != StatusDisabled && a.Status != StatusError {
+			hasActive = true
+			break
+		}
+	}
+	if !hasActive {
+		return
+	}
+	_, _ = rt.RefreshCatalog(refreshCtx)
+}
+
+// RefreshCatalog queries /backend-api/models across active accounts per plan (with per-plan
+// failover) and replaces the catalog with live text-only models once discovery succeeds.
 func (rt *Runtime) RefreshCatalog(ctx context.Context) (int, error) {
 	accts, err := rt.repo.ListAccounts(ctx)
 	if err != nil {
 		return 0, err
 	}
-	byPlan := map[string]Account{}
+	byPlan := map[string][]Account{}
+	planOrder := make([]string, 0, 4)
 	for _, a := range accts {
 		if !a.Enabled || a.Status == StatusDisabled || a.Status == StatusError {
 			continue
@@ -392,8 +463,9 @@ func (rt *Runtime) RefreshCatalog(ctx context.Context) (int, error) {
 			plan = "free"
 		}
 		if _, exists := byPlan[plan]; !exists {
-			byPlan[plan] = a
+			planOrder = append(planOrder, plan)
 		}
+		byPlan[plan] = append(byPlan[plan], a)
 	}
 	if len(byPlan) == 0 {
 		return 0, errors.New("no active ChatGPT account available to query upstream models")
@@ -402,60 +474,87 @@ func (rt *Runtime) RefreshCatalog(ctx context.Context) (int, error) {
 	cfg := rt.ConfigSnapshot()
 	merged := map[string]ModelInfo{}
 	planMap := map[string]map[string]bool{}
-	for _, m := range StaticFallbackModels() {
-		merged[strings.ToLower(m.ID)] = m
-	}
 
 	var firstErr error
-	discovered := 0
-	for plan, acct := range byPlan {
-		client := NewBackendClient(acct, cfg.ThinkingEffort, rt.proxy, rt.boot)
-		rawModels, merr := client.ListModels(ctx)
-		if merr != nil {
+	liveCount := 0
+	for _, plan := range planOrder {
+		if ctx.Err() != nil {
 			if firstErr == nil {
-				firstErr = merr
+				firstErr = ctx.Err()
 			}
-			rt.logErrf("[ChatGPT] Catalog refresh failed for plan %s (%s): %v", plan, acct.Email, merr)
-			continue
+			break
 		}
-		for _, item := range rawModels {
-			slug := firstNonEmpty(strField(item, "slug"), strField(item, "id"))
-			if slug == "" || isDisallowedMediaModel(slug) {
+		candidates := byPlan[plan]
+		var planErr error
+		planSucceeded := false
+		for _, acct := range candidates {
+			if ctx.Err() != nil {
+				planErr = ctx.Err()
+				break
+			}
+			client := NewBackendClient(acct, cfg.ThinkingEffort, rt.proxy, rt.boot)
+			rawModels, merr := client.ListModels(ctx)
+			if merr != nil {
+				planErr = merr
+				rt.logErrf("[ChatGPT] Catalog refresh failed for plan %s (%s): %v", plan, acct.Email, merr)
 				continue
 			}
-			key := strings.ToLower(slug)
-			title := firstNonEmpty(strField(item, "title"), strField(item, "name"), slug)
-			category := firstNonEmpty(strField(item, "category"), "chat")
-			maxTok := 0
-			if v, ok := item["max_tokens"].(float64); ok && v > 0 {
-				maxTok = int(v)
-			}
-			if planMap[key] == nil {
-				planMap[key] = map[string]bool{}
-			}
-			planMap[key][plan] = true
-			existing, exists := merged[key]
-			if !exists {
-				discovered++
-				existing = ModelInfo{
-					ID:            slug,
-					Name:          title,
-					Category:      category,
-					ContextWindow: maxTok,
+			addedForAccount := 0
+			for _, item := range rawModels {
+				slug := firstNonEmpty(strField(item, "slug"), strField(item, "id"))
+				if slug == "" || isDisallowedMediaModel(slug) || hasHiddenModelTag(item) {
+					continue
 				}
-			} else {
-				if title != "" {
-					existing.Name = title
+				addedForAccount++
+				key := strings.ToLower(slug)
+				title := firstNonEmpty(strField(item, "title"), strField(item, "name"), slug)
+				category := firstNonEmpty(strField(item, "category"), "chat")
+				maxTok := 0
+				if v, ok := item["max_tokens"].(float64); ok && v > 0 {
+					maxTok = int(v)
 				}
-				if maxTok > existing.ContextWindow {
-					existing.ContextWindow = maxTok
+				if planMap[key] == nil {
+					planMap[key] = map[string]bool{}
 				}
+				planMap[key][plan] = true
+				existing, exists := merged[key]
+				if !exists {
+					existing = ModelInfo{
+						ID:            slug,
+						Name:          title,
+						Category:      category,
+						ContextWindow: maxTok,
+					}
+				} else {
+					if title != "" {
+						existing.Name = title
+					}
+					if maxTok > existing.ContextWindow {
+						existing.ContextWindow = maxTok
+					}
+				}
+				merged[key] = existing
 			}
-			merged[key] = existing
+			if addedForAccount > 0 {
+				liveCount += addedForAccount
+				planSucceeded = true
+				break
+			}
+		}
+		if !planSucceeded && planErr != nil && firstErr == nil {
+			firstErr = planErr
 		}
 	}
 
-	if discovered == 0 && firstErr != nil {
+	if liveCount == 0 {
+		if firstErr == nil {
+			firstErr = errors.New("upstream ChatGPT models catalog returned no usable text models")
+		}
+		if !errors.Is(firstErr, context.Canceled) {
+			rt.catMu.Lock()
+			rt.catalogRetryAfter = time.Now().Add(30 * time.Second)
+			rt.catMu.Unlock()
+		}
 		return 0, firstErr
 	}
 
@@ -478,6 +577,7 @@ func (rt *Runtime) RefreshCatalog(ctx context.Context) (int, error) {
 	rt.catalog = list
 	rt.planMap = planMap
 	rt.catalogUpdatedAt = &now
+	rt.catalogRetryAfter = time.Time{}
 	rt.catMu.Unlock()
 
 	rt.logf("[ChatGPT] Catalog refreshed | Models = %d", len(list))
@@ -500,6 +600,11 @@ func (rt *Runtime) TestAccount(ctx context.Context, id string) (string, error) {
 			status = StatusRateLimited
 		}
 		rt.repo.RecordFailure(ctx, acct.ID, status, err.Error())
+		if status == StatusRateLimited {
+			rt.logWarnf("[ChatGPT] Account probe rate-limited | Account = %s | Error = %v", accountDisplayLabel(acct), err)
+		} else {
+			rt.logErrf("[ChatGPT] Account probe failed | Account = %s | Error = %v", accountDisplayLabel(acct), err)
+		}
 		return "", err
 	}
 	_, _ = rt.repo.UpdateAccountFields(ctx, acct.ID, map[string]any{
@@ -507,7 +612,9 @@ func (rt *Runtime) TestAccount(ctx context.Context, id string) (string, error) {
 		"fail_count": 0,
 		"last_error": "",
 	})
-	return firstNonEmpty(email, acct.Email), nil
+	resolvedEmail := firstNonEmpty(email, acct.Email)
+	rt.logf("[ChatGPT] Account probe passed | Account = %s", firstNonEmpty(resolvedEmail, accountDisplayLabel(acct)))
+	return resolvedEmail, nil
 }
 
 func (rt *Runtime) RefreshAccount(ctx context.Context, id string, force bool) (Account, bool, error) {
@@ -521,6 +628,7 @@ func (rt *Runtime) RefreshAccount(ctx context.Context, id string, force bool) (A
 	refreshed, changed, err := rt.oauth.RefreshAccountToken(ctx, acct, force)
 	if err != nil {
 		rt.repo.RecordFailure(ctx, acct.ID, StatusError, err.Error())
+		rt.logErrf("[ChatGPT] Token refresh failed | Account = %s | Error = %v", accountDisplayLabel(acct), err)
 		return acct, false, err
 	}
 	if !changed {
@@ -540,8 +648,10 @@ func (rt *Runtime) RefreshAccount(ctx context.Context, id string, force bool) (A
 		"last_refresh_at": refreshed.LastRefreshAt,
 	})
 	if uerr != nil {
+		rt.logErrf("[ChatGPT] Token persistence failed | Account = %s | Error = %v", accountDisplayLabel(acct), uerr)
 		return refreshed, true, uerr
 	}
+	rt.logf("[ChatGPT] Token refreshed | Account = %s | Plan = %s", accountDisplayLabel(updated), firstNonEmpty(updated.Plan, "unknown"))
 	rt.notifySecretsChanged()
 	return updated, true, nil
 }
@@ -582,6 +692,7 @@ func (rt *Runtime) RefreshAllAccounts(ctx context.Context, force bool) RefreshSu
 func (rt *Runtime) TestAllAccounts(ctx context.Context) map[string]any {
 	accts, err := rt.repo.ListAccounts(ctx)
 	if err != nil {
+		rt.logErrf("[ChatGPT] Account probe sweep failed | Error = %v", err)
 		return map[string]any{
 			"total":   0,
 			"healthy": 0,
@@ -615,6 +726,11 @@ func (rt *Runtime) TestAllAccounts(ctx context.Context) map[string]any {
 			"ok":    true,
 		})
 	}
+	if failed > 0 {
+		rt.logWarnf("[ChatGPT] Account probe sweep completed | Total = %d | Healthy = %d | Failed = %d", total, healthy, failed)
+	} else {
+		rt.logf("[ChatGPT] Account probe sweep completed | Total = %d | Healthy = %d | Failed = %d", total, healthy, failed)
+	}
 	return map[string]any{
 		"total":   total,
 		"healthy": healthy,
@@ -627,6 +743,7 @@ func (rt *Runtime) TestAllAccounts(ctx context.Context) map[string]any {
 func (rt *Runtime) DeleteInvalidAccounts(ctx context.Context) (int, error) {
 	accts, err := rt.repo.ListAccounts(ctx)
 	if err != nil {
+		rt.logErrf("[ChatGPT] Failed to delete invalid accounts | Error = %v", err)
 		return 0, err
 	}
 	removed := 0
@@ -641,5 +758,28 @@ func (rt *Runtime) DeleteInvalidAccounts(ctx context.Context) (int, error) {
 	if removed > 0 {
 		rt.notifySecretsChanged()
 	}
+	rt.logf("[ChatGPT] Deleted invalid accounts | Removed = %d", removed)
 	return removed, nil
+}
+
+func (rt *Runtime) triggerCatalogRefreshAsync() {
+	if !rt.IsEnabled() {
+		return
+	}
+	rt.runBackgroundTask(20*time.Second, func(bgCtx context.Context) {
+		_, _ = rt.RefreshCatalog(bgCtx)
+	})
+}
+
+func hasHiddenModelTag(item map[string]any) bool {
+	rawTags, ok := item["tags"].([]any)
+	if !ok {
+		return false
+	}
+	for _, t := range rawTags {
+		if s, ok := t.(string); ok && strings.EqualFold(strings.TrimSpace(s), "hidden") {
+			return true
+		}
+	}
+	return false
 }

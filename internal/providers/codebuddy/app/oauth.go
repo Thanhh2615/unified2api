@@ -15,16 +15,56 @@ import (
 )
 
 const (
-	oauthAuthStatePath = "/v2/plugin/auth/state"
-	oauthAuthTokenPath = "/v2/plugin/auth/token"
-	oauthTokenRefresh  = "/v2/plugin/auth/token/refresh"
-	oauthLoginAccount  = "/v2/plugin/login/account"
-	oauthPendingCode   = 11217
-	oauthSessionTTL    = 30 * time.Minute
-	refreshLeadSeconds = 300
+	oauthAuthStatePath      = "/v2/plugin/auth/state"
+	oauthAuthTokenPath      = "/v2/plugin/auth/token"
+	oauthTokenRefresh       = "/v2/plugin/auth/token/refresh"
+	oauthLoginAccount       = "/v2/plugin/login/account"
+	oauthPendingCode        = 11217
+	oauthAccountPendingCode = 12151
+	oauthSessionTTL         = 30 * time.Minute
+	oauthPollWorkTimeout    = 25 * time.Second
+	refreshLeadSeconds      = 300
 )
 
 var errRefreshTokenRevoked = errors.New("refresh token revoked")
+
+type transientOAuthPollError struct {
+	err error
+}
+
+func (e *transientOAuthPollError) Error() string {
+	return e.err.Error()
+}
+
+func (e *transientOAuthPollError) Unwrap() error {
+	return e.err
+}
+
+// IsTransientOAuthPollError reports whether a poll failure is temporary and safe to retry.
+func IsTransientOAuthPollError(err error) bool {
+	var target *transientOAuthPollError
+	return errors.As(err, &target)
+}
+
+func isOAuthPendingCode(code int) bool {
+	return code == oauthPendingCode || code == oauthAccountPendingCode
+}
+
+// sanitizeOAuthURLTransportError strips query parameters from *url.Error values so
+// the one-time auth state token never leaks into logs or admin error payloads.
+func sanitizeOAuthURLTransportError(err error) error {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		if urlErr.Timeout() {
+			return fmt.Errorf("%s: timeout", urlErr.Op)
+		}
+		if urlErr.Temporary() {
+			return fmt.Errorf("%s: temporary failure", urlErr.Op)
+		}
+		return fmt.Errorf("%s failed: %w", urlErr.Op, urlErr.Err)
+	}
+	return err
+}
 
 // OAuthSession tracks an active CLI browser login attempt.
 type OAuthSession struct {
@@ -49,8 +89,18 @@ type OAuthManager struct {
 	mu       sync.Mutex
 	sessions map[string]*OAuthSession
 
+	pollMu       sync.Mutex
+	inflightPoll map[string]*pollCall
+
 	refreshMu       sync.Mutex
 	inflightRefresh map[refreshKey]*refreshCall
+}
+
+type pollCall struct {
+	done chan struct{}
+	sess *OAuthSession
+	acct *Account
+	err  error
 }
 
 func (m *OAuthManager) SetHTTPClient(client *http.Client) {
@@ -112,6 +162,7 @@ func NewOAuthManager(client *http.Client) *OAuthManager {
 	return &OAuthManager{
 		client:          client,
 		sessions:        make(map[string]*OAuthSession),
+		inflightPoll:    make(map[string]*pollCall),
 		inflightRefresh: make(map[refreshKey]*refreshCall),
 	}
 }
@@ -178,92 +229,271 @@ func (m *OAuthManager) StartLogin(ctx context.Context, region string) (*OAuthSes
 // Returns (session, accountOrNil, error). When authorization is still pending,
 // returns (session{Status:"pending"}, nil, nil).
 func (m *OAuthManager) PollLogin(ctx context.Context, state string) (*OAuthSession, *Account, error) {
+	return m.pollLogin(ctx, state, nil)
+}
+
+// PollLoginWithCommit serializes polling per state and commits the resolved account
+// before marking the session completed, preventing one-time token consumption races.
+func (m *OAuthManager) PollLoginWithCommit(
+	ctx context.Context,
+	state string,
+	commit func(Account) (Account, error),
+) (*OAuthSession, error) {
+	sess, _, err := m.pollLogin(ctx, state, commit)
+	return sess, err
+}
+
+func cloneOAuthSession(s *OAuthSession) *OAuthSession {
+	if s == nil {
+		return nil
+	}
+	cp := *s
+	return &cp
+}
+
+func cloneAccount(a *Account) *Account {
+	if a == nil {
+		return nil
+	}
+	cp := *a
+	return &cp
+}
+
+func (m *OAuthManager) pollLogin(
+	ctx context.Context,
+	state string,
+	commit func(Account) (Account, error),
+) (*OAuthSession, *Account, error) {
 	state = strings.TrimSpace(state)
 	if state == "" {
 		return nil, nil, errors.New("auth_state is required")
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, nil, &transientOAuthPollError{err: err}
+	}
 
+	m.pollMu.Lock()
+	if m.inflightPoll == nil {
+		m.inflightPoll = make(map[string]*pollCall)
+	}
+	if existing, ok := m.inflightPoll[state]; ok {
+		m.pollMu.Unlock()
+		select {
+		case <-existing.done:
+			return cloneOAuthSession(existing.sess), cloneAccount(existing.acct), existing.err
+		case <-ctx.Done():
+			return nil, nil, &transientOAuthPollError{err: ctx.Err()}
+		}
+	}
+	call := &pollCall{done: make(chan struct{})}
+	m.inflightPoll[state] = call
+	m.pollMu.Unlock()
+
+	// Detach from caller cancellation so an in-flight upstream token exchange + commit
+	// cannot be aborted mid-flight after CodeBuddy consumes the one-time auth state.
+	workCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), oauthPollWorkTimeout)
+	defer cancel()
+
+	defer func() {
+		m.pollMu.Lock()
+		delete(m.inflightPoll, state)
+		m.pollMu.Unlock()
+		if r := recover(); r != nil {
+			call.sess = nil
+			call.acct = nil
+			call.err = fmt.Errorf("oauth poll panic: %v", r)
+		}
+		close(call.done)
+	}()
+
+	sess, acct, err := m.doPollLogin(workCtx, state, commit)
+	call.sess = cloneOAuthSession(sess)
+	call.acct = cloneAccount(acct)
+	call.err = err
+
+	return cloneOAuthSession(call.sess), cloneAccount(call.acct), call.err
+}
+
+func (m *OAuthManager) doPollLogin(
+	ctx context.Context,
+	state string,
+	commit func(Account) (Account, error),
+) (*OAuthSession, *Account, error) {
 	m.mu.Lock()
 	sess, ok := m.sessions[state]
 	if !ok {
 		m.mu.Unlock()
-		return nil, nil, errors.New("oauth session not found or expired")
+		err := errors.New("oauth session not found or expired")
+		return &OAuthSession{State: state, Status: "error", Error: err.Error()}, nil, err
 	}
 	if sess.Status == "cancelled" || sess.Status == "completed" {
 		cp := *sess
 		m.mu.Unlock()
 		return &cp, nil, nil
 	}
+	if sess.Status == "error" {
+		cp := *sess
+		m.mu.Unlock()
+		return &cp, nil, errors.New(firstNonEmpty(cp.Error, "oauth session failed"))
+	}
+	if !sess.ExpiresAt.IsZero() && time.Now().UTC().After(sess.ExpiresAt) {
+		sess.Status = "error"
+		sess.Error = "oauth session expired"
+		cp := *sess
+		m.mu.Unlock()
+		return &cp, nil, errors.New("oauth session expired")
+	}
 	baseURL := sess.BaseURL
 	region := sess.Region
+	pendingCopy := *sess
 	m.mu.Unlock()
 
 	endpoint := fmt.Sprintf("%s%s?state=%s", baseURL, oauthAuthTokenPath, url.QueryEscape(state))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
-		return nil, nil, err
+		return &pendingCopy, nil, err
 	}
 	req.Header = BuildOAuthTraceHeaders(baseURL)
 
 	resp, err := m.httpClient().Do(req)
 	if err != nil {
-		return nil, nil, fmt.Errorf("oauth poll request failed: %w", err)
+		return &pendingCopy, nil, &transientOAuthPollError{err: fmt.Errorf("oauth poll request failed: %w", sanitizeOAuthURLTransportError(err))}
 	}
 	defer resp.Body.Close()
 
-	var payload struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			AccessToken  string `json:"accessToken"`
-			RefreshToken string `json:"refreshToken"`
-			ExpiresIn    int64  `json:"expiresIn"`
-			Domain       string `json:"domain"`
-			EnterpriseID string `json:"enterpriseId"`
-			EnterpriseUS string `json:"enterprise_id"`
-			TenantID     string `json:"tenantId"`
-			TenantUS     string `json:"tenant_id"`
-			UID          string `json:"uid"`
-		} `json:"data"`
-	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&payload); err != nil {
-		return nil, nil, fmt.Errorf("decode oauth poll response: %w", err)
+	rawBody, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return &pendingCopy, nil, &transientOAuthPollError{err: fmt.Errorf("read oauth poll response: %w", err)}
 	}
 
-	if payload.Code == oauthPendingCode {
+	var payload struct {
+		Code int             `json:"code"`
+		Msg  string          `json:"msg"`
+		Data json.RawMessage `json:"data"`
+	}
+	if err := json.Unmarshal(rawBody, &payload); err != nil {
+		if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= http.StatusInternalServerError || resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			return &pendingCopy, nil, &transientOAuthPollError{err: fmt.Errorf("decode oauth poll response (HTTP %d): %w", resp.StatusCode, err)}
+		}
+		msg := fmt.Sprintf("upstream returned HTTP %d", resp.StatusCode)
+		m.mu.Lock()
+		if sess.Status == "pending" {
+			sess.Status = "error"
+			sess.Error = msg
+		}
+		cp := *sess
+		m.mu.Unlock()
+		return &cp, nil, errors.New("codebuddy oauth poll failed: " + msg)
+	}
+
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode == http.StatusRequestTimeout || resp.StatusCode >= http.StatusInternalServerError {
+		msg := firstNonEmpty(payload.Msg, fmt.Sprintf("upstream returned HTTP %d code %d", resp.StatusCode, payload.Code))
+		return &pendingCopy, nil, &transientOAuthPollError{err: errors.New("codebuddy oauth poll temporary failure: " + msg)}
+	}
+
+	if isOAuthPendingCode(payload.Code) {
 		m.mu.Lock()
 		cp := *sess
 		m.mu.Unlock()
 		return &cp, nil, nil
 	}
 
-	if resp.StatusCode != http.StatusOK || payload.Code != 0 || strings.TrimSpace(payload.Data.AccessToken) == "" {
+	if resp.StatusCode != http.StatusOK || payload.Code != 0 {
 		msg := strings.TrimSpace(payload.Msg)
 		if msg == "" {
 			msg = fmt.Sprintf("upstream returned status %d code %d", resp.StatusCode, payload.Code)
 		}
 		m.mu.Lock()
-		sess.Status = "error"
-		sess.Error = msg
+		if sess.Status == "pending" {
+			sess.Status = "error"
+			sess.Error = msg
+		}
 		cp := *sess
 		m.mu.Unlock()
 		return &cp, nil, errors.New("codebuddy oauth poll failed: " + msg)
 	}
 
-	enterpriseID := firstNonEmpty(payload.Data.EnterpriseID, payload.Data.EnterpriseUS)
-	tenantID := firstNonEmpty(payload.Data.TenantID, payload.Data.TenantUS, enterpriseID)
+	var tok struct {
+		AccessToken    string `json:"accessToken"`
+		AccessTokenUS  string `json:"access_token"`
+		RefreshToken   string `json:"refreshToken"`
+		RefreshTokenUS string `json:"refresh_token"`
+		ExpiresIn      int64  `json:"expiresIn"`
+		ExpiresInUS    int64  `json:"expires_in"`
+		Domain         string `json:"domain"`
+		EnterpriseID   string `json:"enterpriseId"`
+		EnterpriseUS   string `json:"enterprise_id"`
+		TenantID       string `json:"tenantId"`
+		TenantUS       string `json:"tenant_id"`
+		UID            string `json:"uid"`
+	}
+	if len(payload.Data) > 0 && string(bytes.TrimSpace(payload.Data)) != "null" {
+		if err := json.Unmarshal(payload.Data, &tok); err != nil {
+			msg := fmt.Sprintf("decode oauth poll token payload: %v", err)
+			m.mu.Lock()
+			if sess.Status == "pending" {
+				sess.Status = "error"
+				sess.Error = msg
+			}
+			cp := *sess
+			m.mu.Unlock()
+			return &cp, nil, errors.New("codebuddy oauth poll failed: " + msg)
+		}
+	}
+
+	accessToken := firstNonEmpty(tok.AccessToken, tok.AccessTokenUS)
+	refreshToken := firstNonEmpty(tok.RefreshToken, tok.RefreshTokenUS)
+	expiresIn := tok.ExpiresIn
+	if expiresIn <= 0 {
+		expiresIn = tok.ExpiresInUS
+	}
+	if accessToken == "" {
+		msg := firstNonEmpty(payload.Msg, "upstream returned empty access token")
+		m.mu.Lock()
+		if sess.Status == "pending" {
+			sess.Status = "error"
+			sess.Error = msg
+		}
+		cp := *sess
+		m.mu.Unlock()
+		return &cp, nil, errors.New("codebuddy oauth poll failed: " + msg)
+	}
+
+	enterpriseID := firstNonEmpty(tok.EnterpriseID, tok.EnterpriseUS)
+	tenantID := firstNonEmpty(tok.TenantID, tok.TenantUS, enterpriseID)
 	acct := buildAccountFromTokens(
-		payload.Data.AccessToken,
-		payload.Data.RefreshToken,
-		payload.Data.ExpiresIn,
-		payload.Data.Domain,
-		payload.Data.UID,
+		accessToken,
+		refreshToken,
+		expiresIn,
+		tok.Domain,
+		tok.UID,
 		enterpriseID,
 		tenantID,
 		region,
 	)
 	if acct.Name == "" || acct.Email == "" || acct.UserID == "" {
 		m.enrichAccountProfile(ctx, baseURL, &acct)
+	}
+
+	m.mu.Lock()
+	if sess.Status == "cancelled" {
+		cp := *sess
+		m.mu.Unlock()
+		return &cp, nil, nil
+	}
+	m.mu.Unlock()
+
+	if commit != nil {
+		saved, cerr := commit(acct)
+		if cerr != nil {
+			m.mu.Lock()
+			sess.Status = "error"
+			sess.Error = cerr.Error()
+			cp := *sess
+			m.mu.Unlock()
+			return &cp, nil, cerr
+		}
+		acct = saved
 	}
 
 	m.mu.Lock()
@@ -716,6 +946,8 @@ func (m *OAuthManager) enrichAccountProfile(ctx context.Context, baseURL string,
 		return
 	}
 	req.Header = BuildOAuthTraceHeaders(baseURL)
+	req.Header.Del("X-No-Authorization")
+	req.Header.Del("X-No-User-Id")
 	req.Header.Set("Authorization", "Bearer "+acct.AccessToken)
 	resp, err := m.httpClientForAccount(*acct).Do(req)
 	if err != nil {

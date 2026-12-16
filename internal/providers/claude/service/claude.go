@@ -131,6 +131,7 @@ type ClaudeAI struct {
 
 // NewClaudeAI 构造 Claude Web 客户端。
 func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) *ClaudeAI {
+	proxy = NormalizeProxyURL(proxy)
 	jar, _ := cookiejar.New(nil)
 	opts := []tlsclient.HttpClientOption{
 		tlsclient.WithClientProfile(profiles.Chrome_146),
@@ -145,10 +146,20 @@ func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) *ClaudeA
 	var proxyErr error
 	if proxy != "" && (err != nil || client == nil || client.GetProxy() != proxy) {
 		// Fail closed instead of silently falling back to direct egress if tls-client rejects or clears proxy.
-		proxyErr = fmt.Errorf("invalid proxy configuration: %w", err)
+		if err != nil {
+			proxyErr = fmt.Errorf("invalid proxy configuration: %w", err)
+		} else {
+			proxyErr = fmt.Errorf("invalid proxy configuration: proxy did not stick")
+		}
 		client = nil
 	} else if err != nil {
-		client, _ = tlsclient.NewHttpClient(tlsclient.NewNoopLogger())
+		fallbackClient, fallbackErr := tlsclient.NewHttpClient(tlsclient.NewNoopLogger())
+		if fallbackErr != nil {
+			proxyErr = fmt.Errorf("tls client unavailable: %w", fallbackErr)
+			client = nil
+		} else {
+			client = fallbackClient
+		}
 	}
 	if client != nil {
 		if u, parseErr := url.Parse(claudeAIBaseURL); parseErr == nil {
@@ -165,6 +176,9 @@ func NewClaudeAI(sessionKey, proxy, identity string, orgUUID ...string) *ClaudeA
 func (claudeAI *ClaudeAI) request(method, target string, body io.Reader) (*fhttp.Request, error) {
 	if claudeAI.proxyErr != nil {
 		return nil, claudeAI.proxyErr
+	}
+	if claudeAI.client == nil {
+		return nil, fmt.Errorf("tls client unavailable")
 	}
 	req, err := fhttp.NewRequest(method, target, body)
 	if err != nil {
@@ -194,7 +208,7 @@ func (claudeAI *ClaudeAI) WarmUp() error {
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("网页会话初始化 HTTP %d", resp.StatusCode)
+		return fmt.Errorf("web session warmup HTTP %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -205,26 +219,26 @@ type userInfoHTTPError struct {
 }
 
 func (e *userInfoHTTPError) Error() string {
-	return fmt.Sprintf("查询账号信息 HTTP %d: %s", e.statusCode, e.body)
+	return fmt.Sprintf("account lookup HTTP %d: %s", e.statusCode, e.body)
 }
 
 // GetUserInfo 查询账号信息。
 func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 	req, err := claudeAI.request(fhttp.MethodGet, claudeAIBaseURL+"/api/account", nil)
 	if err != nil {
-		return nil, fmt.Errorf("构造请求失败: %w", err)
+		return nil, fmt.Errorf("failed building account request: %w", err)
 	}
 	resp, err := claudeAI.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("查询账号信息失败: %w", err)
+		return nil, fmt.Errorf("account lookup failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return nil, fmt.Errorf("读取响应体失败: %w", err)
+		return nil, fmt.Errorf("failed reading response body: %w", err)
 	}
-	slog.Debug("[ClaudeAI] GetUserInfo 响应", "status", resp.StatusCode, "body", utils.Truncate(string(body), 500))
+	slog.Debug("[ClaudeAI] GetUserInfo response", "status", resp.StatusCode, "body", utils.Truncate(string(body), 500))
 	if resp.StatusCode != fhttp.StatusOK {
 		return nil, &userInfoHTTPError{
 			statusCode: resp.StatusCode,
@@ -234,7 +248,7 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 
 	var acct ClaudeAccount
 	if err := json.Unmarshal(body, &acct); err != nil {
-		return nil, fmt.Errorf("解析账号信息失败: %w", err)
+		return nil, fmt.Errorf("failed parsing account info: %w", err)
 	}
 
 	info := acct.UserInfo()
@@ -248,38 +262,38 @@ func (claudeAI *ClaudeAI) UploadFile(images []string) ([]string, error) {
 	for _, image := range images {
 		raw, err := base64.StdEncoding.DecodeString(image)
 		if err != nil {
-			return out, fmt.Errorf("图片 Base64 无效: %w", err)
+			return out, fmt.Errorf("invalid image base64: %w", err)
 		}
 
 		buf := &bytes.Buffer{}
 		w := multipart.NewWriter(buf)
 		fw, err := w.CreateFormFile("file", "image")
 		if err != nil {
-			return out, fmt.Errorf("构造上传表单失败: %w", err)
+			return out, fmt.Errorf("failed creating upload form: %w", err)
 		}
 		if _, err := fw.Write(raw); err != nil {
-			return out, fmt.Errorf("写入上传内容失败: %w", err)
+			return out, fmt.Errorf("failed writing upload payload: %w", err)
 		}
 		_ = w.Close()
 
 		req, err := claudeAI.request(fhttp.MethodPost, fmt.Sprintf("%s/api/%s/upload", claudeAIBaseURL, claudeAI.orgUUID), buf)
 		if err != nil {
-			return out, fmt.Errorf("构造请求失败: %w", err)
+			return out, fmt.Errorf("failed building upload request: %w", err)
 		}
 		req.Header.Set("content-type", w.FormDataContentType())
 		req.Header.Set("referer", claudeAIBaseURL+"/new")
 
 		resp, err := claudeAI.client.Do(req)
 		if err != nil {
-			return out, fmt.Errorf("上传文件失败: %w", err)
+			return out, fmt.Errorf("file upload failed: %w", err)
 		}
 		body, err := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		if err != nil {
-			return out, fmt.Errorf("读取响应体失败: %w", err)
+			return out, fmt.Errorf("failed reading upload response: %w", err)
 		}
 		if resp.StatusCode != fhttp.StatusOK {
-			return out, fmt.Errorf("上传文件 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
+			return out, fmt.Errorf("file upload HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
 		}
 
 		var r struct {
@@ -319,7 +333,7 @@ func (claudeAI *ClaudeAI) DeleteConversation(convID string) {
 		cancel()
 		time.Sleep(2 * time.Second)
 	}
-	slog.Warn("[ClaudeAI] 删除会话失败", "conv", convID)
+	slog.Warn("[ClaudeAI] failed deleting conversation", "conv", convID)
 }
 
 // BigContextAttachment 构造长上下文附件。
@@ -345,23 +359,23 @@ func (claudeAI *ClaudeAI) updatePaprika(value any) error {
 		},
 	})
 	if err != nil {
-		return fmt.Errorf("构造请求体失败: %w", err)
+		return fmt.Errorf("failed encoding settings payload: %w", err)
 	}
 	req, err := claudeAI.request(fhttp.MethodPut, claudeAIBaseURL+"/api/account", bytes.NewReader(reqBody))
 	if err != nil {
-		return fmt.Errorf("构造请求失败: %w", err)
+		return fmt.Errorf("failed building settings request: %w", err)
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("referer", claudeAIBaseURL+"/new")
 
 	resp, err := claudeAI.client.Do(req)
 	if err != nil {
-		return fmt.Errorf("更新设置失败: %w", err)
+		return fmt.Errorf("failed updating settings: %w", err)
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusAccepted {
-		return fmt.Errorf("更新设置 HTTP %d", resp.StatusCode)
+		return fmt.Errorf("settings update HTTP %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -389,38 +403,38 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 		"model":                            model,
 	})
 	if err != nil {
-		return "", fmt.Errorf("构造请求体失败: %w", err)
+		return "", fmt.Errorf("failed encoding conversation request: %w", err)
 	}
 	req, err := claudeAI.request(fhttp.MethodPost,
 		fmt.Sprintf("%s/api/organizations/%s/chat_conversations", claudeAIBaseURL, claudeAI.orgUUID), bytes.NewReader(reqBody))
 	if err != nil {
-		return "", fmt.Errorf("构造请求失败: %w", err)
+		return "", fmt.Errorf("failed building conversation request: %w", err)
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("referer", claudeAIBaseURL+"/new")
 
 	resp, err := claudeAI.client.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("创建会话失败: %w", err)
+		return "", fmt.Errorf("create conversation failed: %w", err)
 	}
 	defer resp.Body.Close()
 
 	body, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return "", fmt.Errorf("读取响应体失败: %w", err)
+		return "", fmt.Errorf("failed reading conversation response: %w", err)
 	}
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusCreated {
-		return "", fmt.Errorf("创建会话 HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
+		return "", fmt.Errorf("create conversation HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
 	}
 
 	var out struct {
 		UUID string `json:"uuid"`
 	}
 	if err := json.Unmarshal(body, &out); err != nil {
-		return "", fmt.Errorf("解析会话响应失败: %w", err)
+		return "", fmt.Errorf("failed parsing conversation response: %w", err)
 	}
 	if out.UUID == "" {
-		return "", errors.New("会话响应缺少 uuid")
+		return "", errors.New("conversation response missing uuid")
 	}
 	return out.UUID, nil
 }
@@ -481,14 +495,14 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 	}
 	reqBody, err := json.Marshal(body)
 	if err != nil {
-		return 500, nil, fmt.Errorf("构造请求体失败: %w", err)
+		return 500, nil, fmt.Errorf("failed encoding message payload: %w", err)
 	}
 
 	req, err := claudeAI.request(fhttp.MethodPost,
 		fmt.Sprintf("%s/api/organizations/%s/chat_conversations/%s/completion", claudeAIBaseURL, claudeAI.orgUUID, convID),
 		bytes.NewReader(reqBody))
 	if err != nil {
-		return 500, nil, fmt.Errorf("构造请求失败: %w", err)
+		return 500, nil, fmt.Errorf("failed building message request: %w", err)
 	}
 	req.Header.Set("content-type", "application/json")
 	req.Header.Set("accept", "text/event-stream, text/event-stream")
@@ -497,7 +511,7 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 
 	resp, err := claudeAI.client.Do(req)
 	if err != nil {
-		return 500, nil, fmt.Errorf("发送消息失败: %w", err)
+		return 500, nil, fmt.Errorf("send message failed: %w", err)
 	}
 	defer func() { resp.Body.Close() }()
 
@@ -514,12 +528,12 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		body, readErr := io.ReadAll(resp.Body)
 		bodyText := string(body)
 		if readErr != nil {
-			return resp.StatusCode, nil, fmt.Errorf("发送消息 HTTP %d（读取错误响应失败: %w）", resp.StatusCode, readErr)
+			return resp.StatusCode, nil, fmt.Errorf("send message HTTP %d (failed reading error body: %w)", resp.StatusCode, readErr)
 		}
 		if bodyText == "" {
 			bodyText = "<empty response body>"
 		}
-		return resp.StatusCode, nil, fmt.Errorf("发送消息 HTTP %d: %s", resp.StatusCode, bodyText)
+		return resp.StatusCode, nil, fmt.Errorf("send message HTTP %d: %s", resp.StatusCode, bodyText)
 	}
 	resp.Body = CaptureAccountUsage(resp.Body, record, inputTokens)
 	return 200, record, parseCompletionSSE(resp.Body, onText)

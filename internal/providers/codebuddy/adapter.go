@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"path/filepath"
 	"sync"
@@ -18,8 +19,8 @@ import (
 
 const (
 	providerID      hub.ProviderID = "codebuddy"
-	embeddedVersion                = app.Version
-	embeddedCommit                 = "6fd34a35bcf669402875bc97e6c2c9509ec9aa01"
+	embeddedVersion                = "v1.4.3"
+	embeddedCommit                 = "2e15ef2b255b80d4f555a043067212ca3803f3c0"
 )
 
 var (
@@ -115,6 +116,15 @@ func (p *Provider) SetWebTools(searchSvc *hub.SearchService, fetcher *webtools.F
 	p.rt.SetWebTools(cb)
 }
 
+// SetLogger wires Hub's redacting structured logger into the CodeBuddy runtime so
+// warnings and errors are mirrored to process logs in addition to the admin ring buffer.
+func (p *Provider) SetLogger(logger *slog.Logger) {
+	if p == nil || p.rt == nil {
+		return
+	}
+	p.rt.SetLogger(logger)
+}
+
 func (p *Provider) ID() hub.ProviderID { return providerID }
 
 func (p *Provider) Name() string { return "CodeBuddy" }
@@ -191,6 +201,7 @@ func (p *Provider) Models(ctx context.Context) ([]hub.ProviderModel, error) {
 	}
 	if p.Enabled() {
 		p.ensureActive()
+		p.rt.EnsureCatalogLoaded(ctx)
 	}
 	scope, _ := scopeFromContext(ctx)
 	entries := p.rt.Models(scope)

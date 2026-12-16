@@ -237,7 +237,7 @@ func getAnonSession(proxyURL string) (string, error) {
 		pairs = append(pairs, strings.TrimSpace(nv))
 	}
 	if len(pairs) == 0 {
-		return "", fmt.Errorf("匿名 /app 没返回 Set-Cookie")
+		return "", fmt.Errorf("anonymous /app returned no Set-Cookie")
 	}
 	return strings.Join(pairs, "; "), nil
 }
@@ -249,7 +249,7 @@ type convAccountUnusableError struct {
 	Err       error
 }
 
-func (e *convAccountUnusableError) Error() string { return "取 XSRF 失败: " + e.Err.Error() }
+func (e *convAccountUnusableError) Error() string { return "get XSRF failed: " + e.Err.Error() }
 func (e *convAccountUnusableError) Unwrap() error { return e.Err }
 
 // convXSRF 给登录态会话取 XSRF，失败时的处理跟单轮路径（gemini.go 挑号那段）一致：
@@ -265,7 +265,7 @@ func convXSRF(conv *convState, proxyURL string) (string, error) {
 		if _, _, rerr := rotateAccount(*acct); rerr == nil {
 			if fresh := accountByID(conv.accountID); fresh != nil {
 				if tok2, err2 := getXSRF(fresh.Cookie, fresh.AuthUser, proxyURL); err2 == nil {
-					logf("[cookie] 账号 #%d 轮转后恢复可用", fresh.ID)
+					logf("[cookie] account #%d recovered after cookie rotation", fresh.ID)
 					conv.cookie = fresh.Cookie
 					conv.sapisid = extractSAPISID(fresh.Cookie)
 					return tok2, nil
@@ -273,10 +273,8 @@ func convXSRF(conv *convState, proxyURL string) (string, error) {
 			}
 		}
 	}
-	if xsrfErrBlamesCookie(err) {
-		markCookieByStatus(conv.accountID, 401, err.Error())
-	}
-	logf("[conv] 账号 #%d 不可用：%v", conv.accountID, err)
+	markXSRFFailure(conv.accountID, err)
+	logf("[conv] account #%d unavailable: %v", conv.accountID, err)
 	return "", &convAccountUnusableError{AccountID: conv.accountID, Err: err}
 }
 
@@ -316,7 +314,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 		if conv.cookie == "" && !conv.isLogin {
 			c, err := getAnonSession(proxyURL)
 			if err != nil {
-				return &StreamResult{ProxyID: p.ID, ProxyName: p.Name}, fmt.Errorf("建匿名会话失败: %w", err)
+				return &StreamResult{ProxyID: p.ID, ProxyName: p.Name}, fmt.Errorf("failed creating anonymous session: %w", err)
 			}
 			conv.cookie = c
 		}
@@ -365,8 +363,11 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	if tw != thinkingNormal {
 		inner[96] = 1
 	}
-	applyNoHangSlots(inner, mc.Mode, conv.isLogin,
-		conv.isLogin && paidAccount(conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser), tw)
+	tier := 0
+	if conv.isLogin {
+		tier = accountTier(conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
+	}
+	applyNoHangSlots(inner, mc.Mode, conv.isLogin, tier, tw)
 
 	innerJSON, _ := json.Marshal(inner)
 	outerJSON, _ := json.Marshal([]interface{}{nil, string(innerJSON)})
@@ -428,14 +429,15 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	t0 := time.Now()
 	var lastErr error
 	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
+		sentCookie := geminiHeaders["Cookie"]
 		statusCode, raw, ttfb, setCookie, respHeaders, err := doGeminiRequestFn(endpoint, body, geminiHeaders, proxyURL, lineCB)
-		if len(setCookie) > 0 && conv.cookie != "" {
+		if len(setCookie) > 0 && sentCookie != "" {
 			if conv.accountID > 0 {
-				if merged, changed := mergeAndUpdateAccountCookie(conv.accountID, conv.cookie, conv.authuser, setCookie); changed {
+				if merged, changed := mergeAndUpdateAccountCookie(conv.accountID, sentCookie, conv.authuser, setCookie); changed {
 					conv.cookie = merged
 				}
-			} else if merged := mergeSetCookie(conv.cookie, setCookie); merged != conv.cookie {
-				conv.cookie = merged
+			} else {
+				conv.cookie = mergeSetCookieWithSnapshot(conv.cookie, sentCookie, setCookie)
 			}
 		}
 		// 降级：同一个号重试还是降级，直接交给上层（见 gemini.go 同一处）。
@@ -447,7 +449,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 		}
 		if err != nil || statusCode != 200 || !hasContentFrame(string(raw)) {
 			if err == nil && statusCode == 200 {
-				lastErr = fmt.Errorf("续接无内容帧（会话可能已失效，raw %d 字节）", len(raw))
+				lastErr = fmt.Errorf("continuation returned no content frame (session may have expired, raw=%d bytes)", len(raw))
 			} else if err != nil {
 				lastErr = err
 			} else {
@@ -482,7 +484,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 				break
 			}
 			if !retryAfterTimeout(err) {
-				logf("上游超时，retry_on_timeout 关着，不再重试: %v", err)
+				logf("[conv] upstream timeout with retry_on_timeout disabled; aborting retry: %v", err)
 				break
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
@@ -521,6 +523,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 		if pickedOK {
 			recordProxyResult(p.ID, true, "")
 		}
+		markCookieByStatus(conv.accountID, 200, "")
 		result := &StreamResult{
 			Emitted:          tracker.emitted,
 			EmittedReasoning: rtracker.emitted,
@@ -567,10 +570,10 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		// 首轮带上 tools 指令：模型要靠它知道怎么吐 tool_call 围栏，续接轮不再重发
 		//（指令已在服务端首轮历史里）。
 		prompt, _ = messagesToPrompt(messages, tools, toolChoice)
-		logf("[conv] 新会话，首轮发 %d 字节（tools=%d）", len(prompt), len(tools))
+		logf("[conv] new session first turn sending %d bytes (tools=%d)", len(prompt), len(tools))
 	} else {
 		prompt = buildPrompt(messages[prefixLen:], nil, nil)
-		logf("[conv] 续接命中 turn=%d，只发 %d 字节（新增 %d 条消息，历史留服务端）", conv.turn, len(prompt), len(messages)-prefixLen)
+		logf("[conv] resuming turn=%d sending %d bytes (new_messages=%d)", conv.turn, len(prompt), len(messages)-prefixLen)
 	}
 
 	// strict_model 换号只对新会话做：续接的会话绑死在原来的号上，降级了只记冷却、

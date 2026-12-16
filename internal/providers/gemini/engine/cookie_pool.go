@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -109,7 +110,7 @@ func warnMissingOSID(label, cookie string) {
 	if hasCookieName(cookie, "OSID") {
 		return
 	}
-	logf("[cookie] %s 里没有 OSID，gemini.google.com 会跳去登录页；请在 gemini.google.com 页面重新导出", label)
+	logf("[cookie] %s missing OSID cookie; export cookies directly from gemini.google.com", label)
 }
 
 // accountAdd 往池里插一条。cookie 必须能取到非空的 SAPISID。
@@ -139,11 +140,10 @@ func accountAdd(label, cookie, note string) (int64, error) {
 func accountAdopt(label, cookie, note string) (int64, error) {
 	cookie, ok := normalizeCookie(cookie, label)
 	if !ok {
-		return 0, fmt.Errorf("cookie 解析失败")
+		return 0, fmt.Errorf("failed parsing cookie")
 	}
 	if extractSAPISID(cookie) == "" {
-		logf("[cookie] %s 里没有 SAPISID，算不出 SAPISIDHASH 授权头，可能只当匿名处理；"+
-			"先按原样导入，请到面板核对", label)
+		logf("[cookie] %s missing SAPISID; importing raw cookie (SAPISIDHASH authorization unavailable)", label)
 	}
 	warnMissingOSID(label, cookie)
 	return accountInsert(label, cookie, note)
@@ -206,7 +206,7 @@ func accountDelete(id int64) error {
 // accountSetStatus 改状态（enabled / disabled）。
 func accountSetStatus(id int64, status string) error {
 	if status != "enabled" && status != "disabled" {
-		return fmt.Errorf("非法状态 %q", status)
+		return fmt.Errorf("invalid status %q", status)
 	}
 	if status == "enabled" {
 		_, err := getDB().Exec(`UPDATE accounts SET status=?, cooldown_until=0, cooldown_reason='' WHERE id=?`, status, id)
@@ -267,7 +267,7 @@ const maxAuthUser = 9
 // accountSetAuthUser 改账号序号（/u/N 里的 N）。
 func accountSetAuthUser(id int64, n int) error {
 	if n < 0 || n > maxAuthUser {
-		return fmt.Errorf("账号序号要在 0..%d 之间，收到 %d", maxAuthUser, n)
+		return fmt.Errorf("authuser index must be within 0..%d, got %d", maxAuthUser, n)
 	}
 	_, err := getDB().Exec(`UPDATE accounts SET authuser=?, last_ok_at=CASE WHEN authuser<>? THEN 0 ELSE last_ok_at END WHERE id=?`, n, n, id)
 	return err
@@ -314,16 +314,16 @@ func migrateLegacyCookie() {
 		_ = kvSet(kvLegacyCookieDone, "1")
 		return
 	}
-	cookie, ok := normalizeCookie(raw, "「设置」页的单 cookie")
+	cookie, ok := normalizeCookie(raw, "legacy settings cookie")
 	if !ok {
 		return
 	}
 	if !poolHasCookie(cookie) {
 		if _, err := accountAdopt("single-cookie", cookie, "Migrated from Settings"); err != nil {
-			logf("[cookie] 「设置」页的单 cookie 迁入池子失败，原值保留、下次启动重试: %v", err)
+			logf("[cookie] legacy settings cookie migration failed; keeping raw value for retry: %v", err)
 			return
 		}
-		logf("[cookie] 「设置」页的单 cookie 已迁入 cookie 池")
+		logf("[cookie] migrated legacy settings cookie into pool")
 	}
 	_ = kvSet(kvLegacyCookieDone, "1")
 }
@@ -341,7 +341,7 @@ func syncSeededCookieFile() {
 		if err != nil {
 			// 读不到就当没配过：宁可保持现状，也不能因为容器少挂一个卷
 			// 就把用户在用的 cookie 撤下来。
-			logf("[cookie] 读不了 --cookie-file %s，池子保持不变: %v", cfg.CookieFile, err)
+			logf("[cookie] failed reading --cookie-file %s; keeping pool unchanged: %v", cfg.CookieFile, err)
 			return
 		}
 		cur = strings.TrimSpace(string(data))
@@ -362,7 +362,7 @@ func syncSeededCookieFile() {
 	if cur == "" {
 		_ = kvSet(kvSeededCookieVal, "")
 		_ = kvSet(kvSeededCookieID, "")
-		logf("[cookie] --cookie-file 已移除，对应的池子记录一并撤下")
+		logf("[cookie] --cookie-file removed; cleared seeded cookie pool entry")
 		return
 	}
 	if poolHasCookie(cur) {
@@ -372,12 +372,12 @@ func syncSeededCookieFile() {
 	}
 	id, err := accountAdopt("cookie-file", cur, "Imported from --cookie-file")
 	if err != nil {
-		logf("[cookie] --cookie-file 入池失败: %v", err)
+		logf("[cookie] failed adding --cookie-file to pool: %v", err)
 		return
 	}
 	_ = kvSet(kvSeededCookieVal, cur)
 	_ = kvSet(kvSeededCookieID, strconv.FormatInt(id, 10))
-	logf("[cookie] --cookie-file 的 cookie 已加入 cookie 池")
+	logf("[cookie] added --cookie-file cookie to pool")
 }
 
 // dropSeededCookie 撤掉上一次由 --cookie-file 建的那条。
@@ -395,7 +395,7 @@ func dropSeededCookie(prevCookie string) {
 		if a.ID == id {
 			if a.Cookie == prevCookie {
 				if err := accountDelete(id); err != nil {
-					logf("[cookie] 撤下旧的 --cookie-file 记录失败: %v", err)
+					logf("[cookie] failed removing previous --cookie-file entry: %v", err)
 				}
 			}
 			return
@@ -425,7 +425,7 @@ func normalizeCookie(raw, who string) (string, bool) {
 	if strings.HasPrefix(raw, "[") {
 		var arr []cookieJSONEntry
 		if err := json.Unmarshal([]byte(raw), &arr); err != nil {
-			logf("[cookie] %s 是 JSON 数组但解析失败，跳过: %v", who, err)
+			logf("[cookie] %s invalid JSON array cookie skipped: %v", who, err)
 			return "", false
 		}
 		return joinCookieEntries(arr, who)
@@ -435,7 +435,7 @@ func normalizeCookie(raw, who string) (string, bool) {
 	}
 	var m map[string]interface{}
 	if err := json.Unmarshal([]byte(raw), &m); err != nil {
-		logf("[cookie] %s 是 JSON 但解析失败，跳过: %v", who, err)
+		logf("[cookie] %s invalid JSON object cookie skipped: %v", who, err)
 		return "", false
 	}
 	// Playwright / Puppeteer 的 storageState：{"cookies":[{name,value,domain}...], "origins":[...]}
@@ -444,7 +444,7 @@ func normalizeCookie(raw, who string) (string, bool) {
 			Cookies []cookieJSONEntry `json:"cookies"`
 		}
 		if err := json.Unmarshal([]byte(raw), &st); err != nil {
-			logf("[cookie] %s 的 cookies 数组解析失败，跳过: %v", who, err)
+			logf("[cookie] %s invalid storageState cookies array skipped: %v", who, err)
 			return "", false
 		}
 		return joinCookieEntries(st.Cookies, who)
@@ -477,7 +477,7 @@ func normalizeCookie(raw, who string) (string, bool) {
 		parts = append(parts, k+"="+str(k))
 	}
 	if len(parts) == 0 {
-		logf("[cookie] %s 是 JSON 但一项非空值都没有，跳过", who)
+		logf("[cookie] %s JSON cookie had no non-empty values; skipped", who)
 		return "", false
 	}
 	return strings.Join(parts, "; "), true
@@ -533,7 +533,7 @@ func joinCookieEntries(arr []cookieJSONEntry, who string) (string, bool) {
 		byName[name] = kept{val, dl}
 	}
 	if len(order) == 0 {
-		logf("[cookie] %s 是 cookie 数组但没有发往 %s 的有效项，跳过", who, cookieTargetHost)
+		logf("[cookie] %s cookie array had no valid entries for %s; skipped", who, cookieTargetHost)
 		return "", false
 	}
 	parts := make([]string, 0, len(order))
@@ -745,24 +745,80 @@ func markAccountProbeResult(account CookieAccount, ok bool, errStr string) bool 
 	return err == nil && updated == 1
 }
 
-// CookieCheck 是一次 cookie 有效性检测的结果。
+var (
+	checkDeadMu sync.Mutex
+	checkDead   = map[int64]string{}
+)
+
+func recordCheckDead(id int64, detail string) {
+	checkDeadMu.Lock()
+	checkDead[id] = detail
+	checkDeadMu.Unlock()
+}
+
+func clearCheckDead(id int64) {
+	checkDeadMu.Lock()
+	delete(checkDead, id)
+	checkDeadMu.Unlock()
+}
+
+type deadCandidate struct {
+	ID     int64  `json:"id"`
+	Label  string `json:"label"`
+	Reason string `json:"reason"`
+}
+
+func deadAccountCandidates() []deadCandidate {
+	checkDeadMu.Lock()
+	checked := make(map[int64]string, len(checkDead))
+	for id, d := range checkDead {
+		checked[id] = d
+	}
+	checkDeadMu.Unlock()
+	var out []deadCandidate
+	for _, a := range accountList() {
+		var reason string
+		switch {
+		case a.Status != "enabled" && a.FailCount >= maxCookieAuthFailures:
+			reason = fmt.Sprintf("auto-disabled after %d auth failures: %s", a.FailCount, a.LastError)
+		case checked[a.ID] != "" && a.FailCount > 0:
+			reason = "check result: " + checked[a.ID]
+		default:
+			continue
+		}
+		out = append(out, deadCandidate{ID: a.ID, Label: accountDisplayName(&a), Reason: reason})
+	}
+	return out
+}
+
+const checkSlotWait = 30 * time.Second
+
+func acquireCheckSlot(preferProxyID int64, wait time.Duration) (Proxy, bool, error) {
+	deadline := time.Now().Add(wait)
+	for {
+		p, ok, err := acquireSlot(preferProxyID)
+		var rl *RateLimitError
+		if ok || !errors.As(err, &rl) || rl.Reason != "concurrent" || !time.Now().Before(deadline) {
+			return p, ok, err
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// CookieCheck reports one cookie session probe result.
 type CookieCheck struct {
+	ID        int64  `json:"id,omitempty"`
+	Label     string `json:"label,omitempty"`
 	OK        bool   `json:"ok"`
+	Dead      bool   `json:"dead"`
 	Detail    string `json:"detail"`
 	ProxyName string `json:"proxy_name"`
 	TookMs    int64  `json:"took_ms"`
 }
 
-// checkAccountCookie 判断一条 cookie 还有没有登录态。
-//
-// 判据是 /app 页面里有没有 SNlM0e：cookie 失效时 Gemini 不报错，只是把你当匿名
-// 用户，纯文本请求照样 200 —— 所以不能拿"请求成功"当有效性判据。这个页面没有
-// SNlM0e 就说明服务端没认这个登录态。
-//
-// 只抓页面，不发对话，不消耗生成配额。
 func checkAccountCookie(a CookieAccount) CookieCheck {
 	t0 := time.Now()
-	picked, ok, err := acquireSlot(a.ProxyID)
+	picked, ok, err := acquireCheckSlot(a.ProxyID, checkSlotWait)
 	if !ok {
 		return CookieCheck{Detail: "No available egress proxy: " + err.Error()}
 	}
@@ -777,14 +833,26 @@ func checkAccountCookie(a CookieAccount) CookieCheck {
 	_, err = getXSRF(a.Cookie, a.AuthUser, proxyURL)
 	took := time.Since(t0).Milliseconds()
 	if err != nil {
-		if xsrfErrBlamesCookie(err) && !markAccountProbeResult(a, false, err.Error()) {
+		var shared *sharedXSRFError
+		blames := xsrfErrBlamesCookie(err) && !errors.As(err, &shared) && !loginRedirectWhileAlive(a.ID, err)
+		if blames && !markAccountProbeResult(a, false, err.Error()) {
 			return CookieCheck{Detail: "Account changed during check; retry with the current session", ProxyName: name, TookMs: took}
 		}
-		return CookieCheck{Detail: explainCookieFailure(err), ProxyName: name, TookMs: took}
+		detail := explainCookieFailure(err)
+		if loginRedirectWhileAlive(a.ID, err) {
+			logf("[cookie] account #%d redirected to login during /app fetch, but sentinel refreshed 1PSIDTS within %s; skipping failure mark",
+				a.ID, sessionAliveWindow)
+			detail = "Redirected to sign-in page, but sentinel recently refreshed 1PSIDTS (session still alive); skipping failure mark"
+		}
+		if blames {
+			recordCheckDead(a.ID, detail)
+		}
+		return CookieCheck{Dead: blames, Detail: detail, ProxyName: name, TookMs: took}
 	}
 	if !markAccountProbeResult(a, true, "") {
 		return CookieCheck{Detail: "Account changed during check; retry with the current session", ProxyName: name, TookMs: took}
 	}
+	clearCheckDead(a.ID)
 	detail := "Session valid"
 	if extractSAPISID(a.Cookie) == "" {
 		detail += " (missing SAPISID; some endpoints may fall back to anonymous)"
@@ -891,8 +959,17 @@ func accountDisplayName(a *CookieAccount) string {
 // 顺序保持原样、新键追加在后：cookie 顺序本身不影响语义，但保持稳定能让
 // poolHasCookie 那类按内容比对的地方不至于每次都认成新值。
 func mergeSetCookie(cookie string, setCookie []string) string {
+	return mergeSetCookieWithSnapshot(cookie, cookie, setCookie)
+}
+
+func mergeSetCookieWithSnapshot(cookie, snapshot string, setCookie []string) string {
 	if len(setCookie) == 0 {
 		return cookie
+	}
+	var currentValues, snapshotValues map[string][]string
+	if cookie != snapshot {
+		currentValues = collectCookieValues(cookie)
+		snapshotValues = collectCookieValues(snapshot)
 	}
 	updates := map[string]string{}
 	for _, sc := range setCookie {
@@ -902,6 +979,10 @@ func mergeSetCookie(cookie string, setCookie []string) string {
 			continue
 		}
 		name, val := first[:i], first[i+1:]
+		// An older response must not replace a value changed since its request.
+		if !slices.Equal(currentValues[name], snapshotValues[name]) {
+			continue
+		}
 		// 删除指令（过期时间在过去 + 空值）不能当成新值写进去
 		if val == "" && strings.Contains(strings.ToLower(sc), "expires=thu, 01 jan 1970") {
 			continue
@@ -927,6 +1008,14 @@ func mergeSetCookie(cookie string, setCookie []string) string {
 		}
 	}
 	return strings.Join(parts, "; ")
+}
+
+func collectCookieValues(cookie string) map[string][]string {
+	values := make(map[string][]string)
+	for _, pair := range splitCookiePairs(cookie) {
+		values[pair[0]] = append(values[pair[0]], pair[1])
+	}
+	return values
 }
 
 // cookieIdentity 取能代表"这是哪个账号"的那几项。
@@ -959,28 +1048,18 @@ func updateAccountCookie(id int64, snapshotCookie string, authUser int, cookie s
 	if id <= 0 || snapshotCookie == "" || cookie == "" {
 		return
 	}
+	if cookieIdentity(cookie) != cookieIdentity(snapshotCookie) {
+		logf("[cookie] account #%d refresh discarded: identity mismatch", id)
+		return
+	}
 	cookieUpdateMu.Lock()
 	defer cookieUpdateMu.Unlock()
-	var cur string
-	var curAuth int
-	if err := getDB().QueryRow(`SELECT cookie, authuser FROM accounts WHERE id=?`, id).Scan(&cur, &curAuth); err == nil {
-		if curAuth != authUser || cookieIdentity(cur) != cookieIdentity(snapshotCookie) {
-			logf("[cookie] 账号 #%d 的刷新结果来自已被替换的登录态，已丢弃不写回", id)
-			return
-		}
-		if got, want := cookieIdentity(cookie), cookieIdentity(cur); got != want {
-			logf("[cookie] 账号 #%d 的刷新结果身份对不上，已丢弃不写回", id)
-			return
-		}
-	}
-	_, _ = getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id)
+	_, _ = getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=? AND cookie=? AND authuser=?`,
+		cookie, id, snapshotCookie, authUser)
 }
 
-// mergeAndUpdateAccountCookie atomically reads the latest persisted cookie for id,
-// merges incoming Set-Cookie headers onto it (preserving concurrent refreshes from other
-// requests/rotations), and writes back only while the row still holds the snapshot and
-// slot that produced the response. A late response from a replaced session or a changed
-// slot must not rewrite the new session's rotation tokens.
+// mergeAndUpdateAccountCookie applies independent updates to the same session and slot.
+// A late response may add other values but cannot overwrite a changed value.
 func mergeAndUpdateAccountCookie(id int64, snapshotCookie string, authUser int, setCookies []string) (string, bool) {
 	if id <= 0 || snapshotCookie == "" || len(setCookies) == 0 {
 		return "", false
@@ -993,21 +1072,52 @@ func mergeAndUpdateAccountCookie(id int64, snapshotCookie string, authUser int, 
 		return "", false
 	}
 	if curAuth != authUser || cookieIdentity(cur) != cookieIdentity(snapshotCookie) {
-		logf("[cookie] 账号 #%d 的 Set-Cookie 来自已被替换的登录态，已丢弃不写回", id)
+		logf("[cookie] account #%d Set-Cookie discarded: session already replaced", id)
 		return cur, false
 	}
-	merged := mergeSetCookie(cur, setCookies)
+	merged := mergeSetCookieWithSnapshot(cur, snapshotCookie, setCookies)
 	if merged == cur {
 		return cur, false
 	}
 	if cookieIdentity(merged) != cookieIdentity(cur) {
-		logf("[cookie] 账号 #%d 的合并结果身份对不上，已丢弃不写回", id)
+		logf("[cookie] account #%d Set-Cookie merge discarded: identity mismatch", id)
 		return cur, false
 	}
-	if _, err := getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, merged, id); err != nil {
+	result, err := getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=? AND cookie=? AND authuser=?`,
+		merged, id, cur, authUser)
+	if err != nil {
+		return cur, false
+	}
+	if updated, err := result.RowsAffected(); err != nil || updated != 1 {
 		return cur, false
 	}
 	return merged, true
+}
+
+func markXSRFFailure(id int64, err error) {
+	var shared *sharedXSRFError
+	if errors.As(err, &shared) {
+		return
+	}
+	if loginRedirectWhileAlive(id, err) {
+		logf("[cookie] account #%d redirected to login during /app fetch, but sentinel refreshed 1PSIDTS within %s; skipping failure mark",
+			id, sessionAliveWindow)
+		return
+	}
+	if xsrfErrBlamesCookie(err) {
+		markAccountResult(id, false, err.Error())
+	}
+}
+
+func loginRedirectWhileAlive(id int64, err error) bool {
+	var se *appPageStatusError
+	if !errors.As(err, &se) || se.MissingOSID {
+		return false
+	}
+	if se.Status < 300 || se.Status >= 400 || !isGoogleAccountsLocation(se.Location) {
+		return false
+	}
+	return sessionProvenAlive(id)
 }
 
 // xsrfErrBlamesCookie 判断取 XSRF（抓 /app）失败是不是 cookie 的错。

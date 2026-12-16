@@ -62,25 +62,39 @@ func parseLogMeta(msg string) (source, level, cleanMsg string) {
 	}
 
 	lower := strings.ToLower(cleanMsg)
-	// Determine level
-	if strings.Contains(lower, "failed") ||
+	lowerNoField := strings.ReplaceAll(lower, "error =", "")
+	// Determine level: explicit fatal/HTTP auth/5xx failures take priority, then warnings/rate-limits/rejections,
+	// then generic error indicators (ignoring benign "Error =" field labels on WARN events).
+	switch {
+	case strings.Contains(lower, "failed") ||
 		strings.Contains(lower, "failure") ||
-		strings.Contains(lower, "error") ||
-		strings.Contains(lower, "fail") ||
-		strings.Contains(lower, "失败") ||
-		strings.Contains(lower, "被风控") ||
 		logHTTPErrRe.MatchString(cleanMsg) ||
 		strings.Contains(lower, "panic") ||
-		strings.Contains(lower, "拒绝") {
+		strings.Contains(lower, "unavailable") ||
+		strings.Contains(lower, "timeout") ||
+		strings.Contains(lower, "blocked") ||
+		strings.Contains(lower, "失败") ||
+		strings.Contains(lower, "被风控") ||
+		strings.Contains(lower, "拒绝"):
 		level = "ERROR"
-	} else if strings.Contains(lower, "warn") ||
+	case strings.Contains(lower, "warn") ||
 		log429Re.MatchString(cleanMsg) ||
-		strings.Contains(lower, "限流") ||
+		strings.Contains(lower, "rate-limit") ||
+		strings.Contains(lower, "rate limit") ||
+		strings.Contains(lower, "rejected") ||
+		strings.Contains(lower, "throttl") ||
 		strings.Contains(lower, "retry") ||
+		strings.Contains(lower, "skipping") ||
+		strings.Contains(lower, "skipped") ||
+		strings.Contains(lower, "backoff") ||
+		strings.Contains(lower, "cooldown") ||
+		strings.Contains(lower, "限流") ||
 		strings.Contains(lower, "重试") ||
-		strings.Contains(lower, "跳过") ||
-		strings.Contains(lower, "cooldown") {
+		strings.Contains(lower, "跳过"):
 		level = "WARN"
+	case strings.Contains(lowerNoField, "error") ||
+		strings.Contains(lower, "fail"):
+		level = "ERROR"
 	}
 
 	return source, level, cleanMsg

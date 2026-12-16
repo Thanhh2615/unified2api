@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync/atomic"
@@ -159,5 +160,34 @@ func TestValidateKeyRefreshesCatalog(t *testing.T) {
 	defer cancel()
 	if err := rt.Shutdown(ctx); err != nil {
 		t.Fatalf("Shutdown: %v", err)
+	}
+}
+
+func TestFetchUpstreamModelsDropsImpossibleMaxOutput(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{
+			"object": "list",
+			"data": [
+				{"id": "acme/impossible", "context_window": 128000, "max_completion_tokens": 128000},
+				{"id": "acme/valid", "context_window": 128000, "max_completion_tokens": 16384}
+			]
+		}`))
+	}))
+	defer srv.Close()
+
+	models, err := FetchOpenAIModelsFiltered(context.Background(), srv.Client(), srv.URL+"/models", nil, ProviderNvidiaNIM, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("FetchOpenAIModelsFiltered: %v", err)
+	}
+	byID := make(map[string]ModelEntry, len(models))
+	for _, m := range models {
+		byID[m.ID] = m
+	}
+	if got := byID["acme/impossible"].MaxOutput; got != 0 {
+		t.Fatalf("acme/impossible MaxOutput = %d, want 0 when >= ContextWindow (128000)", got)
+	}
+	if got := byID["acme/valid"].MaxOutput; got != 16384 {
+		t.Fatalf("acme/valid MaxOutput = %d, want 16384", got)
 	}
 }

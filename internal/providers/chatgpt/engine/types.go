@@ -352,7 +352,31 @@ func NewLogRing() *LogRing {
 	return &LogRing{entries: make([]LogEntry, 0, maxLogRingSize)}
 }
 
+func normalizeLogLevel(level string) string {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "error", "err":
+		return "error"
+	case "warn", "warning":
+		return "warn"
+	default:
+		return "info"
+	}
+}
+
+func sanitizeSingleLineLog(msg string) string {
+	cleaned := strings.NewReplacer("\r", " ", "\n", " ", "\t", " ").Replace(msg)
+	return strings.TrimSpace(cleaned)
+}
+
 func (r *LogRing) Add(level, msg string) {
+	if r == nil {
+		return
+	}
+	cleaned := sanitizeSingleLineLog(msg)
+	if cleaned == "" {
+		return
+	}
+	lvl := normalizeLogLevel(level)
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if len(r.entries) >= maxLogRingSize {
@@ -361,8 +385,8 @@ func (r *LogRing) Add(level, msg string) {
 	}
 	r.entries = append(r.entries, LogEntry{
 		Time:    time.Now().UTC(),
-		Level:   level,
-		Message: msg,
+		Level:   lvl,
+		Message: cleaned,
 	})
 }
 

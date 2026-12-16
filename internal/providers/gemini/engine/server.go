@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-const Version = "4.34.1"
+const Version = "4.35.0"
 
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	body, _ := json.Marshal(data)
@@ -201,7 +201,7 @@ func mediaReply(mc ModelConfig, text string, res *StreamResult) (string, error) 
 		}
 		cause := res.MediaErr
 		if cause == nil {
-			cause = errors.New("媒体产物取回失败")
+			cause = errors.New("media artifact retrieval failed")
 		}
 		return "", fmt.Errorf("media generation succeeded but artifact retrieval failed: %w", cause)
 	}
@@ -245,16 +245,43 @@ func recordRequest(endpoint, model, prompt, response string, res *StreamResult, 
 		r.AccountLabel = res.AccountLabel
 	}
 	go insertRequest(r)
+
+	acctLabel := "-"
+	if res != nil && strings.TrimSpace(res.AccountLabel) != "" {
+		acctLabel = strings.TrimSpace(res.AccountLabel)
+	}
+	switch {
+	case status == 200 && errStr == "":
+		logf("[gateway] Request completed | Endpoint = %s | Model = %s | Account = %s | Status = 200 | Latency = %dms | Stream = %t",
+			endpoint, model, acctLabel, r.TotalMs, stream)
+	case status == 429:
+		logf("[gateway] Request rate-limited | Endpoint = %s | Model = %s | Account = %s | Status = %d | Latency = %dms | Error = %s",
+			endpoint, model, acctLabel, status, r.TotalMs, maskProxyUserinfo(truncate(errStr, 180)))
+	default:
+		logf("[gateway] Request failed | Endpoint = %s | Model = %s | Account = %s | Status = %d | Latency = %dms | Error = %s",
+			endpoint, model, acctLabel, status, r.TotalMs, maskProxyUserinfo(truncate(errStr, 180)))
+	}
+}
+
+func logGatewayRejected(endpoint, model string, status int, errMsg string) {
+	m := strings.TrimSpace(model)
+	if m == "" {
+		m = "-"
+	}
+	logf("[gateway] Request rejected | Endpoint = %s | Model = %s | Status = %d | Error = %s",
+		endpoint, m, status, maskProxyUserinfo(truncate(errMsg, 180)))
 }
 
 func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	body, status, err := readAPIBody(w, r)
 	if err != nil {
+		logGatewayRejected("chat.completions", "", status, err.Error())
 		writeJSON(w, status, map[string]interface{}{"error": map[string]string{"message": err.Error()}})
 		return
 	}
 	var req map[string]interface{}
 	if err := json.Unmarshal(body, &req); err != nil {
+		logGatewayRejected("chat.completions", "", http.StatusBadRequest, "invalid JSON")
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": "invalid JSON"}})
 		return
 	}
@@ -265,6 +292,7 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 	modelName, modelCfg, err := resolveModel(modelInput)
 	if err != nil {
+		logGatewayRejected("chat.completions", modelInput, http.StatusBadRequest, err.Error())
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": err.Error()}})
 		return
 	}
@@ -286,6 +314,7 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := rejectUnsupported(req, messages); err != nil {
+		logGatewayRejected("chat.completions", modelName, http.StatusBadRequest, err.Error())
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
 			"message": err.Error(), "type": "invalid_request_error"}})
 		return
@@ -294,6 +323,7 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	// 图片先解出来带着，真正上传要等挑完账号和出口（见 streamGenerate）。
 	images, err := collectImages(messages, "")
 	if err != nil {
+		logGatewayRejected("chat.completions", modelName, http.StatusBadRequest, err.Error())
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
 			"message": err.Error(), "type": "invalid_request_error"}})
 		return
@@ -301,6 +331,7 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 
 	prompt, latest := messagesToPrompt(messages, tools, req["tool_choice"])
 	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
+		logGatewayRejected("chat.completions", modelName, http.StatusBadRequest, "empty prompt")
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": "empty prompt"}})
 		return
 	}
@@ -474,21 +505,23 @@ func remainingOf(full, emitted string) string {
 	if strings.HasPrefix(full, emitted) {
 		return full[len(emitted):]
 	}
-	// 前缀对不上（上游中途改写过），已发的收不回，不再补发以免重复。
-	logf("[stream] 收尾补发放弃：已发内容不是最终正文的前缀（已发 %d 字节，最终 %d 字节，公共前缀 %d 字节）",
-		len(emitted), len(full), commonPrefixLen(full, emitted))
-	return ""
+	resume, cp, cost := resyncOffset(emitted, full)
+	logf("[stream] trailing flush resynced: emitted=%d bytes final=%d bytes common_prefix=%d resume=%d cost=%d",
+		len(emitted), len(full), cp, resume, cost)
+	return full[resume:]
 }
 
 // handleResponses implements OpenAI's /v1/responses (Codex CLI format).
 func handleResponses(w http.ResponseWriter, r *http.Request) {
 	body, status, err := readAPIBody(w, r)
 	if err != nil {
+		logGatewayRejected("responses", "", status, err.Error())
 		writeJSON(w, status, map[string]interface{}{"error": map[string]string{"message": err.Error()}})
 		return
 	}
 	var req map[string]interface{}
 	if err := json.Unmarshal(body, &req); err != nil {
+		logGatewayRejected("responses", "", http.StatusBadRequest, "invalid JSON")
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": "invalid JSON"}})
 		return
 	}
@@ -499,6 +532,7 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 	modelName, modelCfg, err := resolveModel(modelInput)
 	if err != nil {
+		logGatewayRejected("responses", modelInput, http.StatusBadRequest, err.Error())
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": err.Error()}})
 		return
 	}
@@ -528,6 +562,7 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := rejectUnsupported(req, messages); err != nil {
+		logGatewayRejected("responses", modelName, http.StatusBadRequest, err.Error())
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
 			"message": err.Error(), "type": "invalid_request_error"}})
 		return
@@ -535,6 +570,7 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 
 	images, err := collectImages(messages, "")
 	if err != nil {
+		logGatewayRejected("responses", modelName, http.StatusBadRequest, err.Error())
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{
 			"message": err.Error(), "type": "invalid_request_error"}})
 		return
@@ -542,6 +578,7 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 
 	prompt, latest := messagesToPrompt(messages, tools, req["tool_choice"])
 	if strings.TrimSpace(prompt) == "" && len(images) == 0 {
+		logGatewayRejected("responses", modelName, http.StatusBadRequest, "empty input")
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": "empty input"}})
 		return
 	}

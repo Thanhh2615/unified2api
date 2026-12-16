@@ -15,7 +15,7 @@ import (
 
 const (
 	providerID      hub.ProviderID = "chatgpt"
-	embeddedVersion                = engine.Version
+	embeddedVersion                = "v2.1.0"
 	embeddedCommit                 = "4b99d6435bcad15217e8a4dc5e5764b9aa30b3d7"
 )
 
@@ -220,6 +220,9 @@ func (p *Provider) Models(ctx context.Context) ([]hub.ProviderModel, error) {
 	scope := scopeFromContext(ctx)
 	var entries []engine.ModelInfo
 	if rt := p.getRuntime(); rt != nil {
+		if p.Enabled() {
+			rt.EnsureCatalogLoaded(ctx)
+		}
 		entries = rt.Models(scope)
 	} else {
 		mode := scope.Mode

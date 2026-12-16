@@ -173,11 +173,11 @@ func TestUpstream429PropagatesRetryAfterHeader(t *testing.T) {
 	defer func() { runner = old }()
 
 	for _, tc := range []struct {
-		name      string
-		body      string
-		handler   gin.HandlerFunc
-		retrySec  time.Duration
-		wantHdr   string
+		name     string
+		body     string
+		handler  gin.HandlerFunc
+		retrySec time.Duration
+		wantHdr  string
 	}{
 		{"chat with retry-after", `{"messages":[{"role":"user","content":"hi"}]}`, OpenAIChat, 44200 * time.Millisecond, "45"},
 		{"responses with retry-after", `{"input":"hi"}`, OpenAIResponses, 12 * time.Second, "12"},

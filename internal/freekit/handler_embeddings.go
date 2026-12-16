@@ -3,6 +3,7 @@ package freekit
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"time"
@@ -70,12 +71,14 @@ func serveTaskRequest[Req taskRequestModel, Res any](
 	decode func([]byte) (Req, error),
 	call func(context.Context, *http.Client, string, KeyConfig, Req) (Res, *UsageInfo, error),
 ) {
-	body, ok := readLimitedRequestBody(w, r, rt.MaxBodyBytes(), protocolOpenAIChat)
+	body, ok := rt.readLimitedRequestBody(w, r, rt.MaxBodyBytes(), protocolOpenAIChat, task)
 	if !ok {
 		return
 	}
 	req, err := decode(body)
 	if err != nil {
+		status, code := rejectedProtocolStatus(err, http.StatusBadRequest, "invalid_json")
+		rt.logRejectedRequest(task, extractModelHint(body), status, err.Error(), fmt.Sprintf("[FreeKit/%s] rejected request: invalid %s payload (%s)", rt.spec.ID, task, code))
 		rt.writeTaskCallError(w, err, 0)
 		return
 	}
@@ -84,6 +87,8 @@ func serveTaskRequest[Req taskRequestModel, Res any](
 	// payloads carry no thinking/max_tokens knobs, so it is intentionally dropped.
 	resolved, _, modelErr := rt.resolveRequestModel(req.TaskModel(), rt.Config())
 	if modelErr != nil {
+		status, code := rejectedProtocolStatus(modelErr, http.StatusBadRequest, "invalid_model")
+		rt.logRejectedRequest(task, req.TaskModel(), status, modelErr.Error(), fmt.Sprintf("[FreeKit/%s] rejected request: model resolution failed (%s)", rt.spec.ID, code))
 		rt.writeTaskCallError(w, modelErr, 0)
 		return
 	}

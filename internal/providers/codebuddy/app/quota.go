@@ -17,11 +17,11 @@ import (
 )
 
 const (
-	billingResourcePath       = "/v2/billing/meter/get-user-resource"
-	billingEnterprisePath     = "/v2/billing/meter/get-enterprise-user-usage"
-	billingCheckinStatusPath  = "/v2/billing/meter/checkin-activity-status"
-	billingDailyCheckinPath   = "/v2/billing/meter/daily-checkin"
-	billingResourceProduct    = "p_tcaca"
+	billingResourcePath      = "/v2/billing/meter/get-user-resource"
+	billingEnterprisePath    = "/v2/billing/meter/get-enterprise-user-usage"
+	billingCheckinStatusPath = "/v2/billing/meter/checkin-activity-status"
+	billingDailyCheckinPath  = "/v2/billing/meter/daily-checkin"
+	billingResourceProduct   = "p_tcaca"
 )
 
 var (

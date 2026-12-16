@@ -25,6 +25,25 @@ import (
 //
 // 只认行首的已知标签、跳过代码围栏里的内容：用户让模型写 HTML/JSX 时别误伤。
 
+const (
+	googleUserContentPrefix     = "http://googleusercontent.com/"
+	imageAgentTagPrefix         = "image_agent_tag_"
+	imageGenSrcPrefix           = "image_generation_content/"
+	actionCardPlaceholderPrefix = "http://googleusercontent.com/action_card_content/"
+)
+
+// uiFrameData holds per-frame metadata needed while rendering UI components.
+type uiFrameData struct {
+	videos      [][]uiVideo
+	images      map[string]uiImage
+	omitCaption bool
+}
+
+// uiImage represents an inline/agent web image with thumbnail, page URL, and credit.
+type uiImage struct {
+	Thumb, Page, Credit string
+}
+
 // uiVideo 是视频轮播里的一条。
 type uiVideo struct {
 	Title, URL, Channel string
@@ -32,25 +51,49 @@ type uiVideo struct {
 
 var uiBlockTags = map[string]bool{
 	"Sequence": true, "Steps": true, "Carousel": true, "ElicitationsGroup": true,
-	"FollowUp": true, "TemplateWidget": true, "Image": true,
+	"FollowUp": true, "TemplateWidget": true, "Timeline": true, "Image": true,
 }
 
 var (
-	uiOpenRe         = regexp.MustCompile(`^<([A-Z][A-Za-z]*)(?:[\s/>]|$)`)
-	uiAttrRe         = regexp.MustCompile(`([A-Za-z_][\w-]*)="([^"]*)"`)
-	uiVideoRe        = regexp.MustCompile(`^youtube_video_(\d+)$`)
-	inlineImageTagRe = regexp.MustCompile(`<Image(?:\s+[^>]*)?/>([ \t]*)`)
+	uiOpenRe          = regexp.MustCompile(`^<([A-Z][A-Za-z]*)(?:[\s/>]|$)`)
+	uiAttrRe          = regexp.MustCompile(`([A-Za-z_][\w-]*)="([^"]*)"`)
+	uiVideoRe         = regexp.MustCompile(`^youtube_video_(\d+)$`)
+	inlineImageTagRe  = regexp.MustCompile(`<Image(?:\s+[^>]*)?/>([ \t]*)`)
+	uiNumberedLabelRe = regexp.MustCompile(`^\d+\.\s`)
 )
 
-// imagesInLine extracts image_agent_tag_* -> https URL mappings from a wrb.fr frame when present.
-func imagesInLine(line string) map[string]string {
+func imageTagSrc(attrs map[string]string) string {
+	return strings.TrimPrefix(strings.TrimSpace(attrs["src"]), googleUserContentPrefix)
+}
+
+// imagesInLine extracts image_agent_tag_* -> uiImage mappings from a wrb.fr frame when present.
+func imagesInLine(line string) map[string]uiImage {
 	inner := innerOfLine(line)
 	cand := jsonIndex(jsonIndex(inner, 4), 0)
 	extra := jsonIndex(cand, 12)
 	if extra == nil {
 		return nil
 	}
-	out := map[string]string{}
+	out := map[string]uiImage{}
+	if items, _ := jsonIndex(extra, 1).([]interface{}); len(items) > 0 {
+		for _, it := range items {
+			key, _ := jsonIndex(jsonIndex(it, 7), 0).(string)
+			key = strings.TrimPrefix(key, googleUserContentPrefix)
+			thumb, _ := jsonIndex(jsonIndex(jsonIndex(it, 3), 0), 0).(string)
+			if !strings.HasPrefix(key, imageAgentTagPrefix) || !strings.HasPrefix(thumb, "https://") {
+				continue
+			}
+			page, _ := jsonIndex(jsonIndex(jsonIndex(it, 1), 0), 0).(string)
+			credit, _ := jsonIndex(jsonIndex(it, 1), 5).(string)
+			if credit == "" {
+				credit, _ = jsonIndex(jsonIndex(it, 0), 10).(string)
+			}
+			if !strings.HasPrefix(page, "https://") && !strings.HasPrefix(page, "http://") {
+				page = ""
+			}
+			out[key] = uiImage{Thumb: thumb, Page: page, Credit: credit}
+		}
+	}
 	collectAgentImageURLs(extra, 0, out)
 	if len(out) == 0 {
 		return nil
@@ -58,7 +101,7 @@ func imagesInLine(line string) map[string]string {
 	return out
 }
 
-func collectAgentImageURLs(v interface{}, depth int, out map[string]string) {
+func collectAgentImageURLs(v interface{}, depth int, out map[string]uiImage) {
 	if depth > 8 || v == nil {
 		return
 	}
@@ -68,14 +111,19 @@ func collectAgentImageURLs(v interface{}, depth int, out map[string]string) {
 	}
 	var tagID string
 	for _, elem := range arr {
-		if s, ok := elem.(string); ok && strings.HasPrefix(s, "image_agent_tag_") {
-			tagID = s
-			break
+		if s, ok := elem.(string); ok {
+			trimmed := strings.TrimPrefix(s, googleUserContentPrefix)
+			if strings.HasPrefix(trimmed, imageAgentTagPrefix) {
+				tagID = trimmed
+				break
+			}
 		}
 	}
 	if tagID != "" {
-		if u := findFirstPublicImageURL(arr, 0); u != "" {
-			out[tagID] = u
+		if _, exists := out[tagID]; !exists {
+			if u := findFirstPublicImageURL(arr, 0); u != "" {
+				out[tagID] = uiImage{Thumb: u}
+			}
 		}
 	}
 	for _, elem := range arr {
@@ -155,10 +203,18 @@ func jsonIndex(v interface{}, i int) interface{} {
 // final=false 用于流式：没闭合的组件、以及末尾一行可能是组件开头的半截，都从那里截断不输出，
 // 等后续帧补全再渲染。这样每次的输出都是最终输出的前缀，deltaTracker 的前缀 diff 照常成立。
 func renderUIMarkup(text string, videos [][]uiVideo, final bool) string {
-	return renderUIMarkupWithImages(text, videos, nil, final)
+	return renderUIMarkupData(text, uiFrameData{videos: videos}, final)
 }
 
 func renderUIMarkupWithImages(text string, videos [][]uiVideo, images map[string]string, final bool) string {
+	imgMap := make(map[string]uiImage, len(images))
+	for k, v := range images {
+		imgMap[k] = uiImage{Thumb: v}
+	}
+	return renderUIMarkupData(text, uiFrameData{videos: videos, images: imgMap, omitCaption: true}, final)
+}
+
+func renderUIMarkupData(text string, data uiFrameData, final bool) string {
 	if !strings.Contains(text, "<") {
 		return text
 	}
@@ -183,12 +239,12 @@ func renderUIMarkupWithImages(text string, videos [][]uiVideo, images map[string
 		}
 		m := uiOpenRe.FindStringSubmatch(trimmed)
 		if m == nil || !uiBlockTags[m[1]] {
-			out = append(out, renderInlineImageTags(line, images, final || !last))
+			out = append(out, renderInlineImageTags(line, data.images, final || !last))
 			continue
 		}
 		name := m[1]
 		if name == "Image" && !strings.HasSuffix(trimmed, "/>") && strings.Contains(trimmed, "/>") {
-			out = append(out, renderInlineImageTags(line, images, final || !last))
+			out = append(out, renderInlineImageTags(line, data.images, final || !last))
 			continue
 		}
 		end := -1
@@ -216,7 +272,7 @@ func renderUIMarkupWithImages(text string, videos [][]uiVideo, images map[string
 			i = end
 			continue
 		}
-		rendered := renderUIBlock(name, uiAttrs(trimmed), body, videos, images)
+		rendered := renderUIBlock(name, uiAttrs(trimmed), body, data)
 		if rendered == "" {
 			// 整块丢弃时顺带吞掉后面一个空行，免得留下连续空行
 			if end+1 < len(lines) && strings.TrimSpace(lines[end+1]) == "" && len(out) > 0 && strings.TrimSpace(out[len(out)-1]) == "" {
@@ -230,7 +286,7 @@ func renderUIMarkupWithImages(text string, videos [][]uiVideo, images map[string
 	return strings.Join(out, "\n")
 }
 
-func renderInlineImageTags(line string, images map[string]string, lineComplete bool) string {
+func renderInlineImageTags(line string, images map[string]uiImage, lineComplete bool) string {
 	if !strings.Contains(line, "<") {
 		return line
 	}
@@ -241,7 +297,7 @@ func renderInlineImageTags(line string, images map[string]string, lineComplete b
 			if len(sub) > 1 {
 				trailing = sub[1]
 			}
-			rendered := renderUIImageTag(uiAttrs(match), images)
+			rendered := renderInlineUIImageTag(uiAttrs(match), images)
 			if rendered == "" {
 				return ""
 			}
@@ -273,19 +329,19 @@ func isPartialImageTag(tail string) bool {
 	return next == ' ' || next == '\t' || next == '/'
 }
 
-func renderUIImageTag(attrs map[string]string, images map[string]string) string {
-	src := strings.TrimSpace(attrs["src"])
+func renderInlineUIImageTag(attrs map[string]string, images map[string]uiImage) string {
+	src := imageTagSrc(attrs)
 	if src == "" {
 		return ""
 	}
-	url := ""
+	target := ""
 	if (strings.HasPrefix(src, "https://") || strings.HasPrefix(src, "http://")) &&
 		!strings.HasPrefix(src, imageGenPlaceholderPrefix) {
-		url = src
-	} else if u, ok := images[src]; ok && (strings.HasPrefix(u, "https://") || strings.HasPrefix(u, "http://")) {
-		url = u
+		target = src
+	} else if img, ok := images[src]; ok && (strings.HasPrefix(img.Thumb, "https://") || strings.HasPrefix(img.Thumb, "http://")) {
+		target = img.Thumb
 	}
-	if url == "" {
+	if target == "" {
 		return ""
 	}
 	alt := strings.TrimSpace(attrs["alt"])
@@ -295,8 +351,7 @@ func renderUIImageTag(attrs map[string]string, images map[string]string) string 
 	if alt == "" {
 		alt = "image"
 	}
-	alt = strings.NewReplacer("[", "\\[", "]", "\\]").Replace(alt)
-	return "![" + alt + "](" + url + ")"
+	return "![" + mdEscapeBrackets(alt) + "](" + mdURL(target) + ")"
 }
 
 // uiMaybeOpening 判断一行（可能是半截）会不会是已知组件的开头。
@@ -345,31 +400,70 @@ func uiBlockWellFormed(name, open string, body []string) bool {
 			}
 		}
 	case "Sequence", "Steps":
-		inStep := false
-		for _, l := range body {
-			t := strings.TrimSpace(l)
-			switch {
-			case inStep && t == "</Step>":
-				inStep = false
-			case inStep:
-			case strings.HasPrefix(t, "<Step") && strings.HasSuffix(t, "/>"):
-			case strings.HasPrefix(t, "<Step") && strings.HasSuffix(t, ">"):
-				inStep = true
-			case t != "":
-				return false
-			}
+		return uiChildrenWellFormed(body, "Step")
+	case "Timeline":
+		return uiChildrenWellFormed(body, "TimelineEvent")
+	case "Image":
+		if !strings.HasSuffix(open, "/>") {
+			return false
 		}
-		return !inStep
+		src := imageTagSrc(uiAttrs(open))
+		return strings.HasPrefix(src, imageAgentTagPrefix) ||
+			strings.HasPrefix(src, imageGenSrcPrefix) ||
+			((strings.HasPrefix(src, "https://") || strings.HasPrefix(src, "http://")) && !strings.HasPrefix(src, imageGenPlaceholderPrefix))
 	}
 	return true
 }
 
-func renderUIBlock(name string, attrs map[string]string, body []string, videos [][]uiVideo, images map[string]string) string {
+func uiChildrenWellFormed(body []string, child string) bool {
+	open, closeTag := "<"+child, "</"+child+">"
+	inChild := false
+	for _, l := range body {
+		t := strings.TrimSpace(l)
+		switch {
+		case inChild && t == closeTag:
+			inChild = false
+		case inChild:
+		case strings.HasPrefix(t, open) && strings.HasSuffix(t, "/>"):
+		case strings.HasPrefix(t, open) && strings.HasSuffix(t, ">"):
+			inChild = true
+		case t != "":
+			return false
+		}
+	}
+	return !inChild
+}
+
+type uiChild struct {
+	attrs   map[string]string
+	content []string
+}
+
+func uiChildItems(body []string, child string) []uiChild {
+	open, closeTag := "<"+child, "</"+child+">"
+	var items []uiChild
+	for i := 0; i < len(body); i++ {
+		t := strings.TrimSpace(body[i])
+		if !strings.HasPrefix(t, open) {
+			continue
+		}
+		it := uiChild{attrs: uiAttrs(t)}
+		if !strings.HasSuffix(t, "/>") {
+			for i++; i < len(body) && strings.TrimSpace(body[i]) != closeTag; i++ {
+				it.content = append(it.content, body[i])
+			}
+		}
+		items = append(items, it)
+	}
+	return items
+}
+
+func renderUIBlock(name string, attrs map[string]string, body []string, data uiFrameData) string {
 	switch name {
 	case "Sequence", "Steps":
 		return renderUISequence(body)
 	case "Carousel":
-		return renderUICarousel(body, videos)
+		return renderUICarousel(body, data.videos)
 	case "ElicitationsGroup":
 		var b strings.Builder
 		b.WriteString(attrs["message"])
@@ -384,34 +478,110 @@ func renderUIBlock(name string, attrs map[string]string, body []string, videos [
 		return attrs["label"]
 	case "TemplateWidget":
 		return renderUITemplate(attrs, body)
+	case "Timeline":
+		return renderUITimeline(body)
 	case "Image":
-		return renderUIImageTag(attrs, images)
+		return renderUIImage(attrs, data.images, !data.omitCaption)
 	}
 	return ""
+}
+
+func renderUIImage(attrs map[string]string, images map[string]uiImage, includeCaption bool) string {
+	src := imageTagSrc(attrs)
+	if (strings.HasPrefix(src, "https://") || strings.HasPrefix(src, "http://")) &&
+		!strings.HasPrefix(src, imageGenPlaceholderPrefix) {
+		alt := attrs["alt"]
+		if alt == "" {
+			alt = attrs["caption"]
+		}
+		if alt == "" {
+			alt = "image"
+		}
+		return "![" + mdEscapeBrackets(alt) + "](" + mdURL(src) + ")"
+	}
+	if !strings.HasPrefix(src, imageAgentTagPrefix) {
+		return ""
+	}
+	caption := attrs["caption"]
+	img, ok := images[src]
+	var parts []string
+	if ok {
+		alt := attrs["alt"]
+		if alt == "" {
+			alt = caption
+		}
+		if alt == "" {
+			alt = "image"
+		}
+		md := "![" + mdEscape(alt) + "](" + mdURL(img.Thumb) + ")"
+		if img.Page != "" {
+			md = "[" + md + "](" + mdURL(img.Page) + ")"
+		}
+		parts = append(parts, md)
+	} else if len(images) == 0 {
+		return ""
+	}
+	if includeCaption || !ok {
+		desc := caption
+		if ok && img.Credit != "" {
+			if desc != "" {
+				desc += " — "
+			}
+			desc += img.Credit
+		}
+		if desc == "" && !ok {
+			desc = attrs["alt"]
+		}
+		if desc != "" {
+			parts = append(parts, "*"+mdEscape(desc)+"*")
+		}
+	}
+	return strings.Join(parts, "\n\n")
+}
+
+func mdEscapeBrackets(s string) string {
+	return strings.NewReplacer("[", `\[`, "]", `\]`).Replace(s)
+}
+
+func mdEscape(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `[`, `\[`, `]`, `\]`, `*`, `\*`).Replace(s)
+}
+
+func mdURL(u string) string {
+	return strings.NewReplacer("(", "%28", ")", "%29", " ", "%20", "\n", "", "\r", "").Replace(u)
+}
+
+func renderUITimeline(body []string) string {
+	var parts []string
+	for _, it := range uiChildItems(body, "TimelineEvent") {
+		item := "- **" + it.attrs["title"] + "**"
+		if tm := it.attrs["time"]; tm != "" {
+			item += "\n  *" + tm + "*"
+		}
+		if c := strings.TrimSpace(dedent(it.content)); c != "" {
+			lines := strings.Split(c, "\n")
+			for i, l := range lines {
+				if strings.TrimSpace(l) != "" {
+					lines[i] = "  " + l
+				}
+			}
+			item += "\n\n" + strings.Join(lines, "\n")
+		}
+		parts = append(parts, item)
+	}
+	return strings.Join(parts, "\n\n")
 }
 
 // renderUISequence 把 <Step> 渲染成带序号的粗体小标题 + 正文。
 func renderUISequence(body []string) string {
 	var parts []string
-	n := 0
-	for i := 0; i < len(body); i++ {
-		t := strings.TrimSpace(body[i])
-		if !strings.HasPrefix(t, "<Step") {
-			continue
-		}
-		a := uiAttrs(t)
-		var content []string
-		if !strings.HasSuffix(t, "/>") {
-			for i++; i < len(body) && strings.TrimSpace(body[i]) != "</Step>"; i++ {
-				content = append(content, body[i])
-			}
-		}
-		n++
-		head := "**" + strconv.Itoa(n) + ". " + a["title"] + "**"
+	for i, it := range uiChildItems(body, "Step") {
+		a := it.attrs
+		head := "**" + strconv.Itoa(i+1) + ". " + a["title"] + "**"
 		if a["subtitle"] != "" {
 			head += " — " + a["subtitle"]
 		}
-		if c := strings.TrimSpace(dedent(content)); c != "" {
+		if c := strings.TrimSpace(dedent(it.content)); c != "" {
 			head += "\n\n" + c
 		}
 		parts = append(parts, head)
@@ -474,7 +644,94 @@ func renderUITemplate(attrs map[string]string, body []string) string {
 			return head + strings.TrimRight(b.String(), "\n")
 		}
 	}
+	if attrs["templateName"] == "component_library" {
+		js := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(raw, "```json"), "```"), "```")
+		if md, ok := renderUIComponents(js); ok {
+			if attrs["hide_header"] == "true" {
+				head = ""
+			}
+			return head + md
+		}
+	}
 	return strings.TrimSpace(head + raw)
+}
+
+type uiComponent struct {
+	Type       string        `json:"type"`
+	Title      string        `json:"title"`
+	Subtitle   string        `json:"subtitle"`
+	Text       string        `json:"text"`
+	Tone       string        `json:"tone"`
+	Label      string        `json:"label"`
+	Value      *float64      `json:"value"`
+	ValueLabel string        `json:"value_label"`
+	Children   []uiComponent `json:"children"`
+}
+
+func renderUIComponents(js string) (string, bool) {
+	var root uiComponent
+	if json.Unmarshal([]byte(js), &root) != nil || len(root.Children) == 0 {
+		return "", false
+	}
+	var blocks []string
+	if !renderUIComponentNodes(root.Children, &blocks) || len(blocks) == 0 {
+		return "", false
+	}
+	return strings.Join(blocks, "\n\n"), true
+}
+
+func renderUIComponentNodes(nodes []uiComponent, blocks *[]string) bool {
+	var items []string
+	flush := func() {
+		if len(items) > 0 {
+			*blocks = append(*blocks, strings.Join(items, "\n"))
+			items = nil
+		}
+	}
+	for _, n := range nodes {
+		switch n.Type {
+		case "heading":
+			flush()
+			if n.Title != "" {
+				*blocks = append(*blocks, "**"+mdEscape(n.Title)+"**")
+			}
+			if n.Subtitle != "" {
+				*blocks = append(*blocks, "*"+mdEscape(n.Subtitle)+"*")
+			}
+		case "progress":
+			v := n.ValueLabel
+			if v == "" && n.Value != nil {
+				v = strconv.FormatFloat(*n.Value, 'f', -1, 64)
+			}
+			item := n.Label
+			if v != "" {
+				item += " — " + v
+			}
+			if !uiNumberedLabelRe.MatchString(item) {
+				item = "- " + item
+			}
+			items = append(items, item)
+		case "text":
+			flush()
+			if n.Text == "" {
+				continue
+			}
+			if n.Tone == "muted" {
+				*blocks = append(*blocks, "*"+mdEscape(n.Text)+"*")
+			} else {
+				*blocks = append(*blocks, n.Text)
+			}
+		case "stack":
+			flush()
+			if !renderUIComponentNodes(n.Children, blocks) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	flush()
+	return true
 }
 
 // dedent 去掉各行共同的前导空白。
@@ -503,44 +760,46 @@ func dedent(lines []string) string {
 	return strings.Join(out, "\n")
 }
 
-// renderedTextsInLine 是 textsInLine 加组件渲染、去生图占位链。视频数据只在正文里有轮播时才去解析。
 func renderedTextsInLine(line string, final bool) []string {
 	ts := textsInLine(line)
-	var videos [][]uiVideo
-	var images map[string]string
+	var data uiFrameData
 	for i, t := range ts {
-		if videos == nil && strings.Contains(t, "<Carousel") {
-			videos = videosInLine(line)
+		if data.videos == nil && strings.Contains(t, "<Carousel") {
+			data.videos = videosInLine(line)
 		}
-		if images == nil && strings.Contains(t, "<Image") {
-			images = imagesInLine(line)
+		if data.images == nil && strings.Contains(t, "<Image") {
+			data.images = imagesInLine(line)
 		}
-		ts[i] = stripImagePlaceholders(renderUIMarkupWithImages(t, videos, images, final), final)
+		ts[i] = stripImagePlaceholders(renderUIMarkupData(t, data, final), final)
 	}
 	return ts
 }
 
-// 生图回复的正文里带一行 http://googleusercontent.com/image_generation_content/0_N，
-// 是网页前端放图片的占位，打不开。真图我们另行下载附在末尾，这行对客户端只是噪音。
-var imagePlaceholderRe = regexp.MustCompile(regexp.QuoteMeta(imageGenPlaceholderPrefix) + `\d+(?:_\d+)?[ \t]*\n?`)
+var (
+	placeholderPrefixes = []string{imageGenPlaceholderPrefix, actionCardPlaceholderPrefix}
+	imagePlaceholderRe  = regexp.MustCompile(`(?:` + regexp.QuoteMeta(imageGenPlaceholderPrefix) + `|` +
+		regexp.QuoteMeta(actionCardPlaceholderPrefix) + `)\d+(?:_\d+)?[ \t]*\n?`)
+)
 
-// stripImagePlaceholders 去掉正文里的生图占位链，位置不限。
-// final=false 时末尾若是占位链的半截前缀先扣住，免得流式把半条链吐出去。
 func stripImagePlaceholders(text string, final bool) string {
 	if !final {
-		// 占位链一直延伸到末尾时还可能在长（0_ → 0_480），整段扣住
-		if i := strings.LastIndex(text, imageGenPlaceholderPrefix); i >= 0 &&
-			strings.Trim(text[i+len(imageGenPlaceholderPrefix):], "0123456789_") == "" {
-			text = text[:i]
+		for _, p := range placeholderPrefixes {
+			if i := strings.LastIndex(text, p); i >= 0 && strings.Trim(text[i+len(p):], "0123456789_") == "" {
+				text = text[:i]
+			}
 		}
 	}
-	if strings.Contains(text, imageGenPlaceholderPrefix) {
+	if strings.Contains(text, googleUserContentPrefix) {
 		text = imagePlaceholderRe.ReplaceAllString(text, "")
 	}
 	if !final {
-		tail := text[strings.LastIndexAny(text, " \t\n")+1:]
-		if tail != "" && strings.HasPrefix(imageGenPlaceholderPrefix, tail) {
-			text = text[:len(text)-len(tail)]
+		if tail := text[strings.LastIndexAny(text, " \t\n")+1:]; tail != "" {
+			for _, p := range placeholderPrefixes {
+				if strings.HasPrefix(p, tail) {
+					text = text[:len(text)-len(tail)]
+					break
+				}
+			}
 		}
 	}
 	return text

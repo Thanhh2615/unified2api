@@ -17,6 +17,10 @@ import (
 // 用途：付费号缺 botguard 时部分 mode 会挂起，要补 inner[49]=40；免费号不需要，补了反而让
 // 临时对话失效（见 applyNoHangSlots）。
 
+// tierWorkspace marks Google Workspace accounts (#146): jSf9Qc returns
+// BardErrorInfo 1007 so numeric tier is unavailable; cache stably as non-paid.
+const tierWorkspace = -1
+
 const (
 	tierTTL      = 12 * time.Hour   // 档位基本不变
 	tierRetryTTL = 10 * time.Minute // 查失败时多久后再查，期间按「不知道」处理
@@ -50,8 +54,8 @@ func accountTier(cookie, sapisid, xsrf, proxyURL string, authuser int) int {
 
 	t, err := fetchTierFn(cookie, sapisid, xsrf, proxyURL, authuser)
 	e := tierEntry{tier: t, fetched: time.Now(), ttl: tierTTL}
-	if err != nil || t <= 0 {
-		logf("[tier] 查账号档位失败，按未知处理: %v", err)
+	if err != nil || (t <= 0 && t != tierWorkspace) {
+		logf("[tier] failed querying account tier; treating as unknown: %v", err)
 		e = tierEntry{tier: 0, fetched: time.Now(), ttl: tierRetryTTL}
 	}
 	tierMu.Lock()
@@ -97,12 +101,12 @@ func accountQuotaReset(accountID int64) (time.Time, bool) {
 	proxyURL := proxyURLByID(a.ProxyID)
 	xsrf, err := getXSRF(a.Cookie, a.AuthUser, proxyURL)
 	if err != nil || xsrf == "" {
-		logf("[strict_model] 账号 #%d 查用量拿不到 XSRF: %v", accountID, err)
+		logf("[strict_model] account #%d failed acquiring XSRF for usage query: %v", accountID, err)
 		return time.Time{}, false
 	}
 	body, err := fetchUsage(a.Cookie, extractSAPISID(a.Cookie), xsrf, proxyURL, a.AuthUser)
 	if err != nil {
-		logf("[strict_model] 账号 #%d 查用量失败: %v", accountID, err)
+		logf("[strict_model] account #%d failed querying usage: %v", accountID, err)
 		return time.Time{}, false
 	}
 	return exhaustedQuotaReset(body)
@@ -152,6 +156,9 @@ func exhaustedQuotaReset(body string) (time.Time, bool) {
 }
 
 func parseTierPayload(body string) (int, error) {
+	if hasBardError(body, 1007) {
+		return tierWorkspace, nil
+	}
 	for _, p := range wrbPayloads(body) {
 		if len(p) == 0 {
 			continue

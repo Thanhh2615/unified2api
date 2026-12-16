@@ -5,7 +5,6 @@ import (
 	"encoding/hex"
 	"fmt"
 	"net/http"
-	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -124,8 +123,16 @@ var (
 	stdlibClientCache sync.Map // proxyURL|超时秒数 -> *http.Client
 )
 
+type failClosedProxyTransport struct {
+	err error
+}
+
+func (f failClosedProxyTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, f.err
+}
+
 // getStdlibClient returns an http.Client routed through proxyURL.
-// proxyURL must not be empty (caller checks).
+// proxyURL must not be empty (caller checks) and fails closed if invalid.
 func getStdlibClient(proxyURL string) *http.Client {
 	// 同 getTLSClient：超时进 key，面板改超时后换新客户端。
 	timeout := rtCfg().RequestTimeout
@@ -133,20 +140,26 @@ func getStdlibClient(proxyURL string) *http.Client {
 	if cached, ok := stdlibClientCache.Load(key); ok {
 		return cached.(*http.Client)
 	}
-	t := &http.Transport{
-		MaxIdleConns:        100,
-		MaxIdleConnsPerHost: 20,
-		IdleConnTimeout:     90 * time.Second,
-		DisableCompression:  false,
-		// 走代理时不强求 HTTP/2，部分代理不支持。
-		ForceAttemptHTTP2: false,
-	}
-	if u, err := url.Parse(proxyURL); err == nil {
-		t.Proxy = http.ProxyURL(u)
+	parsed, parseErr := parseValidatedProxyURL(proxyURL)
+	var tr http.RoundTripper
+	if parseErr != nil {
+		// Fail closed so malformed proxy URLs can never silently fall back to direct egress.
+		tr = failClosedProxyTransport{err: fmt.Errorf("invalid proxy URL %q: %w", maskProxyUserinfo(proxyURL), parseErr)}
+	} else {
+		t := &http.Transport{
+			MaxIdleConns:        100,
+			MaxIdleConnsPerHost: 20,
+			IdleConnTimeout:     90 * time.Second,
+			DisableCompression:  false,
+			// 走代理时不强求 HTTP/2，部分代理不支持。
+			ForceAttemptHTTP2: false,
+			Proxy:             http.ProxyURL(parsed),
+		}
+		tr = t
 	}
 	c := &http.Client{
 		Timeout:   time.Duration(timeout) * time.Second,
-		Transport: t,
+		Transport: tr,
 		// 跟 tls-client 一致：不自动跟随重定向（302 是诊断信号）
 		CheckRedirect: func(req *http.Request, via []*http.Request) error {
 			return http.ErrUseLastResponse

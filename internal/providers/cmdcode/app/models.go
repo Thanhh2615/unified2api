@@ -210,6 +210,9 @@ func modelInfoFromProvider(m CCProviderModel) ModelInfo {
 		Category:         m.Category,
 		MinimumPlanSet:   m.MinimumPlanSet,
 	}
+	if out.ContextWindow > 0 && out.MaxOutputTokens >= out.ContextWindow {
+		out.MaxOutputTokens = 0
+	}
 	if m.ZDR != nil {
 		zdr := *m.ZDR
 		out.ZDR = &zdr

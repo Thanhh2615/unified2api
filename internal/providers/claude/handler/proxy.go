@@ -88,13 +88,13 @@ func buildReverseProxy() *httputil.ReverseProxy {
 			if pc, ok := r.Context().Value(ctxKey{}).(*proxyCtx); ok && pc.usage != nil {
 				pc.usage.DurationMs = time.Since(pc.usage.CreatedAt).Milliseconds()
 				if saveErr := repository.InsertUsage(*pc.usage); saveErr != nil {
-					slog.Error("[用量统计] 保存失败请求用量失败", "err", saveErr)
+					slog.Error("[claude-usage] failed saving failed request usage", "err", saveErr)
 				}
 			}
 			if errors.Is(err, context.Canceled) || errors.Is(err, http.ErrAbortHandler) {
 				return
 			}
-			slog.Error("[反代] 上游请求失败", "method", r.Method, "url", r.URL.String(), "err", err)
+			slog.Error("[claude-proxy] upstream request failed", "method", r.Method, "url", r.URL.String(), "err", err)
 			http.Error(w, fmt.Sprintf("upstream error: %s", utils.Truncate(err.Error(), 100)), http.StatusBadGateway)
 		},
 	}
@@ -224,7 +224,7 @@ func proxyModifyResponse(resp *http.Response) error {
 	if pc.usage != nil {
 		pc.usage.DurationMs = time.Since(pc.usage.CreatedAt).Milliseconds()
 		if err := repository.InsertUsage(*pc.usage); err != nil {
-			slog.Error("[用量统计] 保存非流式响应记录失败", "err", err)
+			slog.Error("[claude-usage] failed saving non-stream response usage", "err", err)
 		}
 		pc.usage = nil
 	}
@@ -248,7 +248,7 @@ func proxyModifyResponse(resp *http.Response) error {
 	}
 	if len(data) > maxRewriteBody {
 		// 超限时拼回已读内容并透传。
-		slog.Info("[反代] 响应过大，跳过域名改写直接透传", "limit_mb", maxRewriteBody>>20, "content_type", ct)
+		slog.Info("[claude-proxy] response exceeds rewrite limit; streaming raw body", "limit_mb", maxRewriteBody>>20, "content_type", ct)
 		resp.Body = readCloserPair{io.MultiReader(bytes.NewReader(data), resp.Body), resp.Body}
 		return nil
 	}
@@ -462,7 +462,7 @@ func ServeMirrorReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool
 		body, err := io.ReadAll(r.Body)
 		r.Body.Close()
 		if err != nil {
-			http.Error(w, "无法读取对话内容", http.StatusBadRequest)
+			http.Error(w, "failed reading completion request body", http.StatusBadRequest)
 			return
 		}
 		r.Body = io.NopCloser(bytes.NewReader(body))
@@ -477,7 +477,7 @@ func ServeMirrorReverseProxy(w http.ResponseWriter, r *http.Request, onMain bool
 			} `json:"personalized_styles"`
 		}
 		if err := json.Unmarshal(body, &message); err != nil {
-			http.Error(w, "对话内容格式错误", http.StatusBadRequest)
+			http.Error(w, "invalid completion JSON payload", http.StatusBadRequest)
 			return
 		}
 		pc.inputTokens = utils.EstimateTokens(message.Prompt)

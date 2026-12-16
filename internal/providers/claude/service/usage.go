@@ -54,7 +54,7 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 				} `json:"delta"`
 			}
 			if err := json.Unmarshal(decoder.Event().Data, &event); err != nil {
-				slog.Warn("[账号用量] 解析失败", "email", record.Account, "response", utils.RedactMedia(string(decoder.Event().Data)), "err", err)
+				slog.Warn("[claude-usage] failed decoding SSE event", "email", record.Account, "response", utils.RedactMedia(string(decoder.Event().Data)), "err", err)
 				failed = true
 				continue
 			}
@@ -83,20 +83,20 @@ func CaptureAccountUsage(body io.ReadCloser, record *repository.UsageRecord, inp
 			}
 			if event.Type == "message_limit" && record.Account != "" && event.MessageLimit != nil && len(event.MessageLimit.Windows) > 0 {
 				if err := repository.UpdateAccountUsage(record.Account, event.MessageLimit, time.Now().UTC()); err != nil {
-					slog.Warn("[账号用量] 保存失败", "email", record.Account, "usage", event.MessageLimit, "err", err)
+					slog.Warn("[claude-usage] failed saving account usage", "email", record.Account, "usage", event.MessageLimit, "err", err)
 				}
 			}
 		}
 		if err := decoder.Err(); err != nil {
 			failed = true
-			slog.Warn("[账号用量] 读取失败", "email", record.Account, "err", err)
+			slog.Warn("[claude-usage] failed reading usage stream", "email", record.Account, "err", err)
 		}
 		flush()
 		record.Success = completed && !failed
 		record.DurationMs = time.Since(record.CreatedAt).Milliseconds()
 		if record.Endpoint == "mirror" {
 			if err := repository.InsertUsage(*record); err != nil {
-				slog.Error("[用量统计] 保存镜像用量失败", "account", record.Account, "err", err)
+				slog.Error("[claude-usage] failed saving mirror usage", "account", record.Account, "err", err)
 			}
 		}
 	}()

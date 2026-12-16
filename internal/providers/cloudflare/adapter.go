@@ -1,6 +1,7 @@
 package cloudflare
 
 import (
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -53,6 +54,7 @@ func NewProviderWithLogger(store *hub.ConfigStore, shared *freekit.SharedHub, on
 					APIKey   string `json:"api_key"`
 					AuthType string `json:"auth_type"`
 					Email    string `json:"email"`
+					ProxyID  string `json:"proxy_id"`
 				}
 				raw, readErr := io.ReadAll(http.MaxBytesReader(w, r.Body, maxDetectAccountBodyBytes))
 				if readErr != nil {
@@ -73,12 +75,20 @@ func NewProviderWithLogger(store *hub.ConfigStore, shared *freekit.SharedHub, on
 					APIKey:   secret,
 					AuthType: strings.TrimSpace(req.AuthType),
 					Email:    strings.TrimSpace(req.Email),
+					ProxyID:  strings.TrimSpace(req.ProxyID),
 				}
 				cfg := rt.Config()
-				client := &http.Client{Timeout: 30 * time.Second}
-				accounts, detErr := exec.detectAccounts(r.Context(), client, cfg.BaseURL, transient)
+				reqCtx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+				defer cancel()
+				client, perr := rt.ProxyClientFor(reqCtx, transient.ProxyID, "cloudflare-detect")
+				if perr != nil {
+					msg := freekit.SanitizeProxyErrorText(strings.ReplaceAll(perr.Error(), secret, "***"), rt.Redactor())
+					writeCFError(w, http.StatusBadGateway, "detect_account_failed", msg)
+					return
+				}
+				accounts, detErr := exec.detectAccounts(reqCtx, client, cfg.BaseURL, transient)
 				if detErr != nil {
-					msg := strings.ReplaceAll(detErr.Error(), secret, "***")
+					msg := freekit.SanitizeProxyErrorText(strings.ReplaceAll(detErr.Error(), secret, "***"), rt.Redactor())
 					writeCFError(w, http.StatusBadGateway, "detect_account_failed", msg)
 					return
 				}

@@ -92,7 +92,7 @@ func AdminAuth() gin.HandlerFunc {
 			c.Abort()
 			return
 		}
-		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "未登录或密码错误"})
+		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{"error": "unauthorized or invalid password"})
 	}
 }
 
@@ -252,7 +252,7 @@ func APIKey() gin.HandlerFunc {
 			return
 		}
 		c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-			"error": gin.H{"message": "无效的 API 密钥", "type": "invalid_request_error"},
+			"error": gin.H{"message": "invalid API key", "type": "invalid_request_error"},
 		})
 	}
 }

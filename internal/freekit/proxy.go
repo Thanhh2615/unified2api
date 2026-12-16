@@ -37,49 +37,13 @@ var (
 	}
 )
 
-// proxySchemeRune reports whether r can appear in a URL scheme (RFC 3986).
-func proxySchemeRune(r byte) bool {
-	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '+' || r == '-' || r == '.'
-}
-
 // ScrubURLCredentials replaces the userinfo of every "scheme://user:pass@host"
 // token with "***" so proxy credentials embedded in transport error strings can
 // never reach an operator-facing payload such as GET /api/hub/pool/proxies.
 // It splits userinfo at the LAST "@" of the authority, so a password containing
 // a literal "@" cannot leave its tail visible. Linear scan, no backtracking.
 func ScrubURLCredentials(text string) string {
-	if text == "" || !strings.Contains(text, "://") {
-		return text
-	}
-	var out strings.Builder
-	out.Grow(len(text))
-	rest := text
-	for {
-		schemeEnd := strings.Index(rest, "://")
-		if schemeEnd < 0 {
-			out.WriteString(rest)
-			return out.String()
-		}
-		schemeStart := schemeEnd
-		for schemeStart > 0 && proxySchemeRune(rest[schemeStart-1]) {
-			schemeStart--
-		}
-		out.WriteString(rest[:schemeStart])
-		out.WriteString(rest[schemeStart : schemeEnd+3])
-
-		authority := rest[schemeEnd+3:]
-		end := strings.IndexAny(authority, "/?# \t\r\n\"'`")
-		if end < 0 {
-			end = len(authority)
-		}
-		segment := authority[:end]
-		if at := strings.LastIndexByte(segment, '@'); at > 0 {
-			out.WriteString("***")
-			segment = segment[at:]
-		}
-		out.WriteString(segment)
-		rest = authority[end:]
-	}
+	return security.ScrubURLCredentials(text)
 }
 
 // SanitizeProxyErrorText strips URL credentials plus ANSI/control/emoji noise
@@ -877,7 +841,10 @@ func buildProxyTransport(cleanURL string, rotating bool) (*http.Transport, *http
 	}
 	tr := newBaseTransport(rotating)
 	switch strings.ToLower(u.Scheme) {
-	case "http", "https":
+	case "http":
+		tr.Proxy = http.ProxyURL(u)
+	case "https":
+		tr.ForceAttemptHTTP2 = false
 		tr.Proxy = http.ProxyURL(u)
 	case "socks5", "socks5h":
 		var auth *xproxy.Auth

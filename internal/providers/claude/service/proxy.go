@@ -62,6 +62,31 @@ func SetAccountProxyResolver(resolver ProxyURLResolver) {
 	accountProxyResolverMu.Unlock()
 }
 
+// NormalizeProxyURL strips SharedPool markers ("pool+" prefix or "#pool" fragment),
+// adds a default http:// scheme if missing, and normalizes socks:// to socks5h://.
+func NormalizeProxyURL(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" {
+		return ""
+	}
+	if len(v) >= 5 && strings.EqualFold(v[:5], "pool+") {
+		v = strings.TrimSpace(v[5:])
+	}
+	if len(v) >= 5 && strings.EqualFold(v[len(v)-5:], "#pool") {
+		v = strings.TrimSpace(v[:len(v)-5])
+	}
+	if v == "" {
+		return ""
+	}
+	if !strings.Contains(v, "://") {
+		v = "http://" + v
+	}
+	if strings.HasPrefix(strings.ToLower(v), "socks://") {
+		return "socks5h://" + v[len("socks://"):]
+	}
+	return v
+}
+
 // ResolveProxyID resolves a specific shared proxy ID fail-closed.
 func ResolveProxyID(proxyID string) (string, error) {
 	id := strings.TrimSpace(proxyID)
@@ -78,11 +103,11 @@ func ResolveProxyID(proxyID string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: proxy %q: %v", ErrProxyUnavailable, id, err)
 	}
-	rawURL = strings.TrimSpace(rawURL)
-	if rawURL == "" {
+	normURL := NormalizeProxyURL(rawURL)
+	if normURL == "" {
 		return "", fmt.Errorf("%w: proxy %q resolved to empty URL", ErrProxyUnavailable, id)
 	}
-	return rawURL, nil
+	return normURL, nil
 }
 
 // ResolveAccountProxy returns the effective proxy URL for acct.
@@ -92,7 +117,7 @@ func ResolveAccountProxy(acct *repository.Account, fallbackProxy string) (string
 	if acct != nil && strings.TrimSpace(acct.ProxyID) != "" {
 		return ResolveProxyID(acct.ProxyID)
 	}
-	return strings.TrimSpace(fallbackProxy), nil
+	return NormalizeProxyURL(fallbackProxy), nil
 }
 
 type mirrorTLSClientEntry struct {
@@ -109,6 +134,7 @@ type ProxyRoundTripper struct {
 }
 
 func newMirrorTLSClient(proxy string) (tlsclient.HttpClient, error) {
+	proxy = NormalizeProxyURL(proxy)
 	opts := []tlsclient.HttpClientOption{
 		tlsclient.WithClientProfile(profiles.Chrome_146),
 		// 长超时避免镜像 SSE 被代理 CONNECT 截断。
@@ -240,7 +266,7 @@ func (p *ProxyRoundTripper) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 		proxyURL = resolved
 	} else {
-		proxyURL = strings.TrimSpace(config.Get().Proxy)
+		proxyURL = NormalizeProxyURL(config.Get().Proxy)
 	}
 	hc, err := p.clientForProxyURL(proxyURL)
 	if err != nil {

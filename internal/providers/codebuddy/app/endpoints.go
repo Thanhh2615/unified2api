@@ -14,12 +14,12 @@ import (
 )
 
 const (
-	EndpointIntlCLI      = "https://www.codebuddy.ai"
-	EndpointIntlWork     = "https://www.workbuddy.ai"
-	EndpointCNCLI        = "https://copilot.tencent.com"
-	EndpointCNWeb        = "https://www.codebuddy.cn"
-	EndpointCNWork       = "https://www.workbuddy.cn"
-	BrowserBillingUA     = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
+	EndpointIntlCLI  = "https://www.codebuddy.ai"
+	EndpointIntlWork = "https://www.workbuddy.ai"
+	EndpointCNCLI    = "https://copilot.tencent.com"
+	EndpointCNWeb    = "https://www.codebuddy.cn"
+	EndpointCNWork   = "https://www.workbuddy.cn"
+	BrowserBillingUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36"
 )
 
 // NormalizeRegion converts loose region names to canonical "intl" or "cn".

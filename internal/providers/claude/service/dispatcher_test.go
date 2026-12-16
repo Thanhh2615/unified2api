@@ -274,6 +274,7 @@ func TestDispatcherComplete429FailoverCleanupAndFailFast(t *testing.T) {
 	}
 
 	c2Calls := atomic.Int32{}
+	c2Deleted := atomic.Int32{}
 	c2Should429 := atomic.Bool{}
 	c2HTTP := &fakeClaudeHTTPClient{
 		fn: func(req *fhttp.Request) (*fhttp.Response, error) {
@@ -292,6 +293,7 @@ func TestDispatcherComplete429FailoverCleanupAndFailFast(t *testing.T) {
 				sse := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"hello from c2\"}}\n\n"
 				return &fhttp.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sse))}, nil
 			case req.Method == fhttp.MethodDelete:
+				c2Deleted.Add(1)
 				return &fhttp.Response{StatusCode: 204, Body: io.NopCloser(strings.NewReader(""))}, nil
 			default:
 				return &fhttp.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
@@ -337,6 +339,12 @@ func TestDispatcherComplete429FailoverCleanupAndFailFast(t *testing.T) {
 	var rlErr *RateLimitError
 	if !errors.As(err, &compErr) || compErr.StatusCode != 429 || !errors.As(err, &rlErr) {
 		t.Fatalf("expected wrapped CompletionError(429) + RateLimitError, got %T: %v", err, err)
+	}
+
+	// Wait for async orphan conversation deletion on c2 from the second call before snapshotting c2Calls.
+	c2Deadline := time.Now().Add(500 * time.Millisecond)
+	for c2Deleted.Load() < 2 && time.Now().Before(c2Deadline) {
+		time.Sleep(10 * time.Millisecond)
 	}
 
 	c2CallsBefore := c2Calls.Load()

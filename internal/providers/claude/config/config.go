@@ -111,14 +111,14 @@ func ensureConfig(path string) {
 	example := filepath.Join(filepath.Dir(path), "config.example.yaml")
 	data, err := os.ReadFile(example)
 	if err != nil {
-		slog.Warn("[配置] 未找到 config.yaml，也无 config.example.yaml 可复制，使用内置默认值", "err", err)
+		slog.Warn("[claude-config] config.yaml and config.example.yaml missing; using built-in defaults", "err", err)
 		return
 	}
 	if err := os.WriteFile(path, data, 0o644); err != nil {
-		slog.Warn("[配置] 复制 config.example.yaml 失败，使用内置默认值", "err", err)
+		slog.Warn("[claude-config] failed copying config.example.yaml; using built-in defaults", "err", err)
 		return
 	}
-	slog.Info("[配置] 未找到 config.yaml，已从 config.example.yaml 复制生成", "path", path)
+	slog.Info("[claude-config] generated config.yaml from config.example.yaml", "path", path)
 }
 
 // DataDir 返回数据目录。

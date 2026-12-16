@@ -7,9 +7,58 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 
 	fhttp "github.com/bogdanfinn/fhttp"
 )
+
+// maxConcurrentUploads 限制单次请求的并发附件上传数：既把多附件串行 RTT 压成一轮，
+// 又避免一次塞过多连接触发上游限流。
+const maxConcurrentUploads = 4
+
+// uploadBytesFn 便于测试替换。
+var uploadBytesFn = uploadBytes
+
+// uploadPendingBatch 并发上传多个附件，受 maxConcurrentUploads 限流并严格保持输入顺序。
+// 任一附件失败时返回按原始顺序的第一个错误。
+func uploadPendingBatch(cookie string, authuser int, proxyURL string, items []pendingUpload) ([]fileRef, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	if len(items) == 1 {
+		u := items[0]
+		ref, err := uploadBytesFn(cookie, authuser, proxyURL, u.Data, u.Name, u.Mime)
+		if err != nil {
+			return nil, fmt.Errorf("failed uploading attachment %s: %w", u.Name, err)
+		}
+		return []fileRef{{Ref: ref, Name: u.Name, Kind: u.Kind, Mime: u.Mime}}, nil
+	}
+	results := make([]fileRef, len(items))
+	errs := make([]error, len(items))
+	sem := make(chan struct{}, maxConcurrentUploads)
+	var wg sync.WaitGroup
+	for i, u := range items {
+		wg.Add(1)
+		go func(idx int, item pendingUpload) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			ref, err := uploadBytesFn(cookie, authuser, proxyURL, item.Data, item.Name, item.Mime)
+			if err != nil {
+				errs[idx] = fmt.Errorf("failed uploading attachment %s: %w", item.Name, err)
+				return
+			}
+			results[idx] = fileRef{Ref: ref, Name: item.Name, Kind: item.Kind, Mime: item.Mime}
+		}(i, u)
+	}
+	wg.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return nil, err
+		}
+	}
+	return results, nil
+}
 
 // 两步 resumable，对齐浏览器抓包。也存在单次 multipart 打 content-push.googleapis.com
 // 那条路（同样能传成功），选两步只为跟浏览器一致。
@@ -30,10 +79,10 @@ func uploadBytes(cookie string, authuser int, proxyURL string, data []byte, file
 	}
 	pushID, pctx, err := getUploadTokens(cookie, authuser, proxyURL)
 	if err != nil {
-		return "", fmt.Errorf("取上传页面参数失败: %w", err)
+		return "", fmt.Errorf("failed getting upload page tokens: %w", err)
 	}
 	if pushID == "" {
-		return "", fmt.Errorf("页面里没有 push_id，无法上传")
+		return "", fmt.Errorf("missing push_id in page; upload unavailable")
 	}
 
 	base := map[string]string{
@@ -75,14 +124,14 @@ func uploadBytes(cookie string, authuser int, proxyURL string, data []byte, file
 	status, respHead, body, err := uploadPost(uploadStartURL(authuser), startHeaders,
 		[]byte("File name: "+sanitizeUploadName(filename)), proxyURL)
 	if err != nil {
-		return "", fmt.Errorf("上传 start 失败: %w", err)
+		return "", fmt.Errorf("upload start failed: %w", err)
 	}
 	if status != 200 {
-		return "", fmt.Errorf("上传 start 返回 HTTP %d: %s", status, truncate(string(body), 160))
+		return "", fmt.Errorf("upload start returned HTTP %d: %s", status, truncate(string(body), 160))
 	}
 	putURL := respHead["x-goog-upload-url"]
 	if putURL == "" {
-		return "", fmt.Errorf("上传 start 没返回 x-goog-upload-url")
+		return "", fmt.Errorf("upload start response missing x-goog-upload-url")
 	}
 
 	// 发字节并 finalize
@@ -93,16 +142,16 @@ func uploadBytes(cookie string, authuser int, proxyURL string, data []byte, file
 	})
 	status, _, body, err = uploadPost(putURL, upHeaders, data, proxyURL)
 	if err != nil {
-		return "", fmt.Errorf("上传 finalize 失败: %w", err)
+		return "", fmt.Errorf("upload finalize failed: %w", err)
 	}
 	if status != 200 {
-		return "", fmt.Errorf("上传 finalize 返回 HTTP %d: %s", status, truncate(string(body), 160))
+		return "", fmt.Errorf("upload finalize returned HTTP %d: %s", status, truncate(string(body), 160))
 	}
 	// 响应体就是引用路径。不以 "/" 开头说明拿到的是错误页，填进 payload 服务端
 	// 未必报错，但模型看到的附件是空的。
 	ref := strings.TrimSpace(string(body))
 	if !strings.HasPrefix(ref, "/") {
-		return "", fmt.Errorf("上传返回的不是引用路径: %s", truncate(ref, 160))
+		return "", fmt.Errorf("upload returned invalid reference path: %s", truncate(ref, 160))
 	}
 	return ref, nil
 }

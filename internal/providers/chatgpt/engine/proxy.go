@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -18,6 +19,34 @@ import (
 	"github.com/bogdanfinn/tls-client/profiles"
 	netproxy "golang.org/x/net/proxy"
 )
+
+type failClosedProxyTransport struct {
+	err error
+}
+
+func (f failClosedProxyTransport) RoundTrip(*http.Request) (*http.Response, error) {
+	return nil, f.err
+}
+
+func validateAndNormalizeProxyURL(raw string) (string, *url.URL, error) {
+	if IsMaskedProxyPlaceholder(raw) {
+		return "", nil, errors.New("masked proxy cannot be saved as credentials")
+	}
+	norm := NormalizeProxyURL(raw)
+	if norm == "" {
+		return "", nil, nil
+	}
+	parsed, err := url.Parse(norm)
+	if err != nil || parsed == nil || parsed.Hostname() == "" {
+		return "", nil, fmt.Errorf("invalid proxy URL %q", RedactProxyCredentials(norm))
+	}
+	switch strings.ToLower(parsed.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	default:
+		return "", nil, fmt.Errorf("unsupported proxy scheme %q", parsed.Scheme)
+	}
+	return norm, parsed, nil
+}
 
 type Clearance struct {
 	Cookies   map[string]string
@@ -75,30 +104,62 @@ func (m *ProxyManager) HTTPClient(accountProxy string) *http.Client {
 	if c := m.clients[proxyURL]; c != nil {
 		return c
 	}
-	transport := http.DefaultTransport.(*http.Transport).Clone()
+	timeout := time.Duration(m.getCfg().TimeoutSec) * time.Second
+	if timeout <= 0 {
+		timeout = 180 * time.Second
+	}
+	var rt http.RoundTripper
 	if proxyURL != "" {
-		if parsed, err := url.Parse(proxyURL); err == nil {
+		norm, parsed, err := validateAndNormalizeProxyURL(proxyURL)
+		if err != nil {
+			rt = failClosedProxyTransport{err: err}
+		} else {
+			proxyURL = norm
+			transport := http.DefaultTransport.(*http.Transport).Clone()
+			transport.ForceAttemptHTTP2 = false
 			if parsed.Scheme == "socks5" || parsed.Scheme == "socks5h" {
 				var auth *netproxy.Auth
 				if parsed.User != nil {
 					pass, _ := parsed.User.Password()
 					auth = &netproxy.Auth{User: parsed.User.Username(), Password: pass}
 				}
-				if dialer, err := netproxy.SOCKS5("tcp", parsed.Host, auth, netproxy.Direct); err == nil {
-					transport.DialContext = func(_ context.Context, network, addr string) (net.Conn, error) {
-						return dialer.Dial(network, addr)
+				baseDialer := &net.Dialer{Timeout: 15 * time.Second, KeepAlive: 30 * time.Second}
+				dialer, serr := netproxy.SOCKS5("tcp", parsed.Host, auth, baseDialer)
+				if serr != nil {
+					rt = failClosedProxyTransport{err: fmt.Errorf("configure socks5 proxy: %w", serr)}
+				} else {
+					transport.Proxy = nil
+					transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+						if cd, ok := dialer.(netproxy.ContextDialer); ok {
+							return cd.DialContext(ctx, network, addr)
+						}
+						type result struct {
+							conn net.Conn
+							err  error
+						}
+						ch := make(chan result, 1)
+						go func() {
+							conn, derr := dialer.Dial(network, addr)
+							ch <- result{conn: conn, err: derr}
+						}()
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case res := <-ch:
+							return res.conn, res.err
+						}
 					}
+					rt = transport
 				}
 			} else {
 				transport.Proxy = http.ProxyURL(parsed)
+				rt = transport
 			}
 		}
+	} else {
+		rt = http.DefaultTransport.(*http.Transport).Clone()
 	}
-	timeout := time.Duration(m.getCfg().TimeoutSec) * time.Second
-	if timeout <= 0 {
-		timeout = 180 * time.Second
-	}
-	c := &http.Client{Transport: transport, Timeout: timeout}
+	c := &http.Client{Transport: rt, Timeout: timeout}
 	m.clients[proxyURL] = c
 	return c
 }
@@ -108,6 +169,13 @@ func (m *ProxyManager) TLSClient(accountProxy string) (FHTTPDoer, error) {
 		return m.customTLS, nil
 	}
 	proxyURL := m.ResolveProxy(accountProxy)
+	if proxyURL != "" {
+		norm, _, err := validateAndNormalizeProxyURL(proxyURL)
+		if err != nil {
+			return nil, err
+		}
+		proxyURL = norm
+	}
 	timeoutSec := m.getCfg().TimeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = 180
@@ -129,6 +197,10 @@ func (m *ProxyManager) TLSClient(accountProxy string) (FHTTPDoer, error) {
 	client, err := tls_client.NewHttpClient(tls_client.NewNoopLogger(), opts...)
 	if err != nil {
 		return nil, err
+	}
+	if proxyURL != "" && client.GetProxy() != proxyURL {
+		client.CloseIdleConnections()
+		return nil, fmt.Errorf("configured proxy %q was not applied", RedactProxyCredentials(proxyURL))
 	}
 	m.tlsClients[key] = client
 	return client, nil
@@ -342,14 +414,24 @@ func NormalizeProxyURL(value string) string {
 	if v == "" {
 		return ""
 	}
+	if len(v) >= 5 && strings.EqualFold(v[:5], "pool+") {
+		v = strings.TrimSpace(v[5:])
+	}
+	if len(v) >= 5 && strings.EqualFold(v[len(v)-5:], "#pool") {
+		v = strings.TrimSpace(v[:len(v)-5])
+	}
+	if v == "" {
+		return ""
+	}
 	if !strings.Contains(v, "://") {
 		v = "http://" + v
 	}
-	if strings.HasPrefix(v, "socks://") {
-		return "socks5h://" + strings.TrimPrefix(v, "socks://")
+	lower := strings.ToLower(v)
+	if strings.HasPrefix(lower, "socks://") {
+		return "socks5h://" + v[len("socks://"):]
 	}
-	if strings.HasPrefix(v, "socks5://") {
-		return "socks5h://" + strings.TrimPrefix(v, "socks5://")
+	if strings.HasPrefix(lower, "socks5://") {
+		return "socks5h://" + v[len("socks5://"):]
 	}
 	return v
 }

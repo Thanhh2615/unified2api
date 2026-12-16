@@ -133,11 +133,15 @@ func OpenAIChat(c *gin.Context) {
 	var req openAIChatRequest
 	raw, err := bindRequest(c, &req)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "invalid request body: "+err.Error())
+		msg := "invalid request body: " + err.Error()
+		logRejectedAPICall("chat/completions", req.Model, raw, msg)
+		apiError(c, http.StatusBadRequest, msg)
 		return
 	}
 	if len(req.Messages) == 0 {
-		apiError(c, http.StatusBadRequest, "messages must not be empty")
+		msg := "messages must not be empty"
+		logRejectedAPICall("chat/completions", modelOrDefault(req.Model), raw, msg)
+		apiError(c, http.StatusBadRequest, msg)
 		return
 	}
 	model := modelOrDefault(req.Model)
@@ -146,7 +150,9 @@ func OpenAIChat(c *gin.Context) {
 	tools := parseTools(req.Tools)
 	prompt, err := buildPrompt(msgs, images, tools, allowParallel(req.ParallelToolCalls), req.ToolChoice)
 	if err != nil {
-		apiError(c, http.StatusBadRequest, "image processing failed: "+err.Error())
+		msg := "image processing failed: " + err.Error()
+		logRejectedAPICall("chat/completions", model, raw, msg)
+		apiError(c, http.StatusBadRequest, msg)
 		return
 	}
 	prompt.RawRequest = raw

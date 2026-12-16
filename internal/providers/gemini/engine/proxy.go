@@ -3,6 +3,7 @@ package engine
 import (
 	"encoding/json"
 	"errors"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,7 +43,7 @@ func loadProxies() {
 	rows, err := getDB().Query(`SELECT id, name, url, enabled, weight, fail_count,
         COALESCE(last_used,0), COALESCE(last_error,''), created_at FROM proxies ORDER BY id`)
 	if err != nil {
-		logf("[proxy] 读取失败，保留上一次的代理池: %v", err)
+		logf("[proxy] failed loading proxy pool; keeping previous pool: %v", err)
 		return
 	}
 	defer rows.Close()
@@ -52,14 +53,14 @@ func loadProxies() {
 		var enabled int
 		if err := rows.Scan(&p.ID, &p.Name, &p.URL, &enabled, &p.Weight, &p.FailCount,
 			&p.LastUsed, &p.LastError, &p.CreatedAt); err != nil {
-			logf("[proxy] 有行读不出来，保留上一次的代理池: %v", err)
+			logf("[proxy] failed scanning proxy row; keeping previous pool: %v", err)
 			return
 		}
 		p.Enabled = enabled == 1
 		list = append(list, p)
 	}
 	if err := rows.Err(); err != nil {
-		logf("[proxy] 遍历中断，保留上一次的代理池: %v", err)
+		logf("[proxy] proxy iteration interrupted; keeping previous pool: %v", err)
 		return
 	}
 	proxyMu.Lock()
@@ -131,11 +132,11 @@ func migrateLegacyStaticProxy() {
 		return
 	}
 	if !poolHasProxyURL(v) {
-		if _, err := proxyCreate("原静态代理", v, 1); err != nil {
-			logf("[proxy] 「设置」页的静态代理迁入池子失败，原值保留、下次启动重试: %v", err)
+		if _, err := proxyCreate("legacy static proxy", v, 1); err != nil {
+			logf("[proxy] legacy static proxy migration failed; keeping raw value for retry: %v", err)
 			return
 		}
-		logf("[proxy] 「设置」页的静态代理已迁入代理池")
+		logf("[proxy] migrated legacy static proxy into pool")
 	}
 	_ = kvSet(kvLegacyProxyDone, "1")
 }
@@ -172,7 +173,7 @@ func syncSeededProxy() {
 	if url == "" {
 		_ = kvSet(kvSeededProxyURL, "")
 		_ = kvSet(kvSeededProxyID, "")
-		logf("[proxy] --proxy 已从启动参数移除，对应的池子记录一并撤下")
+		logf("[proxy] --proxy removed; cleared seeded proxy pool entry")
 		return
 	}
 	if poolHasProxyURL(url) {
@@ -181,14 +182,14 @@ func syncSeededProxy() {
 		_ = kvSet(kvSeededProxyID, "")
 		return
 	}
-	id, err := proxyCreate("启动参数", url, 1)
+	id, err := proxyCreate("CLI flag proxy", url, 1)
 	if err != nil {
-		logf("[proxy] --proxy 入池失败: %v", err)
+		logf("[proxy] failed adding --proxy to pool: %v", err)
 		return // 不记 URL，下次启动还会再试
 	}
 	_ = kvSet(kvSeededProxyURL, url)
 	_ = kvSet(kvSeededProxyID, strconv.FormatInt(id, 10))
-	logf("[proxy] --proxy / config.json 的代理已加入代理池")
+	logf("[proxy] added --proxy / config.json proxy to pool")
 }
 
 // dropSeededProxy 撤掉上一次由启动参数建的那条。
@@ -217,7 +218,7 @@ func dropSeededProxy(prevURL string) {
 		return
 	}
 	if err := proxyDelete(id); err != nil {
-		logf("[proxy] 撤下旧的启动参数代理失败: %v", err)
+		logf("[proxy] failed removing previous seeded proxy: %v", err)
 	}
 }
 
@@ -379,18 +380,22 @@ func hasEnabledProxies() bool {
 
 // CRUD ───────────────────────────────────────────────────────────────────────
 
-func proxyCreate(name, url string, weight int) (int64, error) {
-	if name == "" || url == "" {
+func proxyCreate(name, rawURL string, weight int) (int64, error) {
+	if name == "" || rawURL == "" {
 		return 0, errors.New("name and url required")
 	}
-	if err := validateProxyURL(url); err != nil {
+	if isMaskedProxyPlaceholder(rawURL) {
+		return 0, errors.New("masked proxy cannot be saved as credentials")
+	}
+	cleanURL := normalizeSharedProxyURL(rawURL)
+	if err := validateProxyURL(cleanURL); err != nil {
 		return 0, err
 	}
 	if weight <= 0 {
 		weight = 1
 	}
 	id, err := insertID(`INSERT INTO proxies(name, url, enabled, weight, created_at)
-        VALUES (?,?,?,?,?)`, name, url, 1, weight, time.Now().Unix())
+        VALUES (?,?,?,?,?)`, name, cleanURL, 1, weight, time.Now().Unix())
 	if err != nil {
 		return 0, err
 	}
@@ -398,23 +403,45 @@ func proxyCreate(name, url string, weight int) (int64, error) {
 	return id, nil
 }
 
-// validateProxyURL 校验代理 URL 协议。
-// 支持 http / https / socks5 / socks5h。
-//
-// scheme 按大小写不敏感比：URL 的 scheme 本来就不区分大小写，url.Parse 会统一转小写，
-// 所以 HTTP:// 在 4.0.0 那条不做校验的静态代理路径上是能正常工作的。校验若大小写
-// 敏感，升级时就会把这种值拦下来 —— 用户什么都没改，代理却不工作了。
-func validateProxyURL(s string) error {
-	low := strings.ToLower(s)
-	for _, p := range []string{"http://", "https://", "socks5://", "socks5h://"} {
-		if strings.HasPrefix(low, p) {
-			return nil
-		}
+func isMaskedProxyPlaceholder(raw string) bool {
+	low := strings.ToLower(normalizeSharedProxyURL(raw))
+	if low == "" {
+		return false
 	}
-	return errors.New("代理 URL 必须以 http:// / https:// / socks5:// / socks5h:// 开头")
+	return strings.Contains(low, "://***@") ||
+		strings.Contains(low, "://***:") ||
+		strings.Contains(low, "://%2a%2a%2a@") ||
+		strings.Contains(low, "://%2a%2a%2a:") ||
+		strings.Contains(low, "[redacted]@") ||
+		strings.Contains(low, "[redacted]:")
 }
 
-func proxyUpdate(id int64, name, url string, enabled *bool, weight *int) error {
+func parseValidatedProxyURL(s string) (*url.URL, error) {
+	clean := normalizeSharedProxyURL(s)
+	if clean == "" {
+		return nil, errors.New("proxy URL must not be empty")
+	}
+	u, err := url.Parse(clean)
+	if err != nil || u == nil || u.Host == "" || u.Hostname() == "" {
+		return nil, errors.New("invalid proxy URL")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https", "socks5", "socks5h":
+	case "socks":
+		u.Scheme = "socks5h"
+	default:
+		return nil, errors.New("proxy URL must start with http://, https://, socks5://, or socks5h://")
+	}
+	return u, nil
+}
+
+// validateProxyURL validates scheme and host on proxy URLs (case-insensitive scheme, supports pool+/socks).
+func validateProxyURL(s string) error {
+	_, err := parseValidatedProxyURL(s)
+	return err
+}
+
+func proxyUpdate(id int64, name, rawURL string, enabled *bool, weight *int) error {
 	q := `UPDATE proxies SET `
 	args := []interface{}{}
 	parts := []string{}
@@ -422,9 +449,16 @@ func proxyUpdate(id int64, name, url string, enabled *bool, weight *int) error {
 		parts = append(parts, "name=?")
 		args = append(args, name)
 	}
-	if url != "" {
+	if strings.TrimSpace(rawURL) != "" {
+		if isMaskedProxyPlaceholder(rawURL) {
+			return errors.New("masked proxy cannot be saved as credentials")
+		}
+		cleanURL := normalizeSharedProxyURL(rawURL)
+		if err := validateProxyURL(cleanURL); err != nil {
+			return err
+		}
 		parts = append(parts, "url=?")
-		args = append(args, url)
+		args = append(args, cleanURL)
 	}
 	if enabled != nil {
 		v := 0

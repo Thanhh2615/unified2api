@@ -91,11 +91,19 @@ func logf(format string, args ...interface{}) {
 		fmt.Fprintln(os.Stderr, raw)
 	}
 	globalLogBuffer.Add(now, msg, raw)
+	source, level, cleanMsg := parseLogMeta(msg)
 	engineLogMu.RLock()
 	logger := engineLog
 	engineLogMu.RUnlock()
 	if logger != nil {
-		logger.Debug("gemini engine", "message", msg)
+		switch level {
+		case "ERROR":
+			logger.Error("gemini engine", "source", source, "message", cleanMsg)
+		case "WARN":
+			logger.Warn("gemini engine", "source", source, "message", cleanMsg)
+		default:
+			logger.Debug("gemini engine", "source", source, "message", cleanMsg)
+		}
 	}
 }
 
@@ -511,6 +519,10 @@ func adminRoute(path string) (rewritten string, handler http.HandlerFunc, write 
 		return path, handleAdminModels, false, true
 	case path == "/cookies/sync":
 		return "/admin/api/cookies/sync", handleAdminCookieSync, true, true
+	case path == "/cookies/check-all":
+		return "/admin/api/cookies/check-all", handleAdminCookieCheckAll, true, true
+	case path == "/cookies/dead":
+		return "/admin/api/cookies/dead", handleAdminCookieDead, true, true
 	case path == "/cookies" || strings.HasPrefix(path, "/cookies/"):
 		rewritten = "/admin/api" + path
 		if len(path) > len("/cookies") {
@@ -534,6 +546,7 @@ func adminRoute(path string) (rewritten string, handler http.HandlerFunc, write 
 		"/config":      {handleAdminConfig, true},
 		"/test":        {handleAdminTest, false},
 		"/video-quota": {handleAdminVideoQuota, false},
+		"/quota":       {handleAdminQuota, false},
 		"/logs":        {handleAdminLogs, true},
 	}
 	route, found := exact[path]

@@ -313,6 +313,79 @@ func TestMirrorRefreshRejectsChangedSlot(t *testing.T) {
 	}
 }
 
+func TestLoginRedirectWhileAliveNotCounted(t *testing.T) {
+	const cookie = "SID=a; OSID=o; SAPISID=s1; __Secure-1PSID=p1"
+	login := "https://accounts.google.com/ServiceLogin?passive=1209600&osid=1"
+	redirect := appPageError(302, login, cookie)
+
+	alive, err := accountAdd("alive-302", cookie, "")
+	if err != nil {
+		t.Fatalf("accountAdd failed: %v", err)
+	}
+	t.Cleanup(func() { _ = accountDelete(alive); forgetSessionProof(alive) })
+	note1PSIDTSProof(alive, []string{"__Secure-1PSIDTS", "__Secure-3PSIDTS"}, nil)
+	for i := 0; i < maxCookieAuthFailures+2; i++ {
+		markXSRFFailure(alive, redirect)
+	}
+	if a := accountByID(alive); a == nil || a.Status != "enabled" || a.FailCount != 0 {
+		t.Fatalf("expected alive session redirect not counted, got %+v", a)
+	}
+
+	unproven, err := accountAdd("unproven-302", "SID=b; OSID=o; SAPISID=s2; __Secure-1PSID=p2", "")
+	if err != nil {
+		t.Fatalf("accountAdd failed: %v", err)
+	}
+	t.Cleanup(func() { _ = accountDelete(unproven) })
+	for i := 0; i < maxCookieAuthFailures; i++ {
+		markXSRFFailure(unproven, redirect)
+	}
+	if a := accountByID(unproven); a == nil || a.Status != "disabled" {
+		t.Fatalf("expected unproven redirect to disable account, got %+v", a)
+	}
+}
+
+func TestLoginRedirectWhileAliveScope(t *testing.T) {
+	const id int64 = -144
+	t.Cleanup(func() { forgetSessionProof(id) })
+	login := "https://accounts.google.com/ServiceLogin?passive=1209600&osid=1"
+	redirect := appPageError(302, login, "SID=a; OSID=o; SAPISID=b")
+
+	if loginRedirectWhileAlive(id, redirect) {
+		t.Fatal("expected unproven session not to be exempted")
+	}
+	note1PSIDTSProof(id, []string{"__Secure-1PSIDTS"}, nil)
+	if !loginRedirectWhileAlive(id, redirect) {
+		t.Fatal("expected freshly proven OSID session redirect to be exempted")
+	}
+	if !loginRedirectWhileAlive(id, fmt.Errorf("wrap: %w", redirect)) {
+		t.Error("expected wrapped redirect error to be recognized")
+	}
+	for name, e := range map[string]error{
+		"missing OSID": appPageError(302, login, "SID=a; SAPISID=b"),
+		"no SNlM0e":    errMissingXSRFToken,
+		"401":          newAppPageStatusError(401, ""),
+		"sorry":        newAppPageStatusError(302, "https://www.google.com/sorry/index"),
+		"network":      io.ErrUnexpectedEOF,
+	} {
+		if loginRedirectWhileAlive(id, e) {
+			t.Errorf("%s must not be exempted", name)
+		}
+	}
+
+	psidtsMu.Lock()
+	psidtsOKAt[id] = time.Now().Add(-sessionAliveWindow - time.Second)
+	psidtsMu.Unlock()
+	if loginRedirectWhileAlive(id, redirect) {
+		t.Error("expired proof must not exempt")
+	}
+
+	note1PSIDTSProof(id, []string{"__Secure-1PSIDTS"}, nil)
+	note1PSIDTSProof(id, nil, errors.New("RotateCookies 1PSIDTS returned HTTP 401"))
+	if loginRedirectWhileAlive(id, redirect) {
+		t.Error("401 sentinel rejection must invalidate proof")
+	}
+}
+
 func TestMirrorHealthDoesNotReportUnverifiedAccountAsOK(t *testing.T) {
 	cases := []struct {
 		name    string

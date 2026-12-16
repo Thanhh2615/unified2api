@@ -100,7 +100,7 @@ func (rt *Runtime) handleGatewayModels(w http.ResponseWriter, r *http.Request) {
 func (rt *Runtime) handleGatewayInference(w http.ResponseWriter, r *http.Request, proto protocolKind) {
 	w.Header().Set(ProviderAttributionHeader, rt.spec.ID)
 
-	body, ok := readLimitedRequestBody(w, r, rt.MaxBodyBytes(), proto)
+	body, ok := rt.readLimitedRequestBody(w, r, rt.MaxBodyBytes(), proto, string(proto))
 	if !ok {
 		return
 	}
@@ -119,6 +119,7 @@ func (rt *Runtime) handleGatewayInference(w http.ResponseWriter, r *http.Request
 				code = pe.Code
 			}
 		}
+		rt.logRejectedRequest(string(proto), extractModelHint(body), status, err.Error(), fmt.Sprintf("[FreeKit/%s] rejected request: invalid %s payload (%s)", rt.spec.ID, proto, code))
 		writeProtocolError(w, proto, status, errType, code, err.Error(), 0)
 		return
 	}
@@ -126,14 +127,8 @@ func (rt *Runtime) handleGatewayInference(w http.ResponseWriter, r *http.Request
 	cfg := rt.Config()
 	resolvedModel, modifier, modelErr := rt.resolveRequestModel(req.Model, cfg)
 	if modelErr != nil {
-		status := http.StatusBadRequest
-		code := "model_not_allowed"
-		if pe, isPE := AsProtocolError(modelErr); isPE {
-			status = pe.StatusCode
-			if pe.Code != "" {
-				code = pe.Code
-			}
-		}
+		status, code := rejectedProtocolStatus(modelErr, http.StatusBadRequest, "model_not_allowed")
+		rt.logRejectedRequest(string(proto), req.Model, status, modelErr.Error(), fmt.Sprintf("[FreeKit/%s] rejected request: model resolution failed (%s)", rt.spec.ID, code))
 		writeProtocolError(w, proto, status, "invalid_request_error", code, modelErr.Error(), 0)
 		return
 	}
@@ -251,6 +246,7 @@ func (rt *Runtime) DoWithFailover(
 
 	if hasScope && scopeMode != "" && scopeMode != "all" {
 		if scopeMode != "accounts" {
+			rt.logRejectedRequest(protocol, model, http.StatusForbidden, "unsupported provider key scope mode", fmt.Sprintf("[FreeKit/%s] rejected request: invalid key scope", rt.spec.ID))
 			return 0, "", "", 0, &ProtocolError{
 				StatusCode: http.StatusForbidden,
 				Type:       "permission_error",
@@ -261,6 +257,7 @@ func (rt *Runtime) DoWithFailover(
 		scopeEnforced = true
 		resolvedIDs = resolveScopedKeyIDs(cfg.Keys, scope.Accounts)
 		if len(resolvedIDs) == 0 {
+			rt.logRejectedRequest(protocol, model, http.StatusForbidden, "no configured keys match API key scope", fmt.Sprintf("[FreeKit/%s] rejected request: insufficient key scope", rt.spec.ID))
 			return 0, "", "", 0, &ProtocolError{
 				StatusCode: http.StatusForbidden,
 				Type:       "permission_error",
@@ -278,6 +275,7 @@ func (rt *Runtime) DoWithFailover(
 	})
 	if len(candidates) == 0 {
 		if wait > 0 {
+			rt.logRejectedRequest(protocol, model, http.StatusTooManyRequests, "all eligible keys are currently capped or cooling down", fmt.Sprintf("[FreeKit/%s] rejected request: all eligible keys on cooldown (retry_after=%ds)", rt.spec.ID, max(1, int(wait.Seconds()))))
 			return 0, "", "", wait, &SanitizedError{
 				StatusCode: http.StatusTooManyRequests,
 				Class:      ErrClassRateLimited,
@@ -286,6 +284,7 @@ func (rt *Runtime) DoWithFailover(
 				RetryAfter: wait,
 			}
 		}
+		rt.logRejectedRequest(protocol, model, http.StatusServiceUnavailable, "no enabled upstream keys configured", fmt.Sprintf("[FreeKit/%s] rejected request: no enabled keys available", rt.spec.ID))
 		return 0, "", "", 0, &ProtocolError{
 			StatusCode: http.StatusServiceUnavailable,
 			Type:       "service_unavailable_error",
@@ -600,8 +599,48 @@ func scopeFromContext(ctx context.Context, providerID string) (hub.ProviderKeySc
 	return ps, has
 }
 
-func readLimitedRequestBody(w http.ResponseWriter, r *http.Request, limit int64, proto protocolKind) ([]byte, bool) {
+func (rt *Runtime) logRejectedRequest(protocol, model string, status int, errMsg, detail string) {
+	if rt == nil || rt.logs == nil {
+		return
+	}
+	rt.logs.Append(LogEntry{
+		ProviderID: rt.spec.ID,
+		Protocol:   protocol,
+		Model:      strings.TrimSpace(model),
+		Status:     status,
+		Error:      SanitizeLogText(errMsg, rt.redactor),
+		Detail:     detail,
+	})
+}
+
+func rejectedProtocolStatus(err error, defaultStatus int, defaultCode string) (int, string) {
+	if pe, isPE := AsProtocolError(err); isPE {
+		status := defaultStatus
+		if pe.StatusCode > 0 {
+			status = pe.StatusCode
+		}
+		code := defaultCode
+		if pe.Code != "" {
+			code = pe.Code
+		}
+		return status, code
+	}
+	return defaultStatus, defaultCode
+}
+
+func extractModelHint(body []byte) string {
+	var hint struct {
+		Model string `json:"model"`
+	}
+	if json.Unmarshal(body, &hint) == nil {
+		return strings.TrimSpace(hint.Model)
+	}
+	return ""
+}
+
+func (rt *Runtime) readLimitedRequestBody(w http.ResponseWriter, r *http.Request, limit int64, proto protocolKind, logProtocol string) ([]byte, bool) {
 	if r.Body == nil {
+		rt.logRejectedRequest(logProtocol, "", http.StatusBadRequest, "request body is required", fmt.Sprintf("[FreeKit/%s] rejected request: empty request body", rt.spec.ID))
 		writeProtocolError(w, proto, http.StatusBadRequest, "invalid_request_error", "empty_body", "request body is required", 0)
 		return nil, false
 	}
@@ -612,9 +651,11 @@ func readLimitedRequestBody(w http.ResponseWriter, r *http.Request, limit int64,
 	if err != nil {
 		var maxErr *http.MaxBytesError
 		if errors.As(err, &maxErr) {
+			rt.logRejectedRequest(logProtocol, "", http.StatusRequestEntityTooLarge, "request body exceeds limit", fmt.Sprintf("[FreeKit/%s] rejected request: request body exceeds limit", rt.spec.ID))
 			writeProtocolError(w, proto, http.StatusRequestEntityTooLarge, "invalid_request_error", "request_too_large", "request body exceeds limit", 0)
 			return nil, false
 		}
+		rt.logRejectedRequest(logProtocol, "", http.StatusBadRequest, "failed to read request body", fmt.Sprintf("[FreeKit/%s] rejected request: invalid request body", rt.spec.ID))
 		writeProtocolError(w, proto, http.StatusBadRequest, "invalid_request_error", "invalid_body", "failed to read request body", 0)
 		return nil, false
 	}

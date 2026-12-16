@@ -84,11 +84,11 @@ func prepareContextFile(prompt, latest string, budget int, cookie string, authus
 	if cookie == "" {
 		return prompt, nil, false, nil // 匿名：引用会被回 1100，转了也没用
 	}
-	ref, err := uploadBytes(cookie, authuser, proxyURL, []byte(prompt), contextFileName)
+	ref, err := uploadBytesFn(cookie, authuser, proxyURL, []byte(prompt), contextFileName)
 	if err != nil {
-		return prompt, nil, false, fmt.Errorf("超长对话转附件失败: %w", err)
+		return prompt, nil, false, fmt.Errorf("failed uploading long prompt attachment: %w", err)
 	}
-	logf("[context] prompt %d 字节超过 %d，已转成附件 %s", len(prompt), budget, contextFileName)
+	logf("[context] prompt %d bytes exceeded %d; uploaded as attachment %s", len(prompt), budget, contextFileName)
 	files := []fileRef{{Ref: ref, Name: contextFileName, Kind: 3, Mime: "text/plain"}}
 	return contextFilePrompt(latest, budget), files, true, nil
 }

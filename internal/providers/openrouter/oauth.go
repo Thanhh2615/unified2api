@@ -17,6 +17,7 @@ import (
 
 	"unified2api/internal/freekit"
 	"unified2api/internal/hub"
+	"unified2api/internal/security"
 )
 
 const (
@@ -273,10 +274,11 @@ func (m *oauthManager) handleComplete(deps hub.AdminDeps) http.HandlerFunc {
 			return
 		}
 
-		mintedKey, err := m.exchangeCode(r.Context(), code, sess.CodeVerifier)
+		mintedKey, err := m.exchangeCode(r.Context(), code, sess.CodeVerifier, strings.TrimSpace(body.ProxyID))
 		if err != nil {
-			m.setFailureStatus(err.Error())
-			writeOAuthError(w, http.StatusBadGateway, "oauth_exchange_failed", err.Error())
+			safeMsg := freekit.SanitizeProxyErrorText(err.Error(), m.redactor())
+			m.setFailureStatus(safeMsg)
+			writeOAuthError(w, http.StatusBadGateway, "oauth_exchange_failed", safeMsg)
 			return
 		}
 
@@ -338,10 +340,17 @@ func (m *oauthManager) handleCancel(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+func (m *oauthManager) redactor() *security.Redactor {
+	if m == nil || m.rt == nil {
+		return nil
+	}
+	return m.rt.Redactor()
+}
+
 func (m *oauthManager) setFailureStatus(msg string) {
 	m.mu.Lock()
 	m.status = "error"
-	m.lastErr = freekit.SanitizeLogText(msg, m.rt.Redactor())
+	m.lastErr = freekit.SanitizeProxyErrorText(msg, m.redactor())
 	m.mu.Unlock()
 }
 
@@ -353,7 +362,7 @@ func (m *oauthManager) purgeExpiredLocked(now time.Time) {
 	}
 }
 
-func (m *oauthManager) exchangeCode(ctx context.Context, code, codeVerifier string) (string, error) {
+func (m *oauthManager) exchangeCode(ctx context.Context, code, codeVerifier, proxyID string) (string, error) {
 	reqBody, err := json.Marshal(map[string]string{
 		"code":                  code,
 		"code_verifier":         codeVerifier,
@@ -363,7 +372,10 @@ func (m *oauthManager) exchangeCode(ctx context.Context, code, codeVerifier stri
 		return "", err
 	}
 
-	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, m.authBaseURL+"/api/v1/auth/keys", bytes.NewReader(reqBody))
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, m.authBaseURL+"/api/v1/auth/keys", bytes.NewReader(reqBody))
 	if err != nil {
 		return "", err
 	}
@@ -371,18 +383,30 @@ func (m *oauthManager) exchangeCode(ctx context.Context, code, codeVerifier stri
 	httpReq.Header.Set("Accept", "application/json")
 
 	client := &http.Client{Timeout: 30 * time.Second}
+	redactor := m.redactor()
+	if m.rt != nil {
+		proxied, perr := m.rt.ProxyClientFor(reqCtx, proxyID, "openrouter-oauth")
+		if perr != nil {
+			return "", &oauthExchangeErr{status: http.StatusBadGateway, message: freekit.SanitizeProxyErrorText(perr.Error(), redactor)}
+		}
+		if proxied != nil {
+			client = proxied
+		}
+	} else if proxyID != "" {
+		return "", &oauthExchangeErr{status: http.StatusBadGateway, message: freekit.ErrProxyUnavailable.Error()}
+	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
-		return "", err
+		return "", &oauthExchangeErr{status: http.StatusBadGateway, message: freekit.SanitizeProxyErrorText(err.Error(), redactor)}
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", err
+		return "", &oauthExchangeErr{status: http.StatusBadGateway, message: freekit.SanitizeProxyErrorText(err.Error(), redactor)}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		msg := freekit.SanitizeLogText(string(raw), m.rt.Redactor())
+		msg := freekit.SanitizeProxyErrorText(string(raw), redactor)
 		if len(msg) > 200 {
 			msg = msg[:200]
 		}

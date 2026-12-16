@@ -38,10 +38,12 @@ func (rt *Runtime) SyncSource(ctx context.Context, src ImportSource) (SourceSync
 
 	now := time.Now().UTC()
 	res := SourceSyncResult{SourceID: src.ID, Errors: errs, Failed: len(errs)}
+	srcLabel := firstNonEmpty(src.Name, src.ID)
 	if err != nil {
 		src.LastSyncAt = &now
 		src.LastSyncError = err.Error()
 		_, _ = rt.repo.SaveSource(ctx, src)
+		rt.logErrf("[ChatGPT] Source sync failed | Source = %s | Kind = %s | Error = %v", srcLabel, src.Kind, err)
 		return res, err
 	}
 
@@ -63,8 +65,10 @@ func (rt *Runtime) SyncSource(ctx context.Context, src ImportSource) (SourceSync
 	src.LastSyncAdded = res.Added
 	if len(res.Errors) > 0 {
 		src.LastSyncError = strings.Join(res.Errors[:min(3, len(res.Errors))], "; ")
+		rt.logWarnf("[ChatGPT] Source synced with warnings | Source = %s | Added = %d | Updated = %d | Failed = %d", srcLabel, res.Added, res.Updated, res.Failed)
 	} else {
 		src.LastSyncError = ""
+		rt.logf("[ChatGPT] Source synced | Source = %s | Added = %d | Updated = %d | Failed = %d", srcLabel, res.Added, res.Updated, res.Failed)
 	}
 	_, _ = rt.repo.SaveSource(ctx, src)
 	rt.notifySecretsChanged()

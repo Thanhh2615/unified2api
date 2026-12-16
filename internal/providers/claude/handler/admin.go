@@ -117,17 +117,21 @@ func AdminRefreshAccount(c *gin.Context) {
 		Email string `json:"email"`
 	}
 	_ = c.ShouldBindJSON(&body)
-	account, removed, err := service.RefreshAccountDetailed(strings.TrimSpace(body.Email))
+	email := strings.TrimSpace(body.Email)
+	account, removed, err := service.RefreshAccountDetailed(email)
 	if removed {
+		slog.Warn("[claude-admin] removed invalid account on refresh", "email", email)
 		c.JSON(http.StatusOK, gin.H{"removed": 1})
 		return
 	}
 	if account == nil {
+		slog.Warn("[claude-admin] refresh requested for unknown account", "email", email)
 		c.JSON(http.StatusNotFound, gin.H{"error": "account not found or missing sessionKey"})
 		return
 	}
 	if err != nil {
 		if errors.Is(err, service.ErrProxyUnavailable) {
+			slog.Error("[claude-admin] account refresh failed: bound proxy unavailable", "email", account.Email, "err", err)
 			c.JSON(http.StatusBadGateway, gin.H{
 				"error":     "bound proxy is unavailable",
 				"code":      "proxy_unavailable",
@@ -137,6 +141,7 @@ func AdminRefreshAccount(c *gin.Context) {
 			return
 		}
 		if account.Status != "expired" && account.Status != "error" {
+			slog.Error("[claude-admin] account refresh failed", "email", account.Email, "status", account.Status, "err", err)
 			c.JSON(http.StatusBadGateway, gin.H{
 				"error":     "failed to refresh account from upstream",
 				"code":      "refresh_failed",
@@ -145,6 +150,9 @@ func AdminRefreshAccount(c *gin.Context) {
 			})
 			return
 		}
+		slog.Warn("[claude-admin] account refresh marked non-active", "email", account.Email, "status", account.Status, "err", err)
+	} else {
+		slog.Info("[claude-admin] refreshed account", "email", account.Email, "status", account.Status)
 	}
 	c.JSON(http.StatusOK, gin.H{"account": service.PublicAccountView(account)})
 }
