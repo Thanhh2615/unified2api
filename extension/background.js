@@ -8,6 +8,10 @@ const DEFAULT_BRIDGE_URL = "http://127.0.0.1:8081";
 const ALARM_CLAUDE_SYNC = "u2a_claude_cookie_sync";
 const ALARM_GEMINI_SYNC_SOON = "gemini-sync-soon";
 const ALARM_GEMINI_PERIODIC = "gemini-periodic-sync";
+const ALARM_CHATGPT_SYNC_SOON = "chatgpt-sync-soon";
+const ALARM_CHATGPT_PERIODIC = "chatgpt-periodic-sync";
+const ALARM_CODEBUDDY_SYNC_SOON = "codebuddy-sync-soon";
+const ALARM_CODEBUDDY_PERIODIC = "codebuddy-periodic-sync";
 const MAX_RECENT_SYNCS = 12;
 const FETCH_TIMEOUT_MS = 15000;
 const REVOKE_TIMEOUT_MS = 5000;
@@ -16,11 +20,13 @@ const REVOKE_TIMEOUT_MS = 5000;
 // message contract changes. Chrome keeps the previously registered service worker alive
 // while popup.html/popup.js are re-read from disk, so without this handshake a new popup
 // talking to an old worker only surfaces as "Unknown message type."
-const PROTOCOL_VERSION = 3;
+const PROTOCOL_VERSION = 4;
 
 let sessionGen = 0;
 let claudeSyncInFlight = null;
 let geminiSyncInFlight = null;
+let chatgptSyncInFlight = null;
+let codebuddySyncInFlight = null;
 let healthInFlight = null;
 
 // Restrict local storage strictly to trusted extension pages & service worker.
@@ -45,13 +51,18 @@ function normalizeBridgeUrl(raw) {
 
 async function ensureAlarm() {
   try {
-    const existingClaude = await chrome.alarms.get(ALARM_CLAUDE_SYNC);
-    if (!existingClaude) {
-      await chrome.alarms.create(ALARM_CLAUDE_SYNC, { periodInMinutes: 1 });
-    }
-    const existingGemini = await chrome.alarms.get(ALARM_GEMINI_PERIODIC);
-    if (!existingGemini) {
-      await chrome.alarms.create(ALARM_GEMINI_PERIODIC, { periodInMinutes: 10 });
+    const periodicAlarms = [
+      [ALARM_CLAUDE_SYNC, 1],
+      [ALARM_GEMINI_PERIODIC, 10],
+      [ALARM_CHATGPT_PERIODIC, 10],
+      [ALARM_CODEBUDDY_PERIODIC, 10],
+    ];
+    for (let i = 0; i < periodicAlarms.length; i++) {
+      const [name, periodInMinutes] = periodicAlarms[i];
+      const existing = await chrome.alarms.get(name);
+      if (!existing) {
+        await chrome.alarms.create(name, { periodInMinutes });
+      }
     }
   } catch {
     // ignore alarm scheduling errors in restricted environments
@@ -110,6 +121,15 @@ async function loadState() {
     "geminiWarning",
     "lastGeminiHash",
     "lastGeminiSyncAt",
+    "chatgptStatus",
+    "chatgptLabel",
+    "lastChatGPTHash",
+    "lastChatGPTSyncAt",
+    "codebuddyStatus",
+    "codebuddyLabel",
+    "codebuddyRegion",
+    "lastCodeBuddyHash",
+    "lastCodeBuddySyncAt",
     "lastError",
     "recentSyncs",
     "theme",
@@ -146,6 +166,15 @@ async function loadState() {
     geminiWarning: typeof data.geminiWarning === "string" ? data.geminiWarning : "",
     lastGeminiHash: typeof data.lastGeminiHash === "string" ? data.lastGeminiHash : "",
     lastGeminiSyncAt: typeof data.lastGeminiSyncAt === "string" ? data.lastGeminiSyncAt : "",
+    chatgptStatus: typeof data.chatgptStatus === "string" ? data.chatgptStatus : "unknown",
+    chatgptLabel: typeof data.chatgptLabel === "string" ? data.chatgptLabel : "",
+    lastChatGPTHash: typeof data.lastChatGPTHash === "string" ? data.lastChatGPTHash : "",
+    lastChatGPTSyncAt: typeof data.lastChatGPTSyncAt === "string" ? data.lastChatGPTSyncAt : "",
+    codebuddyStatus: typeof data.codebuddyStatus === "string" ? data.codebuddyStatus : "unknown",
+    codebuddyLabel: typeof data.codebuddyLabel === "string" ? data.codebuddyLabel : "",
+    codebuddyRegion: typeof data.codebuddyRegion === "string" ? data.codebuddyRegion : "",
+    lastCodeBuddyHash: typeof data.lastCodeBuddyHash === "string" ? data.lastCodeBuddyHash : "",
+    lastCodeBuddySyncAt: typeof data.lastCodeBuddySyncAt === "string" ? data.lastCodeBuddySyncAt : "",
     lastError: typeof data.lastError === "string" ? data.lastError : "",
     recentSyncs: Array.isArray(data.recentSyncs) ? data.recentSyncs : [],
     theme: data.theme === "light" || data.theme === "dark" ? data.theme : "system",
@@ -172,6 +201,13 @@ function publicStateView(state) {
     geminiHasSID: state.geminiHasSID,
     geminiWarning: state.geminiWarning,
     lastGeminiSyncAt: state.lastGeminiSyncAt,
+    chatgptStatus: state.chatgptStatus,
+    chatgptLabel: state.chatgptLabel,
+    lastChatGPTSyncAt: state.lastChatGPTSyncAt,
+    codebuddyStatus: state.codebuddyStatus,
+    codebuddyLabel: state.codebuddyLabel,
+    codebuddyRegion: state.codebuddyRegion,
+    lastCodeBuddySyncAt: state.lastCodeBuddySyncAt,
     lastError: state.lastError,
     recentSyncs: state.recentSyncs,
     theme: state.theme,
@@ -216,10 +252,19 @@ async function bridgeFetch(url, options, timeoutMs) {
 async function handleRevokedOnServer(gen) {
   if (gen !== sessionGen) return;
   sessionGen++;
-  await chrome.storage.local.remove(["token", "pairedAt", "lastClaudeHash", "lastGeminiHash"]);
+  await chrome.storage.local.remove([
+    "token",
+    "pairedAt",
+    "lastClaudeHash",
+    "lastGeminiHash",
+    "lastChatGPTHash",
+    "lastCodeBuddyHash",
+  ]);
   await chrome.storage.local.set({
     connectionState: "revoked",
     geminiStatus: "unknown",
+    chatgptStatus: "unknown",
+    codebuddyStatus: "unknown",
     lastError: "Phiên ghép nối đã bị thu hồi trên Unified2API. Hãy tạo mã ghép nối mới.",
   });
   await updateBadge(true);
@@ -460,6 +505,80 @@ async function detectGeminiAuthuserSlot(preferredAuthuser) {
   return Number.isInteger(fallback) && fallback >= 0 && fallback <= 9 ? fallback : 0;
 }
 
+// Executed inside a live gemini.google.com tab to read the signed-in Google email.
+function extractGeminiAccountEmailInPage() {
+  const hints = [];
+  try {
+    const wiz = typeof window !== "undefined" ? window.WIZ_global_data : null;
+    if (wiz && typeof wiz === "object") {
+      const values = Object.values(wiz);
+      for (let i = 0; i < Math.min(values.length, 200); i++) {
+        if (typeof values[i] === "string" && values[i].includes("@") && values[i].length <= 256) {
+          hints.push(values[i]);
+        }
+      }
+    }
+  } catch {
+    // ignore WIZ_global_data read errors
+  }
+  try {
+    if (typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+      const nodes = document.querySelectorAll('[aria-label*="@"], [data-email*="@"], [title*="@"]');
+      const cap = Math.min(nodes.length || 0, 40);
+      for (let i = 0; i < cap; i++) {
+        const el = nodes[i];
+        if (!el || typeof el.getAttribute !== "function") continue;
+        for (const attr of ["data-email", "aria-label", "title"]) {
+          const v = el.getAttribute(attr);
+          if (typeof v === "string" && v.includes("@") && v.length <= 256) {
+            hints.push(v);
+          }
+        }
+      }
+    }
+  } catch {
+    // ignore DOM query errors
+  }
+  return hints.join("\n");
+}
+
+async function detectGeminiAccountEmail(authuser) {
+  try {
+    const tabs = await chrome.tabs.query({ url: "https://gemini.google.com/*" });
+    if (!Array.isArray(tabs) || tabs.length === 0) return "";
+    const targetPrefix = `/u/${authuser}/`;
+    const sorted = [...tabs].sort((a, b) => {
+      const aMatch = a && typeof a.url === "string" && a.url.includes(targetPrefix) ? 1 : 0;
+      const bMatch = b && typeof b.url === "string" && b.url.includes(targetPrefix) ? 1 : 0;
+      if (aMatch !== bMatch) return bMatch - aMatch;
+      return (b && b.active ? 1 : 0) - (a && a.active ? 1 : 0);
+    });
+    for (let i = 0; i < sorted.length; i++) {
+      const tab = sorted[i];
+      if (!tab || typeof tab.id !== "number") continue;
+      try {
+        const res = await chrome.scripting.executeScript({
+          target: { tabId: tab.id },
+          func: extractGeminiAccountEmailInPage,
+        });
+        const text = res && res[0] && typeof res[0].result === "string" ? res[0].result : "";
+        const email = U2AKeyPatterns.extractPreferredEmail(text);
+        if (email) return email;
+      } catch {
+        // ignore restricted or discarded tabs
+      }
+    }
+  } catch {
+    // ignore tab query errors
+  }
+  return "";
+}
+
+function isGenericGeminiLabel(label) {
+  const trimmed = String(label || "").trim();
+  return !trimmed || /^gemini-u\d+$/i.test(trimmed);
+}
+
 async function syncGeminiCookieInternal(force, overrides) {
   const gen = sessionGen;
   const state = await loadState();
@@ -528,7 +647,11 @@ async function syncGeminiCookieInternal(force, overrides) {
 
   const labelOverride =
     overrides && typeof overrides.label === "string" ? overrides.label.trim() : "";
-  const label = labelOverride || state.geminiLabel || `gemini-u${authuser}`;
+  const detectedEmail = await detectGeminiAccountEmail(authuser);
+  const customOverride = isGenericGeminiLabel(labelOverride) ? "" : labelOverride;
+  const savedCustom = isGenericGeminiLabel(state.geminiLabel) ? "" : state.geminiLabel;
+  const label =
+    detectedEmail || customOverride || savedCustom || labelOverride || state.geminiLabel || `gemini-u${authuser}`;
 
   const hash = await sha256Hex(`${authuser}\0${label}\0${summary.cookieHeader}`);
   if (!force && hash === state.lastGeminiHash) {
@@ -627,6 +750,435 @@ function scheduleGeminiSyncSoon() {
   }
 }
 
+// Executed inside a live chatgpt.com tab via chrome.scripting.executeScript when invoked.
+async function extractChatGPTSessionInPage() {
+  const readToken = (data) => {
+    if (!data || typeof data !== "object") return "";
+    const raw =
+      (typeof data.accessToken === "string" && data.accessToken) ||
+      (data.session && typeof data.session.accessToken === "string" && data.session.accessToken) ||
+      (data.data && typeof data.data.accessToken === "string" && data.data.accessToken) ||
+      "";
+    const trimmed = raw.trim();
+    return trimmed.split(".").length === 3 ? trimmed : "";
+  };
+  try {
+    const res = await fetch("/api/auth/session", {
+      method: "GET",
+      credentials: "include",
+      headers: { Accept: "application/json" },
+    });
+    if (res.ok) {
+      const data = await res.json();
+      const accessToken = readToken(data);
+      if (accessToken) {
+        return {
+          ok: true,
+          accessToken,
+          email: (data.user && data.user.email) || "",
+          name: (data.user && data.user.name) || "",
+          accountId: (data.account && data.account.id) || "",
+        };
+      }
+      return { ok: false, status: res.status, reason: "no_access_token" };
+    }
+    return { ok: false, status: res.status, reason: "http_error" };
+  } catch {
+    return { ok: false, status: 0, reason: "fetch_failed" };
+  }
+}
+
+// Executed inside a live CodeBuddy tab via chrome.scripting.executeScript when invoked.
+function extractCodeBuddyStorageInPage() {
+  const storageItems = [];
+  const collectStorage = (store, prefix) => {
+    if (!store) return;
+    try {
+      const len = Math.min(store.length || 0, 120);
+      for (let i = 0; i < len; i++) {
+        const key = store.key(i);
+        if (!key) continue;
+        const val = store.getItem(key);
+        if (typeof val === "string" && val.length >= 16 && val.length <= 16384) {
+          storageItems.push({ key: prefix + ":" + key, value: val });
+        }
+      }
+    } catch {
+      // ignore storage access errors
+    }
+  };
+  collectStorage(window.localStorage, "local");
+  collectStorage(window.sessionStorage, "session");
+
+  const textSnippets = [];
+  try {
+    const fields = document.querySelectorAll("input, textarea, code, pre");
+    const cap = Math.min(fields.length, 120);
+    for (let i = 0; i < cap; i++) {
+      const el = fields[i];
+      const raw = el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement
+        ? el.value
+        : el.textContent;
+      if (typeof raw === "string") {
+        const trimmed = raw.trim();
+        if (trimmed.length >= 16 && trimmed.length <= 8192) {
+          textSnippets.push(trimmed);
+        }
+      }
+    }
+  } catch {
+    // ignore DOM scan errors
+  }
+  return {
+    url: window.location.href,
+    storageItems,
+    textSnippets,
+  };
+}
+
+async function queryTabsMatching(urlPatterns, preferredTabId) {
+  let tabs = [];
+  try {
+    tabs = await chrome.tabs.query({ url: urlPatterns });
+  } catch {
+    return [];
+  }
+  if (!Array.isArray(tabs)) return [];
+  return [...tabs].sort((a, b) => {
+    if (preferredTabId && a && a.id === preferredTabId) return -1;
+    if (preferredTabId && b && b.id === preferredTabId) return 1;
+    return (b && b.active ? 1 : 0) - (a && a.active ? 1 : 0);
+  });
+}
+
+async function collectCookiesBySpecs(specs) {
+  const seen = new Set();
+  const out = [];
+  for (let i = 0; i < specs.length; i++) {
+    try {
+      const chunk = await chrome.cookies.getAll(specs[i]);
+      if (!Array.isArray(chunk)) continue;
+      for (let j = 0; j < chunk.length; j++) {
+        const c = chunk[j];
+        if (!c || !c.name) continue;
+        const dedup = `${c.domain || ""}|${c.path || ""}|${c.name}`;
+        if (seen.has(dedup)) continue;
+        seen.add(dedup);
+        out.push(c);
+      }
+    } catch {
+      // ignore cookie read errors
+    }
+  }
+  return out;
+}
+
+function readChatGPTAccessTokenFromPayload(parsed) {
+  if (!parsed || typeof parsed !== "object") return "";
+  const raw =
+    (typeof parsed.accessToken === "string" && parsed.accessToken) ||
+    (parsed.session && typeof parsed.session.accessToken === "string" && parsed.session.accessToken) ||
+    (parsed.data && typeof parsed.data.accessToken === "string" && parsed.data.accessToken) ||
+    "";
+  const trimmed = raw.trim();
+  return trimmed.split(".").length === 3 ? trimmed : "";
+}
+
+async function syncChatGPTSessionInternal(force, opts) {
+  const gen = sessionGen;
+  const state = await loadState();
+  if (!state.token) {
+    return { ok: false, status: "unpaired", message: "Chưa ghép nối với Unified2API." };
+  }
+
+  const cookies = await collectCookiesBySpecs([
+    { domain: "chatgpt.com" },
+    { url: "https://chatgpt.com/" },
+  ]);
+  const hasSessionCookie = U2AKeyPatterns.hasChatGPTSessionCookie(cookies);
+
+  let sessionData = null;
+  let lastHttpStatus = 0;
+  const preferredTabId = opts && typeof opts.tabId === "number" ? opts.tabId : null;
+  const openTabs = await queryTabsMatching(
+    ["https://chatgpt.com/*", "https://*.chatgpt.com/*"],
+    preferredTabId,
+  );
+  for (let i = 0; i < openTabs.length && !sessionData; i++) {
+    const tab = openTabs[i];
+    if (!tab || typeof tab.id !== "number") continue;
+    try {
+      const execResults = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: extractChatGPTSessionInPage,
+      });
+      const first = execResults && execResults[0] && execResults[0].result;
+      if (first && first.ok && first.accessToken) {
+        sessionData = first;
+      } else if (first && typeof first.status === "number" && first.status > 0) {
+        lastHttpStatus = first.status;
+      }
+    } catch {
+      // ignore scripting errors on discarded or restricted tabs
+    }
+  }
+
+  if (!sessionData && hasSessionCookie) {
+    try {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const resp = await fetch("https://chatgpt.com/api/auth/session", {
+          method: "GET",
+          credentials: "include",
+          headers: { Accept: "application/json" },
+          signal: controller.signal,
+        });
+        if (resp.ok) {
+          const parsed = await resp.json();
+          const accessToken = readChatGPTAccessTokenFromPayload(parsed);
+          if (accessToken) {
+            sessionData = {
+              ok: true,
+              accessToken,
+              email: (parsed.user && parsed.user.email) || "",
+              name: (parsed.user && parsed.user.name) || "",
+              accountId: (parsed.account && parsed.account.id) || "",
+            };
+          }
+        } else if (resp.status > 0) {
+          lastHttpStatus = resp.status;
+        }
+      } finally {
+        clearTimeout(timer);
+      }
+    } catch {
+      // Cloudflare or network error on background fetch
+    }
+  }
+
+  if (!sessionData || !sessionData.accessToken) {
+    if (gen === sessionGen) {
+      await chrome.storage.local.set({ chatgptStatus: "needs_login", lastChatGPTHash: "" });
+    }
+    const msg =
+      lastHttpStatus === 403
+        ? "chatgpt.com trả HTTP 403 (Cloudflare hoặc phiên hết hạn). Hãy mở lại tab chatgpt.com đã vượt kiểm tra rồi bấm Đồng bộ."
+        : hasSessionCookie
+          ? "Không lấy được accessToken từ phiên nền. Hãy mở tab chatgpt.com đang đăng nhập rồi bấm Đồng bộ."
+          : "Chưa đăng nhập chatgpt.com trên trình duyệt này.";
+    return { ok: false, status: "needs_login", message: msg };
+  }
+
+  const hash = await sha256Hex(sessionData.accessToken);
+  if (!force && hash === state.lastChatGPTHash) {
+    return { ok: true, status: "unchanged", provider: "chatgpt", label: state.chatgptLabel };
+  }
+
+  const payloadObj = {
+    access_token: sessionData.accessToken,
+  };
+  if (sessionData.email) payloadObj.email = sessionData.email;
+  if (sessionData.name) payloadObj.name = sessionData.name;
+  if (sessionData.accountId) payloadObj.account_id = sessionData.accountId;
+
+  const res = await postBridgeSync({
+    provider: "chatgpt",
+    kind: "oauth",
+    value: JSON.stringify(payloadObj),
+    label: sessionData.email || sessionData.name || "",
+    name: sessionData.email || sessionData.name || "",
+    account_id: sessionData.accountId || "",
+    auto_enable: true,
+    verify: true,
+  });
+
+  if (gen !== sessionGen) {
+    return res;
+  }
+
+  if (res.ok) {
+    await chrome.storage.local.set({
+      chatgptStatus: "synced",
+      chatgptLabel: res.label || sessionData.email || sessionData.name || "ChatGPT",
+      lastChatGPTHash: hash,
+      lastChatGPTSyncAt: new Date().toISOString(),
+    });
+  } else if (res.status === "failed") {
+    await chrome.storage.local.set({ chatgptStatus: "failed" });
+  }
+  return res;
+}
+
+function syncChatGPTSession(force, opts) {
+  if (chatgptSyncInFlight) return chatgptSyncInFlight;
+  chatgptSyncInFlight = syncChatGPTSessionInternal(Boolean(force), opts).finally(() => {
+    chatgptSyncInFlight = null;
+  });
+  return chatgptSyncInFlight;
+}
+
+function scheduleChatGPTSyncSoon() {
+  try {
+    chrome.alarms.create(ALARM_CHATGPT_SYNC_SOON, { delayInMinutes: 0.5 });
+  } catch {
+    // ignore alarm errors in restricted environments
+  }
+}
+
+async function syncCodeBuddySessionInternal(force, opts) {
+  const gen = sessionGen;
+  const state = await loadState();
+  if (!state.token) {
+    return { ok: false, status: "unpaired", message: "Chưa ghép nối với Unified2API." };
+  }
+
+  const allCookies = await collectCookiesBySpecs([
+    { domain: "codebuddy.ai" },
+    { domain: "workbuddy.ai" },
+    { domain: "codebuddy.cn" },
+    { domain: "workbuddy.cn" },
+    { domain: "copilot.tencent.com" },
+    { url: "https://www.codebuddy.ai/" },
+    { url: "https://www.workbuddy.ai/" },
+    { url: "https://copilot.tencent.com/" },
+    { url: "https://www.codebuddy.cn/" },
+    { url: "https://www.workbuddy.cn/" },
+  ]);
+
+  const preferredTabId = opts && typeof opts.tabId === "number" ? opts.tabId : null;
+  const openTabs = await queryTabsMatching(
+    [
+      "https://www.codebuddy.ai/*",
+      "https://*.codebuddy.ai/*",
+      "https://www.workbuddy.ai/*",
+      "https://*.workbuddy.ai/*",
+      "https://copilot.tencent.com/*",
+      "https://*.codebuddy.cn/*",
+      "https://www.workbuddy.cn/*",
+      "https://*.workbuddy.cn/*",
+    ],
+    preferredTabId,
+  );
+
+  let foundCred = null;
+  for (let i = 0; i < openTabs.length && !foundCred; i++) {
+    const tab = openTabs[i];
+    if (!tab || typeof tab.id !== "number") continue;
+    try {
+      const execResults = await chrome.scripting.executeScript({
+        target: { tabId: tab.id },
+        func: extractCodeBuddyStorageInPage,
+      });
+      const pageData = execResults && execResults[0] && execResults[0].result;
+      if (pageData) {
+        foundCred = U2AKeyPatterns.extractCodeBuddyCredentialFromRecords({
+          pageUrl: pageData.url || tab.url || "",
+          storageItems: pageData.storageItems || [],
+          cookies: allCookies,
+          textSnippets: pageData.textSnippets || [],
+        });
+      }
+    } catch {
+      // ignore scripting errors on restricted/discarded tabs
+    }
+  }
+
+  if (!foundCred) {
+    foundCred = U2AKeyPatterns.extractCodeBuddyCredentialFromRecords({
+      pageUrl: "https://www.codebuddy.ai",
+      cookies: allCookies,
+    });
+  }
+
+  if (!foundCred) {
+    if (gen === sessionGen) {
+      await chrome.storage.local.set({ codebuddyStatus: "needs_login", lastCodeBuddyHash: "" });
+    }
+    let currentView = state;
+    if (force) {
+      currentView = await checkHealth();
+    }
+    const isCliCallback = openTabs.some(
+      (t) => t && t.url && U2AKeyPatterns.isCodeBuddyCliCallbackUrl(t.url),
+    );
+    const hasWebSessionOnly = allCookies.some(
+      (c) =>
+        c &&
+        (c.name === "KEYCLOAK_IDENTITY" || c.name === "session" || c.name === "session_2") &&
+        U2AKeyPatterns.isCodeBuddyCookieDomain(c.domain),
+    );
+    const offlineSuffix =
+      currentView && currentView.connectionState === "offline"
+        ? ` (Lưu ý: Unified2API tại ${state.bridgeUrl} đang ngoại tuyến.)`
+        : "";
+    const baseMsg = isCliCallback
+      ? "Trang /started?platform=CLI chỉ xác nhận cho phiên CLI đã mở luồng này; trình duyệt không lưu accessToken vào cookie hoặc storage. Hãy bấm 'Đăng nhập CodeBuddy OAuth (1 chạm)' bên dưới (hoặc dán tệp ~/.codebuddy/.info / khóa ck_...)."
+      : hasWebSessionOnly
+        ? "WorkBuddy Web dùng cookie phiên HttpOnly nên không thể đồng bộ trực tiếp sang CodeBuddy CLI API (tránh lỗi 401). Hãy bấm 'Đăng nhập CodeBuddy OAuth (1 chạm)' bên dưới để kết nối tài khoản đúng chuẩn, hoặc dán tệp ~/.codebuddy/.info / khóa ck_..."
+        : "Chưa tìm thấy token CodeBuddy đang đăng nhập. Hãy bấm 'Đăng nhập CodeBuddy OAuth (1 chạm)' bên dưới hoặc dán tệp ~/.codebuddy/.info / khóa ck_...";
+    return {
+      ok: false,
+      status: "needs_login",
+      message: baseMsg + offlineSuffix,
+    };
+  }
+
+  const hash = await sha256Hex(foundCred.value);
+  if (!force && hash === state.lastCodeBuddyHash) {
+    return {
+      ok: true,
+      status: "unchanged",
+      provider: "codebuddy",
+      label: state.codebuddyLabel,
+      region: state.codebuddyRegion,
+    };
+  }
+
+  const res = await postBridgeSync({
+    provider: "codebuddy",
+    kind: foundCred.kind,
+    value: foundCred.value,
+    label: foundCred.label || "",
+    name: foundCred.label || "",
+    auto_enable: true,
+    verify: true,
+  });
+
+  if (gen !== sessionGen) {
+    return res;
+  }
+
+  if (res.ok) {
+    await chrome.storage.local.set({
+      codebuddyStatus: "synced",
+      codebuddyLabel: res.label || foundCred.label || "CodeBuddy",
+      codebuddyRegion: foundCred.region || "",
+      lastCodeBuddyHash: hash,
+      lastCodeBuddySyncAt: new Date().toISOString(),
+    });
+  } else if (res.status === "failed") {
+    await chrome.storage.local.set({ codebuddyStatus: "failed" });
+  }
+  return { ...res, region: foundCred.region || "" };
+}
+
+function syncCodeBuddySession(force, opts) {
+  if (codebuddySyncInFlight) return codebuddySyncInFlight;
+  codebuddySyncInFlight = syncCodeBuddySessionInternal(Boolean(force), opts).finally(() => {
+    codebuddySyncInFlight = null;
+  });
+  return codebuddySyncInFlight;
+}
+
+function scheduleCodeBuddySyncSoon() {
+  try {
+    chrome.alarms.create(ALARM_CODEBUDDY_SYNC_SOON, { delayInMinutes: 0.5 });
+  } catch {
+    // ignore alarm errors in restricted environments
+  }
+}
+
 async function handlePair(bridgeUrlInput, codeInput) {
   const bridgeUrl = normalizeBridgeUrl(bridgeUrlInput);
   if (!bridgeUrl) {
@@ -687,14 +1239,18 @@ async function handlePair(bridgeUrlInput, codeInput) {
     connectionState: "connected",
     lastClaudeHash: "",
     lastGeminiHash: "",
+    lastChatGPTHash: "",
+    lastCodeBuddyHash: "",
     lastError: "",
   });
   await updateBadge(false);
   await ensureAlarm();
 
-  // Best-effort Claude & Gemini cookie pull without failing or corrupting pairing result.
+  // Best-effort initial pull across auto-synced providers without failing pairing result.
   const claudeResult = await syncClaudeCookie(true);
   await syncGeminiCookie(true);
+  await syncChatGPTSession(true);
+  await syncCodeBuddySession(true);
   const currentState = await loadState();
   if (!currentState.token) {
     return { ok: false, message: currentState.lastError || "Phiên vừa ghép đã bị thu hồi." };
@@ -746,14 +1302,21 @@ async function handleDisconnect(forceLocal) {
     "pairedAt",
     "lastClaudeHash",
     "lastGeminiHash",
+    "lastChatGPTHash",
+    "lastCodeBuddyHash",
     "lastError",
     "claudeLabel",
     "geminiWarning",
+    "chatgptLabel",
+    "codebuddyLabel",
+    "codebuddyRegion",
   ]);
   await chrome.storage.local.set({
     connectionState: "unpaired",
     claudeStatus: "unknown",
     geminiStatus: "unknown",
+    chatgptStatus: "unknown",
+    codebuddyStatus: "unknown",
   });
   await updateBadge(false);
   return { ok: true, serverRevoked, message: warning };
@@ -771,6 +1334,8 @@ chrome.runtime.onStartup.addListener(() => {
     if (st.connectionState === "connected") {
       void syncClaudeCookie(false);
       void syncGeminiCookie(false);
+      void syncChatGPTSession(false);
+      void syncCodeBuddySession(false);
     }
   });
 });
@@ -780,14 +1345,22 @@ chrome.alarms.onAlarm.addListener((alarm) => {
   if (
     alarm.name === ALARM_CLAUDE_SYNC ||
     alarm.name === ALARM_GEMINI_SYNC_SOON ||
-    alarm.name === ALARM_GEMINI_PERIODIC
+    alarm.name === ALARM_GEMINI_PERIODIC ||
+    alarm.name === ALARM_CHATGPT_SYNC_SOON ||
+    alarm.name === ALARM_CHATGPT_PERIODIC ||
+    alarm.name === ALARM_CODEBUDDY_SYNC_SOON ||
+    alarm.name === ALARM_CODEBUDDY_PERIODIC
   ) {
     void checkHealth().then((st) => {
       if (st.connectionState !== "connected") return;
       if (alarm.name === ALARM_CLAUDE_SYNC) {
         void syncClaudeCookie(false);
-      } else {
+      } else if (alarm.name === ALARM_GEMINI_SYNC_SOON || alarm.name === ALARM_GEMINI_PERIODIC) {
         void syncGeminiCookie(false);
+      } else if (alarm.name === ALARM_CHATGPT_SYNC_SOON || alarm.name === ALARM_CHATGPT_PERIODIC) {
+        void syncChatGPTSession(false);
+      } else {
+        void syncCodeBuddySession(false);
       }
     });
   }
@@ -813,8 +1386,36 @@ chrome.cookies.onChanged.addListener((changeInfo) => {
 
   if (U2AKeyPatterns.isGeminiWatchedCookie(changeInfo.cookie)) {
     scheduleGeminiSyncSoon();
+    return;
+  }
+
+  if (U2AKeyPatterns.isChatGPTWatchedCookie(changeInfo.cookie)) {
+    if (changeInfo.removed) {
+      void chrome.storage.local.set({ chatgptStatus: "needs_login", lastChatGPTHash: "" });
+      return;
+    }
+    scheduleChatGPTSyncSoon();
+    return;
+  }
+
+  if (U2AKeyPatterns.isCodeBuddyWatchedCookie(changeInfo.cookie)) {
+    scheduleCodeBuddySyncSoon();
   }
 });
+
+if (chrome.tabs && chrome.tabs.onUpdated && typeof chrome.tabs.onUpdated.addListener === "function") {
+  chrome.tabs.onUpdated.addListener((_tabId, changeInfo, tab) => {
+    if (!changeInfo || changeInfo.status !== "complete") return;
+    const tabUrl = (tab && tab.url) || "";
+    const portal = tabUrl ? U2AKeyPatterns.identifyPortalFromUrl(tabUrl) : null;
+    if (!portal) return;
+    if (portal.provider === "chatgpt") {
+      scheduleChatGPTSyncSoon();
+    } else if (portal.provider === "codebuddy") {
+      scheduleCodeBuddySyncSoon();
+    }
+  });
+}
 
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message.type !== "string") return false;
@@ -863,6 +1464,16 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           label: message.label,
           authuser: message.authuser,
         });
+        sendResponse(result);
+        return;
+      }
+      case "SYNC_CHATGPT_NOW": {
+        const result = await syncChatGPTSession(true, { tabId: message.tabId });
+        sendResponse(result);
+        return;
+      }
+      case "SYNC_CODEBUDDY_NOW": {
+        const result = await syncCodeBuddySession(true, { tabId: message.tabId });
         sendResponse(result);
         return;
       }

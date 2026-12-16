@@ -1,5 +1,5 @@
 import { lazy } from "react";
-import { BarChart3, Boxes, Globe, ScrollText, Settings, Users } from "lucide-react";
+import { BarChart3, Boxes, ScrollText, Settings, Users } from "lucide-react";
 import type { ProviderModule } from "../registry";
 import { ChatGPTMark } from "../../components/BrandMark";
 import { ChatGPTOverviewCard } from "./components/ChatGPTOverviewCard";
@@ -13,9 +13,6 @@ const AccountsLazy = lazy(async () => ({
 }));
 const ModelsLazy = lazy(async () => ({
   default: (await import("./pages/ModelsPage")).ChatGPTModelsPage,
-}));
-const MirrorLazy = lazy(async () => ({
-  default: (await import("./pages/MirrorPage")).ChatGPTMirrorPage,
 }));
 const LogsLazy = lazy(async () => {
   const { UnifiedLogsPage } = await import("../_shared/freekit/UnifiedLogsPage");
@@ -36,7 +33,6 @@ export const chatgptModule: ProviderModule = {
   tabs: [
     { id: "overview", labelKey: "chatgpt.nav.overview", icon: BarChart3, component: OverviewLazy },
     { id: "accounts", labelKey: "chatgpt.nav.accounts", icon: Users, component: AccountsLazy },
-    { id: "mirror", labelKey: "chatgpt.nav.mirror", icon: Globe, component: MirrorLazy },
     { id: "models", labelKey: "chatgpt.nav.models", icon: Boxes, component: ModelsLazy },
     { id: "logs", labelKey: "chatgpt.nav.logs", icon: ScrollText, component: LogsLazy },
     { id: "config", labelKey: "chatgpt.nav.config", icon: Settings, component: ConfigLogsLazy },

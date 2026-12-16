@@ -156,7 +156,7 @@ export function ConfigPage({
           )}
           <div
             role="tablist"
-            className="inline-flex items-center gap-0.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5"
+            className="seg-track inline-flex items-center gap-0.5 p-0.5"
           >
             {(
               [
@@ -171,10 +171,10 @@ export function ConfigPage({
                 role="tab"
                 aria-selected={sectionTab === item.id}
                 onClick={() => setSectionTab(item.id)}
-                className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`seg-tab px-2.5 py-1 text-xs transition-colors ${
                   sectionTab === item.id
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                    ? "seg-tab-active font-semibold"
+                    : "font-medium"
                 }`}
               >
                 {item.label}
@@ -187,9 +187,9 @@ export function ConfigPage({
             type="button"
             onClick={() => void load()}
             disabled={loading}
-            className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.5} />
             <span>{t("gemini.common.refresh")}</span>
           </button>
           <button
@@ -198,7 +198,7 @@ export function ConfigPage({
             onClick={() => void handleSave()}
             className="btn-primary inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] px-3 text-xs font-medium disabled:opacity-50"
           >
-            <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <Save className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{saving ? t("gemini.common.saving") : t("gemini.common.save")}</span>
           </button>
         </div>
@@ -237,14 +237,14 @@ export function ConfigPage({
                     type="button"
                     disabled={togglingHub}
                     onClick={() => void handleToggleHub()}
-                    className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:border-[var(--accent-border)] disabled:opacity-50"
+                    className="btn-secondary px-2.5 py-1 text-xs font-medium disabled:opacity-50"
                   >
                     {hubEnabled ? t("gemini.common.disable") : t("gemini.common.enable")}
                   </button>
                 </div>
 
-                <section className="panel-surface p-3.5 space-y-2.5">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
+                <section className="panel-surface p-3.5 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] pb-2">
                     <h2 className="text-sm font-semibold text-[var(--text-1)]">
                       {t("gemini.config.groupMirror")}
                     </h2>
@@ -259,7 +259,7 @@ export function ConfigPage({
                       onChange={(checked) => setMirrorCfg((prev) => ({ ...prev, enabled: checked }))}
                     />
                     <label className="block space-y-1">
-                      <span className="font-medium text-[var(--text-2)]">
+                      <span className="block text-xs font-medium text-[var(--text-2)]">
                         {t("gemini.config.mirrorListen")}
                       </span>
                       <input
@@ -267,7 +267,7 @@ export function ConfigPage({
                         value={mirrorCfg.listen}
                         onChange={(e) => setMirrorCfg((prev) => ({ ...prev, listen: e.target.value }))}
                         placeholder="127.0.0.1:8790"
-                        className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+                        className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
                       />
                     </label>
                   </div>
@@ -278,7 +278,7 @@ export function ConfigPage({
                         <button
                           type="button"
                           onClick={() => onRequestRestart(t("gemini.config.mirrorRestartHint"))}
-                          className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--warn-border)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                          className="btn-secondary inline-flex h-7 items-center gap-1.5 border-[var(--warn-border)] px-2.5 text-xs font-medium text-[var(--warn-text)]"
                         >
                           <RotateCw className="h-3.5 w-3.5" strokeWidth={1.75} />
                           <span>{t("gemini.mirror.restartNow")}</span>
@@ -306,19 +306,19 @@ export function ConfigPage({
                 )}
               </div>
 
-              <section className="panel-surface p-3.5 space-y-2.5">
-                <h2 className="text-sm font-semibold text-[var(--text-1)]">
+              <section className="panel-surface p-3.5 space-y-3">
+                <h2 className="text-sm font-semibold text-[var(--text-1)] border-b border-[var(--border-1)] pb-2">
                   {t("gemini.config.groupCore")}
                 </h2>
                 <div className="grid gap-2.5 sm:grid-cols-2 text-xs">
                   <label className="block space-y-1 sm:col-span-2">
-                    <span className="font-medium text-[var(--text-2)]">
+                    <span className="block text-xs font-medium text-[var(--text-2)]">
                       {t("gemini.config.default_model")}
                     </span>
                     <select
                       value={draft.default_model}
                       onChange={(e) => setStr("default_model", e.target.value)}
-                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                     >
                       {(models.length > 0 ? models : [draft.default_model]).map((m) => (
                         <option key={m} value={m}>
@@ -363,8 +363,8 @@ export function ConfigPage({
 
           {sectionTab === "network" && (
             <div className="grid gap-2.5 lg:grid-cols-2 items-start">
-              <section className="panel-surface p-3.5 space-y-2.5">
-                <h2 className="text-sm font-semibold text-[var(--text-1)]">
+              <section className="panel-surface p-3.5 space-y-3">
+                <h2 className="text-sm font-semibold text-[var(--text-1)] border-b border-[var(--border-1)] pb-2">
                   {t("gemini.config.groupNetwork")}
                 </h2>
                 <div className="grid gap-2.5 sm:grid-cols-2 text-xs">
@@ -429,13 +429,13 @@ export function ConfigPage({
                 </div>
               </section>
 
-              <section className="panel-surface p-3.5 space-y-2.5">
-                <h2 className="text-sm font-semibold text-[var(--text-1)]">
+              <section className="panel-surface p-3.5 space-y-3">
+                <h2 className="text-sm font-semibold text-[var(--text-1)] border-b border-[var(--border-1)] pb-2">
                   {t("gemini.config.groupProtocol")}
                 </h2>
                 <div className="grid gap-2.5 sm:grid-cols-2 text-xs">
                   <label className="block space-y-1">
-                    <span className="font-medium text-[var(--text-2)]">
+                    <span className="block text-xs font-medium text-[var(--text-2)]">
                       {t("gemini.config.impersonate")}
                     </span>
                     <input
@@ -443,7 +443,7 @@ export function ConfigPage({
                       list="gemini-impersonate-presets"
                       value={draft.impersonate}
                       onChange={(e) => setStr("impersonate", e.target.value)}
-                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                     />
                     <datalist id="gemini-impersonate-presets">
                       {IMPERSONATE_PRESETS.map((p) => (
@@ -453,14 +453,14 @@ export function ConfigPage({
                   </label>
 
                   <label className="block space-y-1">
-                    <span className="font-medium text-[var(--text-2)]">
+                    <span className="block text-xs font-medium text-[var(--text-2)]">
                       {t("gemini.config.gemini_bl")}
                     </span>
                     <input
                       type="text"
                       value={draft.gemini_bl}
                       onChange={(e) => setStr("gemini_bl", e.target.value)}
-                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                     />
                   </label>
 
@@ -500,8 +500,8 @@ export function ConfigPage({
           )}
 
           {sectionTab === "media" && (
-            <section className="panel-surface p-3.5 space-y-2.5 max-w-3xl">
-              <h2 className="text-sm font-semibold text-[var(--text-1)]">
+            <section className="panel-surface p-3.5 space-y-3 max-w-3xl">
+              <h2 className="text-sm font-semibold text-[var(--text-1)] border-b border-[var(--border-1)] pb-2">
                 {t("gemini.config.groupMediaLog")}
               </h2>
               <div className="grid gap-2.5 sm:grid-cols-2 text-xs">
@@ -576,14 +576,14 @@ function NumberField({
 }) {
   return (
     <label className="block space-y-1">
-      <span className="font-medium text-[var(--text-2)]">{label}</span>
+      <span className="block text-xs font-medium text-[var(--text-2)]">{label}</span>
       <input
         type="number"
         min={min}
         max={max}
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
+        className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
       />
     </label>
   );

@@ -88,6 +88,8 @@ describe("format helpers", () => {
     expect(formatProxyDisplay("direct")).toBe("direct");
     expect(normalizeProxyMatchUrl("http://[REDACTED]@127.0.0.1:8080#pool")).toBe("http://***@127.0.0.1:8080");
     expect(normalizeProxyMatchUrl("pool+http://%2a%2a%2a@127.0.0.1:8080")).toBe("http://***@127.0.0.1:8080");
+    expect(normalizeProxyMatchUrl("socks5://user:pass@127.0.0.1:1080#pool")).toBe("socks5h://user:pass@127.0.0.1:1080");
+    expect(normalizeProxyMatchUrl("socks://user:pass@127.0.0.1:1080")).toBe("socks5h://user:pass@127.0.0.1:1080");
     expect(findUniqueProxyMatch("http://***@host:8080", [
       { id: "one", url: "http://***@host:8080" },
       { id: "two", url: "http://***@host:8080" },
@@ -535,6 +537,19 @@ describe("parseDashboardHash and buildHash", () => {
       "config",
     ]);
 
+    for (const tab of ["overview", "keys", "playground", "access", "logs", "settings"]) {
+      expect(parseDashboardHash(`#hub/${tab}`, modules)).toEqual({
+        section: "hub",
+        tab,
+        query: {},
+      });
+    }
+    expect(parseDashboardHash("#hub/logs?provider=opencode", modules)).toEqual({
+      section: "hub",
+      tab: "logs",
+      query: { provider: "opencode" },
+    });
+
     for (const tab of ["overview", "keys", "mirror", "models", "pool", "logs", "config"]) {
       expect(parseDashboardHash(`#free/${tab}`, modules)).toEqual({
         section: "free",
@@ -548,13 +563,14 @@ describe("parseDashboardHash and buildHash", () => {
       tab: "keys",
       query: { provider: "openrouter" },
     });
-    // Web Mirror covers Claude & Gemini; all 7 Pools providers stay inside Mirror with API Chat + Rail
+    // Web Mirror covers Claude & Gemini; all 7 Pools providers stay inside Pools Account
     expect(WEB_MIRROR_PROVIDER_IDS).toEqual(["claude", "gemini"]);
     expect(FREE_MIRROR_PROVIDER_IDS).toHaveLength(7);
     expect(FREE_MIRROR_PROVIDER_IDS).toContain("codebuddy");
     expect(FREE_MIRROR_PROVIDER_IDS).toContain("chatgpt");
     expect(isWebMirrorProviderId("claude")).toBe(true);
     expect(isWebMirrorProviderId("gemini")).toBe(true);
+    expect(isWebMirrorProviderId("chatgpt")).toBe(false);
     expect(isWebMirrorProviderId("nvidia-nim")).toBe(false);
 
     expect(parseDashboardHash("#free/mirror?tab=nvidia-nim", modules)).toEqual({
@@ -582,12 +598,12 @@ describe("parseDashboardHash and buildHash", () => {
     expect(
       parseDashboardHash("#chatgpt/mirror", [
         ...modules,
-        { id: "chatgpt", defaultTab: "overview", tabs: [{ id: "overview" }, { id: "accounts" }, { id: "mirror" }] },
+        { id: "chatgpt", defaultTab: "overview", tabs: [{ id: "overview" }, { id: "accounts" }] },
       ]),
     ).toEqual({
-      section: "chatgpt",
+      section: "free",
       tab: "mirror",
-      query: {},
+      query: { provider: "chatgpt" },
     });
     expect(parseDashboardHash("#openrouter/mirror", modules)).toEqual({
       section: "free",

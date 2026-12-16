@@ -118,9 +118,10 @@ export function moveGroupOrder(
   return next;
 }
 
-export function readSidebarOrder(): string[] {
+export function readOrderFromStorage(storageKey: string): string[] {
   try {
-    const raw = localStorage.getItem(SIDEBAR_ORDER_KEY);
+    if (typeof localStorage === "undefined") return [];
+    const raw = localStorage.getItem(storageKey);
     if (!raw) return [];
     const parsed: unknown = JSON.parse(raw);
     if (!Array.isArray(parsed)) return [];
@@ -130,10 +131,19 @@ export function readSidebarOrder(): string[] {
   }
 }
 
-export function persistSidebarOrder(order: readonly string[]): void {
+export function persistOrderToStorage(storageKey: string, order: readonly string[]): void {
   try {
-    localStorage.setItem(SIDEBAR_ORDER_KEY, JSON.stringify(order));
+    if (typeof localStorage === "undefined") return;
+    localStorage.setItem(storageKey, JSON.stringify(order));
   } catch {
     // ignore storage errors
   }
+}
+
+export function readSidebarOrder(): string[] {
+  return readOrderFromStorage(SIDEBAR_ORDER_KEY);
+}
+
+export function persistSidebarOrder(order: readonly string[]): void {
+  persistOrderToStorage(SIDEBAR_ORDER_KEY, order);
 }

@@ -6,6 +6,7 @@ import {
   filterCodeBuddyLogs,
   filterCodeBuddyModels,
   formatCodeBuddyRegionLabel,
+  formatCodeBuddyProxyOption,
   resolveCodeBuddyStatusTone,
   summarizeCodeBuddyQuota,
 } from "../helpers";
@@ -57,6 +58,19 @@ describe("CodeBuddy UI module & helpers", () => {
     expect(codebuddyModule.tabs.map((tab) => tab.id)).toEqual(["overview", "accounts", "mirror", "models", "logs", "config"]);
   });
 
+  it("shows the shared proxy address without exposing credentials or URL metadata", () => {
+    expect(formatCodeBuddyProxyOption({
+      id: "proxy-8",
+      url: "http://operator:test-password@192.0.2.8:49295/private?key=hidden",
+      type: "static",
+    })).toBe("http://192.0.2.8:49295 (static)");
+    expect(formatCodeBuddyProxyOption({
+      id: "proxy-9",
+      url: "pool+socks5://***@[2001:db8::9]:1080#pool",
+    })).toBe("socks5://[2001:db8::9]:1080");
+    expect(formatCodeBuddyProxyOption({ id: "proxy-10", url: "invalid", type: "static" })).toBe("proxy-10 (static)");
+  });
+
   it("summarizes quota percentage and semantic tones", () => {
     expect(summarizeCodeBuddyQuota(undefined)).toEqual({
       hasData: false,
@@ -84,6 +98,7 @@ describe("CodeBuddy UI module & helpers", () => {
     expect(resolveCodeBuddyStatusTone("active", false)).toBe("neutral");
     expect(formatCodeBuddyRegionLabel("cn")).toBe("CN");
     expect(formatCodeBuddyRegionLabel("intl")).toBe("INTL");
+    expect(formatCodeBuddyRegionLabel("both")).toBe("INTL / CN");
 
     expect(
       filterCodeBuddyAccounts(SAMPLE_ACCOUNTS, { search: "ent-77", statusFilter: "all", regionFilter: "cn" }),
@@ -95,9 +110,12 @@ describe("CodeBuddy UI module & helpers", () => {
     const models: CodeBuddyModelItem[] = [
       { id: "deepseek-v3", name: "DeepSeek V3", region: "cn", is_free: true, supports_tools: true, exposed: true },
       { id: "claude-opus-4", name: "Claude Opus", region: "intl", supports_reasoning: true, exposed: false },
+      { id: "glm-5.4", name: "GLM-5.4", region: "both", supports_reasoning: true, exposed: true },
     ];
     expect(filterCodeBuddyModels(models, { search: "opus", capFilter: "reasoning", regionFilter: "intl" })).toHaveLength(1);
     expect(filterCodeBuddyModels(models, { search: "", capFilter: "free", regionFilter: "intl" })).toHaveLength(0);
+    expect(filterCodeBuddyModels(models, { search: "glm", capFilter: "all", regionFilter: "intl" })).toHaveLength(1);
+    expect(filterCodeBuddyModels(models, { search: "glm", capFilter: "all", regionFilter: "cn" })).toHaveLength(1);
 
     const logs: CodeBuddyLogEntry[] = [
       { time: "12:00:00", level: "info", message: "Refreshed quota" },

@@ -68,7 +68,7 @@ function KeyChipsEditor({
             <button
               type="button"
               onClick={onToggleExpand}
-              className="rounded-[var(--r-sm)] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-xs font-medium text-[var(--accent-text)]"
+              className="btn-soft-blue px-2 py-0.5 text-xs font-medium"
             >
               {expandLabel(items.length)}
             </button>
@@ -77,7 +77,7 @@ function KeyChipsEditor({
             <button
               type="button"
               onClick={onToggleExpand}
-              className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-0.5 text-xs text-[var(--text-2)]"
+              className="btn-secondary px-2 py-0.5 text-xs"
             >
               {collapseLabel}
             </button>
@@ -92,7 +92,7 @@ function KeyChipsEditor({
           disabled={disabled}
           value={draftText}
           onChange={(e) => onDraftChange(e.target.value)}
-          className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2 font-mono text-xs text-[var(--text-1)] disabled:opacity-60"
+          className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)] disabled:opacity-60"
         />
       </div>
     </div>
@@ -120,6 +120,7 @@ export function ConfigKeysProxiesSection({
   onProxyInputsChange,
   onDeleteSavedProxies,
   onProxyDraftDirtyChange,
+  onReloadConfig,
 }: {
   showKeys: boolean;
   showProxies: boolean;
@@ -141,6 +142,7 @@ export function ConfigKeysProxiesSection({
   onProxyInputsChange: (next: OpenCodeSecretInput[]) => void;
   onDeleteSavedProxies: (ids: string[]) => Promise<boolean>;
   onProxyDraftDirtyChange: (dirty: boolean) => void;
+  onReloadConfig?: () => Promise<void> | void;
 }) {
   const { t } = useI18n();
 
@@ -207,7 +209,10 @@ export function ConfigKeysProxiesSection({
       )}
 
       {/* Keep proxy drafts and in-flight checks alive across configuration groups. */}
-      <div id="oc-config-proxies" className={showProxies ? "shrink-0 flex flex-col" : "hidden"}>
+      <div
+        id="oc-config-proxies"
+        className={showProxies ? "flex-1 min-h-0 flex flex-col" : "hidden"}
+      >
         <ProxiesPanel
           savedProxies={config?.proxies ?? EMPTY_PROXIES}
           resetNonce={resetNonce}
@@ -221,6 +226,7 @@ export function ConfigKeysProxiesSection({
           onInputsChange={onProxyInputsChange}
           onDeleteSavedProxies={onDeleteSavedProxies}
           onDraftDirtyChange={onProxyDraftDirtyChange}
+          onReloadConfig={onReloadConfig}
         />
       </div>
     </>

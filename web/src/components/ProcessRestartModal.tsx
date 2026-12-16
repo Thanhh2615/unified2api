@@ -121,7 +121,7 @@ export function ProcessRestartModal({
             <button
               type="button"
               onClick={handleClose}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary px-3 py-1.5 text-xs font-medium"
             >
               {t("common.cancel")}
             </button>
@@ -143,7 +143,7 @@ export function ProcessRestartModal({
             <button
               type="button"
               onClick={handleClose}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary px-3 py-1.5 text-xs font-medium"
             >
               {t("common.close")}
             </button>

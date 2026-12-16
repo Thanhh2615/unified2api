@@ -232,7 +232,7 @@ export function ImportKeysModal({
               type="button"
               disabled={running}
               onClick={onClose}
-              className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+              className="btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium disabled:opacity-50"
             >
               {t("common.close")}
             </button>
@@ -240,7 +240,7 @@ export function ImportKeysModal({
               type="submit"
               form="freekit-import-form"
               disabled={running || !rawText.trim()}
-              className="btn-accent inline-flex h-8 items-center px-3 text-xs font-medium disabled:opacity-50"
+              className="btn-primary inline-flex h-8 items-center px-3 text-xs font-medium disabled:opacity-50"
             >
               {running
                 ? t("freekit.import.running", doneCount, totalCount)
@@ -269,7 +269,7 @@ export function ImportKeysModal({
                 if (matched) setTarget(matched.id);
               }
             }}
-            className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-3 text-xs text-[var(--text-1)]"
+            className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-3 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           >
             <option value="auto">{t("freekit.import.autoDetect")}</option>
             {FREE_MIRROR_PROVIDERS.filter((p) => p.id === "claude" || !isManagedPeerProviderId(p.id)).map((p) => (
@@ -288,7 +288,7 @@ export function ImportKeysModal({
           placeholder={t("freekit.import.placeholder")}
           aria-label={t("freekit.import.title")}
           spellCheck={false}
-          className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-3 py-2 font-mono text-xs leading-relaxed text-[var(--text-1)]"
+          className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-3 py-2 font-mono text-xs leading-relaxed text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
         />
 
         <p className="text-[11px] text-[var(--text-3)]">{t("freekit.import.hint")}</p>

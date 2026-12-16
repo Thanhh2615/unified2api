@@ -29,7 +29,7 @@
         </button>
 
         <span id="status-pill" class="status-pill" data-state="unpaired">
-          <span class="status-dot" aria-hidden="true"></span>
+          <span class="status-bar" aria-hidden="true"></span>
           <span id="status-text">Chưa kết nối</span>
         </span>
       </div>
@@ -70,10 +70,10 @@
       <section class="card">
         <div class="tab-context">
           <div class="tab-context-left">
-            <span class="context-eyebrow" id="tab-eyebrow">Tab hiện tại</span>
-            <h2 id="tab-title">Sẵn sàng nhận key</h2>
+            <span id="tab-status-bar" class="status-bar" data-tone="neutral" aria-hidden="true"></span>
+            <h2 id="tab-title" class="truncate">Sẵn sàng nhận key</h2>
           </div>
-          <span id="tab-provider-badge" class="pill hidden"></span>
+          <span id="tab-provider-badge" class="status-tag hidden"></span>
         </div>
 
         <p id="tab-hint" class="sub"></p>
@@ -107,10 +107,28 @@
             </svg>
             <span>Đồng bộ Gemini ngay</span>
           </button>
+
+          <button id="sync-chatgpt-btn" type="button" class="btn btn-primary grow hidden">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>
+            </svg>
+            <span>Đồng bộ ChatGPT ngay</span>
+          </button>
+
+          <button id="sync-codebuddy-btn" type="button" class="btn btn-primary grow hidden">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>
+            </svg>
+            <span>Đồng bộ CodeBuddy ngay</span>
+          </button>
         </div>
 
         <button id="openrouter-oauth-btn" type="button" class="btn btn-accent-soft full hidden">
           <span>Đăng nhập OpenRouter 1 chạm (OAuth PKCE)</span>
+        </button>
+
+        <button id="codebuddy-oauth-btn" type="button" class="btn btn-accent-soft full hidden">
+          <span>Đăng nhập CodeBuddy OAuth (1 chạm)</span>
         </button>
 
         <!-- Candidate Picker (shown when Scan or Clipboard detects keys) -->
@@ -128,10 +146,10 @@
           </div>
         </div>
 
-        <!-- Secure Quick-Paste Form (works for any portal / clipboard writeText fallback) -->
+        <!-- Secure Quick-Paste Form -->
         <form id="quick-send-form" class="quick-form">
           <div class="quick-row">
-            <input id="quick-key-input" type="password" class="input mono grow" placeholder="Hoặc dán trực tiếp API key / sessionKey…" spellcheck="false" autocomplete="off" />
+            <input id="quick-key-input" type="password" class="input mono grow" placeholder="Hoặc dán trực tiếp API key / JWT / JSON…" spellcheck="false" autocomplete="off" />
             <button id="quick-send-btn" type="submit" class="btn btn-secondary">Gửi</button>
           </div>
         </form>
@@ -142,8 +160,9 @@
         <div class="row-between">
           <div class="stack-xs min-w-0">
             <div class="row-inline">
+              <span id="claude-bar" class="status-bar" data-tone="neutral" aria-hidden="true"></span>
               <span class="label-strong">Claude.ai</span>
-              <span id="claude-status-badge" class="pill">Tự động</span>
+              <span id="claude-status-badge" class="status-tag">Tự động</span>
             </div>
             <span id="claude-meta" class="meta-text truncate">Tự theo dõi cookie khi đăng nhập</span>
           </div>
@@ -156,10 +175,11 @@
         <div class="row-between">
           <div class="stack-xs min-w-0">
             <div class="row-inline">
+              <span id="gemini-bar" class="status-bar" data-tone="neutral" aria-hidden="true"></span>
               <span class="label-strong">Gemini</span>
-              <span id="gemini-status-badge" class="pill">Tự động</span>
-              <span id="gemini-osid-badge" class="pill">OSID</span>
-              <span id="gemini-1psidts-badge" class="pill">1PSIDTS</span>
+              <span id="gemini-status-badge" class="status-tag">Tự động</span>
+              <span id="gemini-osid-badge" class="status-tag">OSID</span>
+              <span id="gemini-1psidts-badge" class="status-tag">1PSIDTS</span>
             </div>
             <span id="gemini-meta" class="meta-text truncate">Tự theo dõi cookie gemini.google.com</span>
           </div>
@@ -178,9 +198,40 @@
             <option value="8">/u/8/</option>
             <option value="9">/u/9/</option>
           </select>
-          <input id="gemini-label-input" type="text" class="input grow" placeholder="Tên gợi nhớ (vd: gmail-chinh)" spellcheck="false" autocomplete="off" />
+          <input id="gemini-label-input" type="text" class="input grow" placeholder="Tên dự phòng (tự lấy Gmail nếu có)" spellcheck="false" autocomplete="off" />
         </div>
         <div id="gemini-osid-warning" class="meta-text warn-text hidden"></div>
+      </section>
+
+      <!-- ChatGPT Auto-Sync Compact Status Row -->
+      <section class="card card-compact">
+        <div class="row-between">
+          <div class="stack-xs min-w-0">
+            <div class="row-inline">
+              <span id="chatgpt-bar" class="status-bar" data-tone="neutral" aria-hidden="true"></span>
+              <span class="label-strong">ChatGPT</span>
+              <span id="chatgpt-status-badge" class="status-tag">Tự động</span>
+            </div>
+            <span id="chatgpt-meta" class="meta-text truncate">Tự theo dõi phiên chatgpt.com</span>
+          </div>
+          <button id="sync-chatgpt-mini-btn" type="button" class="btn btn-ghost">Đồng bộ</button>
+        </div>
+      </section>
+
+      <!-- CodeBuddy Auto-Sync Compact Status Row -->
+      <section class="card card-compact">
+        <div class="row-between">
+          <div class="stack-xs min-w-0">
+            <div class="row-inline">
+              <span id="codebuddy-bar" class="status-bar" data-tone="neutral" aria-hidden="true"></span>
+              <span class="label-strong">CodeBuddy</span>
+              <span id="codebuddy-status-badge" class="status-tag">Tự động</span>
+              <span id="codebuddy-region-badge" class="status-tag hidden"></span>
+            </div>
+            <span id="codebuddy-meta" class="meta-text truncate">Theo dõi codebuddy.ai / workbuddy.ai / codebuddy.cn</span>
+          </div>
+          <button id="sync-codebuddy-mini-btn" type="button" class="btn btn-ghost">Đồng bộ</button>
+        </div>
       </section>
 
       <!-- Quick Portal Links -->
@@ -192,6 +243,8 @@
         <div class="portal-grid">
           <a class="portal-chip" href="https://gemini.google.com" target="_blank" rel="noreferrer">Gemini</a>
           <a class="portal-chip" href="https://claude.ai" target="_blank" rel="noreferrer">Claude</a>
+          <a class="portal-chip" href="https://chatgpt.com" target="_blank" rel="noreferrer">ChatGPT</a>
+          <a class="portal-chip" href="https://www.codebuddy.ai" target="_blank" rel="noreferrer">CodeBuddy</a>
           <a class="portal-chip" href="https://openrouter.ai/settings/keys" target="_blank" rel="noreferrer">OpenRouter</a>
           <a class="portal-chip" href="https://dash.cloudflare.com/profile/api-tokens" target="_blank" rel="noreferrer">Cloudflare</a>
           <a class="portal-chip" href="https://build.nvidia.com/explore/discover" target="_blank" rel="noreferrer">NVIDIA</a>

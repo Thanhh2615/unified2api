@@ -293,10 +293,8 @@ export function ChatPage({
               aria-pressed={railOpen}
               aria-label={t("gemini.chat.toggleRail")}
               title={t("gemini.chat.toggleRail")}
-              className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--r-md)] border transition-colors ${
-                railOpen
-                  ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-                  : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+              className={`inline-flex h-7 w-7 shrink-0 items-center justify-center ${
+                railOpen ? "btn-soft-blue" : "btn-secondary"
               }`}
             >
               {railOpen ? (
@@ -332,12 +330,10 @@ export function ChatPage({
             onClick={() => setShowSystemPrompt((v) => !v)}
             aria-pressed={showSystemPrompt}
             title={t("gemini.chat.systemShort")}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border px-2 text-xs font-medium transition-colors ${
-              showSystemPrompt
-                ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-                : systemPrompt.trim() !== ""
-                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+            className={`inline-flex h-7 items-center gap-1.5 px-2 text-xs font-medium ${
+              showSystemPrompt || systemPrompt.trim() !== ""
+                ? "btn-soft-blue"
+                : "btn-secondary"
             }`}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -353,7 +349,7 @@ export function ChatPage({
             }}
             aria-label={t("gemini.chat.clear")}
             title={t("gemini.chat.clear")}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-40 transition-colors"
+            className="btn-secondary inline-flex h-7 w-7 items-center justify-center disabled:opacity-40"
           >
             <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
           </button>
@@ -365,7 +361,7 @@ export function ChatPage({
               aria-pressed={fullscreen}
               aria-label={fullscreen ? t("gemini.chat.exitFullscreen") : t("gemini.chat.fullscreen")}
               title={fullscreen ? t("gemini.chat.exitFullscreen") : t("gemini.chat.fullscreen")}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] transition-colors"
+              className="btn-secondary inline-flex h-7 w-7 items-center justify-center"
             >
               {fullscreen ? (
                 <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -399,7 +395,7 @@ export function ChatPage({
               value={systemPrompt}
               onChange={(e) => setSystemPrompt(e.target.value)}
               placeholder={t("gemini.chat.systemPlaceholder")}
-              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs text-[var(--text-1)] resize-none outline-none focus:border-[var(--accent-border)]"
+              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-3 py-1.5 text-xs text-[var(--text-1)] resize-none outline-none focus:border-[var(--accent-border)]"
             />
           </div>
         </div>
@@ -420,7 +416,7 @@ export function ChatPage({
                 type="button"
                 disabled={streaming}
                 onClick={() => void sendPrompt(t("gemini.chat.starterPingPrompt"))}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 py-1 text-xs text-[var(--text-2)] hover:border-[var(--ink)] hover:bg-[var(--surface)] hover:text-[var(--text-1)] disabled:opacity-45 transition-colors"
+                className="btn-secondary px-2.5 py-1 text-xs disabled:opacity-45"
               >
                 {t("gemini.chat.starterPing")}
               </button>
@@ -428,7 +424,7 @@ export function ChatPage({
                 type="button"
                 disabled={streaming}
                 onClick={() => void sendPrompt(t("gemini.chat.starterCanvasPrompt"))}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 py-1 text-xs text-[var(--text-2)] hover:border-[var(--ink)] hover:bg-[var(--surface)] hover:text-[var(--text-1)] disabled:opacity-45 transition-colors"
+                className="btn-secondary px-2.5 py-1 text-xs disabled:opacity-45"
               >
                 {t("gemini.chat.starterCanvas")}
               </button>
@@ -530,13 +526,13 @@ export function ChatPage({
                 }
               }}
               placeholder={t("gemini.chat.placeholder")}
-              className="flex-1 min-h-[38px] max-h-36 resize-y rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
+              className="flex-1 min-h-[38px] max-h-36 resize-y rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-3 py-2 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
             />
             {streaming ? (
               <button
                 type="button"
                 onClick={() => abortRef.current?.abort()}
-                className="inline-flex h-[38px] shrink-0 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--bad-bg)] px-3 text-xs font-medium text-[var(--bad)] hover:opacity-90"
+                className="btn-danger inline-flex h-[38px] shrink-0 items-center gap-1.5 px-3 text-xs font-medium"
               >
                 <Square className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{t("gemini.chat.stop")}</span>
@@ -612,7 +608,7 @@ export function ChatPage({
           <div className="shrink-0 border-b border-[var(--border-1)] bg-[var(--surface-2)] p-2.5">
             <a
               href="#free/keys?provider=gemini"
-              className="inline-flex h-7 w-full items-center justify-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+              className="btn-secondary inline-flex h-7 w-full items-center justify-center gap-1.5 px-2.5 text-xs font-medium"
             >
               <Plus className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
               <span>{t("gemini.chat.addCookie")}</span>

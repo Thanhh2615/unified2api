@@ -2,7 +2,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { renderToStaticMarkup } from "react-dom/server";
 import { I18nProvider } from "../../i18n";
 import { ToastProvider } from "../../components/Toast";
-import { HubSettingsPage } from "../../pages/hub/SettingsPage";
+import {
+  hasHubSettingsUnsavedChanges,
+  HubSettingsPage,
+  validateHubSettingsDraft,
+} from "../../pages/hub/SettingsPage";
+import type { HubSettingsView } from "../../types/hub";
 import {
   ApiError,
   apiDownloadPost,
@@ -105,5 +110,73 @@ describe("data transfer API helpers", () => {
     );
     expect(html).toContain("Export dữ liệu");
     expect(html).toContain("Import dữ liệu");
+    expect(html).toContain("Chung &amp; Cổng");
+    expect(html).toContain("Định tuyến &amp; Tìm kiếm");
+    expect(html).toContain("Xuất bản &amp; Tunnel");
+    expect(html).toContain("Tài khoản &amp; Phiên");
+  });
+
+  it("tracks Web Search fields in hasHubSettingsUnsavedChanges and validates search timeout across tabs", () => {
+    const baseline: HubSettingsView = {
+      gateway_listen: "127.0.0.1:8080",
+      webui_listen: "127.0.0.1:8081",
+      webui_enabled: true,
+      routing: {
+        default_provider: "opencode",
+        priority: ["opencode", "claude"],
+        rules: [],
+        cross_failover: true,
+        expose_prefixed_models: false,
+      },
+      search: {
+        enabled: false,
+        order: ["gemini", "brave", "exa", "tavily"],
+        timeout_sec: 20,
+        has_brave_key: false,
+        has_exa_key: false,
+        has_tavily_key: false,
+      },
+      effective: {
+        gateway_listen: "127.0.0.1:8080",
+        webui_listen: "127.0.0.1:8081",
+        webui_enabled: true,
+      },
+      restart_required: false,
+      restart_fields: [],
+      providers: [],
+    };
+    const draft = {
+      gatewayListen: "127.0.0.1:8080",
+      webuiListen: "127.0.0.1:8081",
+      webuiEnabled: true,
+      defaultProvider: "opencode",
+      priorityText: "opencode, claude",
+      crossFailover: true,
+      exposePrefixed: false,
+      rules: [],
+      searchEnabled: false,
+      searchOrderText: "gemini, brave, exa, tavily",
+      searchTimeout: 20,
+      braveKey: "",
+      exaKey: "",
+      tavilyKey: "",
+    };
+
+    expect(hasHubSettingsUnsavedChanges(baseline, draft)).toBe(false);
+    expect(hasHubSettingsUnsavedChanges(baseline, { ...draft, searchEnabled: true })).toBe(true);
+    expect(hasHubSettingsUnsavedChanges(baseline, { ...draft, searchTimeout: 30 })).toBe(true);
+    expect(hasHubSettingsUnsavedChanges(baseline, { ...draft, braveKey: "sk-brave" })).toBe(true);
+
+    expect(validateHubSettingsDraft({ searchTimeout: 20 })).toBeNull();
+    expect(validateHubSettingsDraft({ searchTimeout: 2 })).toEqual({
+      tab: "routing",
+      fieldId: "hub-search-timeout",
+      messageKey: "hub.settings.searchTimeoutRange",
+    });
+    expect(validateHubSettingsDraft({ searchTimeout: 121 })).toEqual({
+      tab: "routing",
+      fieldId: "hub-search-timeout",
+      messageKey: "hub.settings.searchTimeoutRange",
+    });
   });
 });

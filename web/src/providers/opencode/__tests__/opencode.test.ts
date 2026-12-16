@@ -1,4 +1,8 @@
 import { describe, expect, it } from "vitest";
+import { createElement, type ReactNode } from "react";
+import { renderToStaticMarkup } from "react-dom/server";
+import { I18nProvider } from "../../../i18n";
+import { ToastProvider } from "../../../components/Toast";
 import {
   buildAnonymousBackoffPayload,
   buildOpenCodePutPayload,
@@ -7,7 +11,10 @@ import {
   computeReadinessChecks,
   filterLogEvents,
   formatDraftProxyDisplay,
+  formatLogEventDetailText,
+  formatLogFieldEntries,
   formatLogFields,
+  formatLogFieldsPreview,
   localizeAvailabilityReason,
   localizeProxyReason,
   localizeRateLimitReason,
@@ -21,6 +28,7 @@ import {
   resolveBulkProxyCopyLines,
   resolveProxyOperationalInfo,
   runConcurrentQueue,
+  serializeLogEventLine,
   statusCodeTone,
   summarizeProxyPoolCounts,
   summarizeRotationGroup,
@@ -28,8 +36,29 @@ import {
   validateOAuthVerificationUrl,
 } from "../helpers";
 import { opencodeEn, opencodeVi } from "../i18n";
+import { opencodeModule } from "../index";
+import { getProviderModules, registerProviderModules } from "../../registry";
 import { OpenCodeLogStore, type EventSourceLike } from "../logStore";
+import { ProxiesPanel } from "../components/ProxiesPanel";
+import { OpenCodeConfigPage } from "../pages/ConfigPage";
+import { ConfigRuntimeTabs } from "../pages/ConfigRuntimeTabs";
+import { DiagnosticsLedgerTab, DiagnosticsLogsTab } from "../pages/DiagnosticsObservabilityTabs";
+import { OpenCodeOverviewPage } from "../pages/OverviewPage";
+import { OverviewRuntimePanels } from "../pages/OverviewRuntimePanels";
+import { OpenCodeQuotasPage } from "../pages/QuotasPage";
 import type { OpenCodeConfigPutPayload, OpenCodeConfigView, OpenCodeLogEvent } from "../types";
+
+function renderWithProviders(node: ReactNode): string {
+  const prevModules = [...getProviderModules()];
+  registerProviderModules([opencodeModule]);
+  try {
+    return renderToStaticMarkup(
+      createElement(I18nProvider, null, createElement(ToastProvider, null, node)),
+    );
+  } finally {
+    registerProviderModules(prevModules);
+  }
+}
 
 const CJK_RE = /[\u4e00-\u9fff\u3400-\u4dbf]/;
 
@@ -920,5 +949,350 @@ describe("opencode pure helpers", () => {
       expect(viText.length).toBeGreaterThan(0);
       expect(enText.length).toBeGreaterThan(0);
     }
+  });
+
+  it("formats bounded log field previews, pretty JSON details, and overview nav labels", () => {
+    expect(opencodeVi["oc.nav.overview"]).toBe("Tổng quan");
+    expect(opencodeEn["oc.nav.overview"]).toBe("Overview");
+
+    const hugeBody = JSON.stringify({
+      model: "gpt-5",
+      messages: [{ role: "user", content: "hello world ".repeat(30) }],
+    });
+    const fields = {
+      request_id: "req-99",
+      bytes: 1024,
+      body: hugeBody,
+    };
+
+    const preview = formatLogFieldsPreview(fields, 90);
+    expect(preview.length).toBeLessThanOrEqual(92);
+    expect(preview).toContain("request_id=req-99");
+    expect(preview.endsWith("…")).toBe(true);
+
+    const entries = formatLogFieldEntries(fields);
+    expect(entries).toHaveLength(3);
+    expect(entries[0]).toEqual({ key: "request_id", value: "req-99", multiline: false });
+    expect(entries[1]).toEqual({ key: "bytes", value: "1024", multiline: false });
+    expect(entries[2]?.key).toBe("body");
+    expect(entries[2]?.multiline).toBe(true);
+    expect(entries[2]?.value).toContain('\n  "model": "gpt-5"');
+
+    const ev: OpenCodeLogEvent = {
+      sequence: 42,
+      time: "2026-12-15T09:00:00Z",
+      level: "debug",
+      component: "upstream",
+      event: "upstream_request_body",
+      message: "outbound upstream request body",
+      fields,
+    };
+    expect(serializeLogEventLine(ev)).toContain("outbound upstream request body");
+    expect(serializeLogEventLine(ev)).toContain(hugeBody);
+    expect(formatLogEventDetailText(ev)).toContain("body:\n{");
+  });
+
+  it("renders redesigned OpenCode ledger tabs, truncated SSE logs, 100vh config tabs, quotas, and overview", () => {
+    const ledgerRequestsHtml = renderWithProviders(
+      createElement(DiagnosticsLedgerTab, {
+        requests: [
+          {
+            time: "2026-12-15T09:00:00Z",
+            request_id: "req-1",
+            model: "gpt-5",
+            tier: "go",
+            channel: "go",
+            anonymous: false,
+            attempts: 1,
+            status: 200,
+            duration_ms: 120,
+            success: true,
+            outcome: "ok",
+          },
+        ],
+        attempts: [
+          {
+            time: "2026-12-15T09:00:00Z",
+            request_id: "req-1",
+            model: "gpt-5",
+            tier: "go",
+            attempt: 1,
+            key_id: "k1",
+            channel: "go",
+            anonymous: false,
+            proxy_node: "direct",
+            status: 200,
+            duration_ms: 118,
+            success: true,
+            outcome: "ok",
+          },
+          {
+            time: "2026-12-15T09:00:05Z",
+            request_id: "req-2",
+            model: "gpt-5",
+            tier: "zen",
+            attempt: 1,
+            key_id: "k2",
+            channel: "zen",
+            anonymous: false,
+            proxy_node: "direct",
+            status: 429,
+            duration_ms: 80,
+            success: false,
+            outcome: "rate_limited",
+          },
+        ],
+        activeTab: "requests",
+        reqPage: 1,
+        reqPageSize: 100,
+        attPage: 1,
+        attPageSize: 100,
+        selectedRequestId: null,
+        onReqPageChange: () => {},
+        onReqPageSizeChange: () => {},
+        onAttPageChange: () => {},
+        onAttPageSizeChange: () => {},
+        onSelectRequest: () => {},
+      }),
+    );
+    expect(ledgerRequestsHtml).not.toContain("xl:grid-cols-12");
+    expect(ledgerRequestsHtml).toContain("Yêu cầu Upstream");
+    expect(ledgerRequestsHtml).toContain("Các lần thử Upstream");
+    expect(ledgerRequestsHtml).toContain("(1)");
+    expect(ledgerRequestsHtml).toContain("(2)");
+
+    const ledgerFilteredAttemptsHtml = renderWithProviders(
+      createElement(DiagnosticsLedgerTab, {
+        requests: [],
+        attempts: [
+          {
+            time: "2026-12-15T09:00:00Z",
+            request_id: "req-1",
+            model: "gpt-5",
+            tier: "go",
+            attempt: 1,
+            key_id: "k1",
+            channel: "go",
+            anonymous: false,
+            proxy_node: "direct",
+            status: 200,
+            duration_ms: 118,
+            success: true,
+            outcome: "ok",
+          },
+          {
+            time: "2026-12-15T09:00:05Z",
+            request_id: "req-2",
+            model: "gpt-5",
+            tier: "zen",
+            attempt: 1,
+            key_id: "k2",
+            channel: "zen",
+            anonymous: false,
+            proxy_node: "direct",
+            status: 429,
+            duration_ms: 80,
+            success: false,
+            outcome: "rate_limited",
+          },
+        ],
+        activeTab: "attempts",
+        reqPage: 1,
+        reqPageSize: 100,
+        attPage: 1,
+        attPageSize: 100,
+        selectedRequestId: "req-1",
+        onReqPageChange: () => {},
+        onReqPageSizeChange: () => {},
+        onAttPageChange: () => {},
+        onAttPageSizeChange: () => {},
+        onSelectRequest: () => {},
+      }),
+    );
+    expect(ledgerFilteredAttemptsHtml).toContain("(1 / 2)");
+    expect(ledgerFilteredAttemptsHtml).toContain("Đang lọc Request: req-1");
+    expect(ledgerFilteredAttemptsHtml).not.toContain("req-2");
+
+    const hugeToken = "HIDDEN_UNTIL_ROW_EXPANDED_TOKEN";
+    const logsHtml = renderWithProviders(
+      createElement(DiagnosticsLogsTab, {
+        logSnap: {
+          events: [
+            {
+              sequence: 11,
+              time: "2026-12-15T09:00:00Z",
+              level: "debug",
+              component: "upstream",
+              message: "outbound upstream request body",
+              fields: {
+                request_id: "req-11",
+                body: JSON.stringify({ padding: "x".repeat(120), marker: hugeToken }),
+              },
+            },
+          ],
+          paused: false,
+          connected: true,
+          bufferedCount: 0,
+          gapCount: 0,
+        },
+        logLevel: "",
+        logComponent: "",
+        logSearch: "",
+        onLogLevelChange: () => {},
+        onLogComponentChange: () => {},
+        onLogSearchChange: () => {},
+      }),
+    );
+    expect(logsHtml).toContain('aria-expanded="false"');
+    expect(logsHtml).toContain("truncate");
+    expect(logsHtml).toContain("2 trường");
+    expect(logsHtml).not.toContain(hugeToken);
+
+    const configPageHtml = renderWithProviders(createElement(OpenCodeConfigPage));
+    expect(configPageHtml).toContain("Dịch vụ &amp; Truy cập");
+    expect(configPageHtml).toContain("Proxies &amp; WARP");
+    expect(configPageHtml).toContain("Upstream &amp; Models");
+    expect(configPageHtml).toContain("Hiệu năng &amp; Nhật ký");
+    expect(configPageHtml).not.toContain("Kết nối &amp; Mô hình");
+
+    const upstreamTabHtml = renderWithProviders(
+      createElement(ConfigRuntimeTabs, {
+        tab: "upstream",
+        mutating: false,
+        upZen: "",
+        setUpZen: () => {},
+        upGo: "",
+        setUpGo: () => {},
+        upAnon: "",
+        setUpAnon: () => {},
+        promptEnvText: "",
+        setPromptEnvText: () => {},
+        refreshSeconds: 300,
+        setRefreshSeconds: () => {},
+        stripFreeSuffix: false,
+        setStripFreeSuffix: () => {},
+        freeOnly: false,
+        setFreeOnly: () => {},
+        activeProbes: false,
+        setActiveProbes: () => {},
+        backoffThreshold: "",
+        setBackoffThreshold: () => {},
+        backoffBaseHours: "",
+        setBackoffBaseHours: () => {},
+        backoffMaxHours: "",
+        setBackoffMaxHours: () => {},
+        protocolsText: "{}",
+        setProtocolsText: () => {},
+        aliasesText: "{}",
+        setAliasesText: () => {},
+        retryMaxAttempts: 3,
+        setRetryMaxAttempts: () => {},
+        retryTimeoutSeconds: 60,
+        setRetryTimeoutSeconds: () => {},
+        streamResumeEnabled: false,
+        setStreamResumeEnabled: () => {},
+        streamResumeMaxAttempts: 1,
+        setStreamResumeMaxAttempts: () => {},
+        streamResumeTimeout: 60,
+        setStreamResumeTimeout: () => {},
+        maxIdleConns: 100,
+        setMaxIdleConns: () => {},
+        maxIdleConnsPerHost: 20,
+        setMaxIdleConnsPerHost: () => {},
+        maxConnsPerHost: 0,
+        setMaxConnsPerHost: () => {},
+        idleConnTimeout: 90,
+        setIdleConnTimeout: () => {},
+        connectTimeout: 15,
+        setConnectTimeout: () => {},
+        failureCooldown: 60,
+        setFailureCooldown: () => {},
+        attemptTimeout: 60,
+        setAttemptTimeout: () => {},
+        firstEventTimeout: 0,
+        setFirstEventTimeout: () => {},
+        streamIdleTimeout: 0,
+        setStreamIdleTimeout: () => {},
+        maxAnonymousExits: 0,
+        setMaxAnonymousExits: () => {},
+        freeTierBlockSeconds: 0,
+        setFreeTierBlockSeconds: () => {},
+        reasoningEffort: "",
+        setReasoningEffort: () => {},
+        reasoningByModelText: "{}",
+        setReasoningByModelText: () => {},
+        logLevel: "info",
+        setLogLevel: () => {},
+        logRingSize: 2000,
+        setLogRingSize: () => {},
+        logFilePath: "",
+        setLogFilePath: () => {},
+        dumpBodies: false,
+        setDumpBodies: () => {},
+      }),
+    );
+    expect(upstreamTabHtml).toContain('id="oc-config-upstream"');
+    expect(upstreamTabHtml).toContain("xl:grid-cols-3");
+    expect(upstreamTabHtml).toContain("xl:col-span-1");
+
+    const proxiesHtml = renderWithProviders(
+      createElement(ProxiesPanel, {
+        savedProxies: [{ id: "p1", display: "http://1.1.1.1:8080" }],
+        resetNonce: 0,
+        locked: false,
+        proxyfile: "",
+        proxyBindingsText: "{}",
+        warp: { enabled: false, proxy_fallback: false, pool_size: 2, stack: "ipv6", source_ipv6: "" },
+        onProxyfileChange: () => {},
+        onProxyBindingsChange: () => {},
+        onWarpChange: () => {},
+        onInputsChange: () => {},
+        onDeleteSavedProxies: async () => true,
+      }),
+    );
+    expect(proxiesHtml).not.toContain("Blacklist 429:");
+    expect(proxiesHtml).toContain('<option value="25" selected="">25</option>');
+    expect(proxiesHtml).toContain('<option value="20">20</option>');
+
+    const overviewPanelsHtml = renderWithProviders(
+      createElement(OverviewRuntimePanels, {
+        resources: {
+          models: { zen: 0, go: 0, total: 0, exposed: 0, stale: false },
+          keys: [],
+          proxies: [
+            {
+              id: "p1",
+              index: 0,
+              address: "http://1.1.1.1:8080",
+              healthy: true,
+              checking: false,
+              zen_keys: 0,
+              go_keys: 0,
+              anonymous: true,
+              rate_limit_tier: "daily",
+              rate_limited_until: "2099-01-01T00:00:00Z",
+            },
+          ],
+          anonymous: true,
+          metadata: { ready: true, models: 0, stale: false },
+        },
+        proxySearch: "",
+        onProxySearchChange: () => {},
+        proxyPage: 1,
+        onProxyPageChange: () => {},
+      }),
+    );
+    expect(overviewPanelsHtml).not.toContain("Blacklist 429:");
+    expect(overviewPanelsHtml).toContain("Blacklist / Giới hạn (1)");
+
+    const quotasHtml = renderWithProviders(createElement(OpenCodeQuotasPage));
+    expect(quotasHtml).not.toContain("usage-meter");
+    expect(quotasHtml).toContain('role="progressbar"');
+    expect(quotasHtml).toContain("Không rõ");
+    expect(quotasHtml).toContain(">—<");
+
+    const overviewHtml = renderWithProviders(createElement(OpenCodeOverviewPage));
+    expect(overviewHtml).toContain('aria-expanded="true"');
+    expect(overviewHtml).toContain("Danh sách kiểm tra sẵn sàng");
   });
 });

@@ -363,10 +363,8 @@ export function FreeMirrorChatStage({
             aria-pressed={railOpen}
             aria-label={t("freekit.mirror.toggleRail")}
             title={t("freekit.mirror.toggleRail")}
-            className={`inline-flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--r-md)] border transition-colors ${
-              railOpen
-                ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-                : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+            className={`inline-flex h-7 w-7 shrink-0 items-center justify-center ${
+              railOpen ? "btn-soft-blue" : "btn-secondary"
             }`}
           >
             {railOpen ? (
@@ -400,12 +398,10 @@ export function FreeMirrorChatStage({
             onClick={() => setShowSystemPrompt((v) => !v)}
             aria-pressed={showSystemPrompt}
             title={t("freekit.mirror.chat.systemPrompt")}
-            className={`inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border px-2 text-xs font-medium transition-colors ${
-              showSystemPrompt
-                ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-                : systemPrompt.trim() !== ""
-                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+            className={`inline-flex h-7 items-center gap-1.5 px-2 text-xs font-medium ${
+              showSystemPrompt || systemPrompt.trim() !== ""
+                ? "btn-soft-blue"
+                : "btn-secondary"
             }`}
           >
             <SlidersHorizontal className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -418,7 +414,7 @@ export function FreeMirrorChatStage({
             onClick={() => updateProviderHistory(providerId, () => [])}
             title={t("common.clear")}
             aria-label={t("common.clear")}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-40 transition-colors"
+            className="btn-secondary inline-flex h-7 w-7 items-center justify-center disabled:opacity-40"
           >
             <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
           </button>
@@ -429,7 +425,7 @@ export function FreeMirrorChatStage({
             aria-pressed={fullscreen}
             title={fullscreen ? t("freekit.mirror.exitFullscreen") : t("freekit.mirror.fullscreen")}
             aria-label={fullscreen ? t("freekit.mirror.exitFullscreen") : t("freekit.mirror.fullscreen")}
-            className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] transition-colors"
+            className="btn-secondary inline-flex h-7 w-7 items-center justify-center"
           >
             {fullscreen ? (
               <Minimize2 className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -537,7 +533,7 @@ export function FreeMirrorChatStage({
                     <button
                       type="button"
                       onClick={() => onOpenBridge(bridgePaired ? "scan" : "extension")}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+                      className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
                     >
                       {bridgePaired ? (
                         <ScanSearch className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
@@ -552,7 +548,7 @@ export function FreeMirrorChatStage({
                     <button
                       type="button"
                       onClick={onOpenPortal}
-                      className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+                      className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
                     >
                       <span>{t("freekit.mirror.openPortalPrimary", meta.shortName)}</span>
                       <ArrowUpRight className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
@@ -579,7 +575,7 @@ export function FreeMirrorChatStage({
                       type="button"
                       disabled={!canSend}
                       onClick={() => handleSend(chip.text)}
-                      className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 py-1 text-xs text-[var(--text-2)] hover:border-[var(--ink)] hover:bg-[var(--surface)] hover:text-[var(--text-1)] disabled:opacity-45 transition-colors"
+                      className="btn-secondary px-2.5 py-1 text-xs disabled:opacity-45"
                     >
                       {chip.label}
                     </button>
@@ -606,7 +602,14 @@ export function FreeMirrorChatStage({
                       {msg.role === "user" ? t("hub.play.you") : meta.name}
                     </span>
                     {msg.meta?.model && (
-                      <span className="font-mono text-[11px] text-[var(--text-3)]">{msg.meta.model}</span>
+                      <span className="font-mono text-[11px] text-[var(--text-3)]">
+                        {providerId === "chatgpt"
+                          ? t("freekit.mirror.chat.requestedModel", msg.meta.model)
+                          : msg.meta.model}
+                      </span>
+                    )}
+                    {providerId === "chatgpt" && msg.role === "assistant" && msg.meta?.model && (
+                      <span>{t("freekit.mirror.chat.actualModelUnverified")}</span>
                     )}
                     {msg.meta?.durationMs !== undefined && (
                       <span className="font-mono text-[11px] tabular-nums">
@@ -689,13 +692,13 @@ export function FreeMirrorChatStage({
               onKeyDown={handleComposerKeyDown}
               placeholder={composerPlaceholder}
               aria-label={composerPlaceholder}
-              className="flex-1 min-h-[38px] max-h-36 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-2 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)] resize-y disabled:opacity-50"
+              className="flex-1 min-h-[38px] max-h-36 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-3 py-2 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)] outline-none focus:border-[var(--accent-border)] resize-y disabled:opacity-50"
             />
             {streaming ? (
               <button
                 type="button"
                 onClick={() => abortRef.current?.abort()}
-                className="inline-flex h-[38px] shrink-0 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--bad-bg)] px-3 text-xs font-medium text-[var(--bad)] hover:opacity-90"
+                className="btn-danger inline-flex h-[38px] shrink-0 items-center gap-1.5 px-3 text-xs font-medium"
               >
                 <Square className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{t("freekit.mirror.chat.stop")}</span>

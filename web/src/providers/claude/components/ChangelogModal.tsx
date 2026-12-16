@@ -100,7 +100,7 @@ export function ChangelogModal({
             href={CLAUDE_GITHUB_REPO_URL}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--accent-text)] hover:bg-[var(--surface-2)]"
+            className="btn-soft-blue inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
           >
             <span>{t("claude.config.viewGithub")}</span>
             <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -108,7 +108,7 @@ export function ChangelogModal({
           <button
             type="button"
             onClick={onClose}
-            className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary px-3.5 py-1.5 text-xs font-medium"
           >
             {t("common.close")}
           </button>

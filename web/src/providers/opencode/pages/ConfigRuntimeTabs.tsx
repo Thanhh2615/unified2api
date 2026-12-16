@@ -2,6 +2,7 @@ import { useI18n } from "../../../i18n";
 
 export interface ConfigRuntimeTabsProps {
   tab: "upstream" | "performance";
+  hidden?: boolean;
   mutating: boolean;
   upZen: string;
   setUpZen: (v: string) => void;
@@ -77,6 +78,7 @@ export interface ConfigRuntimeTabsProps {
 
 export function ConfigRuntimeTabs({
   tab,
+  hidden = false,
   mutating,
   upZen,
   setUpZen,
@@ -153,8 +155,8 @@ export function ConfigRuntimeTabs({
 
   if (tab === "upstream") {
     return (
-      <div className="shrink-0">
-        <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 items-start">
+      <div id="oc-config-upstream" className={hidden ? "hidden" : "shrink-0"}>
+        <div className="grid grid-cols-1 lg:grid-cols-2 xl:grid-cols-3 gap-2.5 items-stretch">
           <div className="panel-surface flex flex-col gap-2 p-3">
             <h3 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.up.title")}</h3>
             <div className="flex flex-col gap-1">
@@ -164,7 +166,7 @@ export function ConfigRuntimeTabs({
                 disabled={mutating}
                 value={upZen}
                 onChange={(e) => setUpZen(e.target.value)}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)]"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </div>
             <div className="flex flex-col gap-1">
@@ -174,7 +176,7 @@ export function ConfigRuntimeTabs({
                 disabled={mutating}
                 value={upGo}
                 onChange={(e) => setUpGo(e.target.value)}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)]"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </div>
             <div className="flex flex-col gap-1">
@@ -186,25 +188,25 @@ export function ConfigRuntimeTabs({
                 disabled={mutating}
                 value={upAnon}
                 onChange={(e) => setUpAnon(e.target.value)}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)]"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </div>
-            <div className="flex flex-col gap-1">
+            <div className="flex-1 flex flex-col gap-1">
               <label className="text-xs font-medium text-[var(--text-2)]">
                 {t("oc.up.promptEnv")}
               </label>
               <textarea
-                rows={4}
+                rows={3}
                 disabled={mutating}
                 value={promptEnvText}
                 placeholder='{"platform": "linux"}'
                 onChange={(e) => setPromptEnvText(e.target.value)}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2 font-mono text-xs text-[var(--text-1)]"
+                className="flex-1 min-h-[72px] resize-y rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </div>
           </div>
 
-          <div className="panel-surface flex flex-col gap-2.5 p-3">
+          <div className="panel-surface flex flex-col gap-2 p-3">
             <h3 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.models.title")}</h3>
             <div className="flex flex-col gap-1">
               <label className="text-xs font-medium text-[var(--text-2)]">
@@ -217,7 +219,7 @@ export function ConfigRuntimeTabs({
                 disabled={mutating}
                 value={refreshSeconds}
                 onChange={(e) => setRefreshSeconds(Number(e.target.value))}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
               />
             </div>
 
@@ -256,7 +258,7 @@ export function ConfigRuntimeTabs({
               </label>
             </div>
 
-            <div className="panel-subtle flex flex-col gap-1.5 p-2.5">
+            <div className="panel-subtle flex flex-col gap-1.5 p-2">
               <span className="text-xs font-medium text-[var(--text-1)]">
                 {t("oc.models.anonBackoffTitle")}
               </span>
@@ -272,7 +274,7 @@ export function ConfigRuntimeTabs({
                     placeholder="6"
                     value={backoffThreshold}
                     onChange={(e) => setBackoffThreshold(e.target.value)}
-                    className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                    className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2 py-1 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
                   />
                 </div>
                 <div className="flex flex-col gap-0.5">
@@ -286,7 +288,7 @@ export function ConfigRuntimeTabs({
                     placeholder="1"
                     value={backoffBaseHours}
                     onChange={(e) => setBackoffBaseHours(e.target.value)}
-                    className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                    className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2 py-1 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
                   />
                 </div>
                 <div className="flex flex-col gap-0.5">
@@ -300,7 +302,7 @@ export function ConfigRuntimeTabs({
                     placeholder="24"
                     value={backoffMaxHours}
                     onChange={(e) => setBackoffMaxHours(e.target.value)}
-                    className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                    className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2 py-1 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
                   />
                 </div>
               </div>
@@ -311,11 +313,11 @@ export function ConfigRuntimeTabs({
                 {t("oc.models.protocols")}
               </label>
               <textarea
-                rows={3}
+                rows={2}
                 disabled={mutating}
                 value={protocolsText}
                 onChange={(e) => setProtocolsText(e.target.value)}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2 font-mono text-xs text-[var(--text-1)]"
+                className="resize-y rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </div>
 
@@ -324,15 +326,16 @@ export function ConfigRuntimeTabs({
                 {t("oc.models.aliases")}
               </label>
               <textarea
-                rows={3}
+                rows={2}
                 disabled={mutating}
                 value={aliasesText}
                 onChange={(e) => setAliasesText(e.target.value)}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2 font-mono text-xs text-[var(--text-1)]"
+                className="resize-y rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </div>
           </div>
-          <div className="panel-surface lg:col-span-2 flex flex-col gap-2 p-3">
+
+          <div className="panel-surface lg:col-span-2 xl:col-span-1 flex flex-col gap-2 p-3">
             <h3 className="text-sm font-semibold text-[var(--text-1)]">
               {t("oc.reasoning.title")}
             </h3>
@@ -344,7 +347,7 @@ export function ConfigRuntimeTabs({
                 disabled={mutating}
                 value={reasoningEffort}
                 onChange={(e) => setReasoningEffort(e.target.value)}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)]"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               >
                 <option value="">{t("oc.reasoning.effortFollow")}</option>
                 <option value="auto">{t("oc.reasoning.effortAutoOption")}</option>
@@ -357,17 +360,17 @@ export function ConfigRuntimeTabs({
                 <option value="none">none</option>
               </select>
             </div>
-            <div className="flex flex-col gap-0.5">
+            <div className="flex-1 flex flex-col gap-1">
               <label htmlFor="oc-reasoning-by-model" className="text-xs font-medium text-[var(--text-2)]">
                 {t("oc.reasoning.byModel")}
               </label>
               <textarea
                 id="oc-reasoning-by-model"
-                rows={8}
+                rows={5}
                 disabled={mutating}
                 value={reasoningByModelText}
                 onChange={(e) => setReasoningByModelText(e.target.value)}
-                className="w-full resize-y rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2 font-mono text-xs text-[var(--text-1)]"
+                className="flex-1 min-h-[112px] w-full resize-y rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </div>
           </div>
@@ -377,7 +380,7 @@ export function ConfigRuntimeTabs({
   }
 
   return (
-    <div className="shrink-0">
+    <div className={hidden ? "hidden" : "shrink-0"}>
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 items-stretch">
         <div className="panel-surface flex flex-col gap-2 p-3">
           <h3 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.retry.title")}</h3>
@@ -392,7 +395,7 @@ export function ConfigRuntimeTabs({
                 disabled={mutating}
                 value={retryMaxAttempts}
                 onChange={(e) => setRetryMaxAttempts(Number(e.target.value))}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
               />
             </div>
             <div className="flex flex-col gap-0.5">
@@ -406,7 +409,7 @@ export function ConfigRuntimeTabs({
                 disabled={mutating}
                 value={retryTimeoutSeconds}
                 onChange={(e) => setRetryTimeoutSeconds(Number(e.target.value))}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
               />
             </div>
           </div>
@@ -439,7 +442,7 @@ export function ConfigRuntimeTabs({
                 disabled={mutating}
                 value={streamResumeMaxAttempts}
                 onChange={(e) => setStreamResumeMaxAttempts(Number(e.target.value))}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
               />
             </div>
             <div className="flex flex-col gap-0.5">
@@ -453,7 +456,7 @@ export function ConfigRuntimeTabs({
                 disabled={mutating}
                 value={streamResumeTimeout}
                 onChange={(e) => setStreamResumeTimeout(Number(e.target.value))}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
               />
             </div>
           </div>
@@ -470,7 +473,7 @@ export function ConfigRuntimeTabs({
                 disabled={mutating}
                 value={logLevel}
                 onChange={(e) => setLogLevel(e.target.value)}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)]"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               >
                 <option value="debug">debug</option>
                 <option value="info">info</option>
@@ -490,7 +493,7 @@ export function ConfigRuntimeTabs({
                 disabled={mutating}
                 value={logRingSize}
                 onChange={(e) => setLogRingSize(Number(e.target.value))}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
               />
             </div>
           </div>
@@ -505,7 +508,7 @@ export function ConfigRuntimeTabs({
               value={logFilePath}
               onChange={(e) => setLogFilePath(e.target.value)}
               placeholder="/var/log/opencode.log"
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)]"
+              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
             <p className="text-[11px] leading-snug text-[var(--text-3)]">
               {t("oc.log.rotateHint")}
@@ -554,7 +557,7 @@ export function ConfigRuntimeTabs({
                   disabled={mutating}
                   value={field.val}
                   onChange={(e) => field.set(Number(e.target.value))}
-                  className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                  className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
                 />
               </div>
             ))}

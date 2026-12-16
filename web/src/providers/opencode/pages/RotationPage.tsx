@@ -161,7 +161,7 @@ export function OpenCodeRotationPage() {
                   );
                   setDirty(true);
                 }}
-                className="w-20 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                className="w-20 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2 py-1 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
               />
             </div>
 
@@ -169,7 +169,7 @@ export function OpenCodeRotationPage() {
               type="button"
               disabled={busy}
               onClick={handleRefresh}
-              className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50 transition-colors"
+              className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
@@ -300,7 +300,7 @@ export function OpenCodeRotationPage() {
                                     disabled={busy || idx === 0}
                                     aria-label={`${model} ${t("oc.rotation.moveUp")}`}
                                     onClick={() => handleMove(group.id, idx, -1)}
-                                    className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] p-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] disabled:opacity-35 transition-colors"
+                                    className="btn-secondary p-0.5 disabled:opacity-35"
                                   >
                                     <ArrowUp className="h-3 w-3" strokeWidth={1.75} />
                                   </button>
@@ -309,7 +309,7 @@ export function OpenCodeRotationPage() {
                                     disabled={busy || idx === group.order.length - 1}
                                     aria-label={`${model} ${t("oc.rotation.moveDown")}`}
                                     onClick={() => handleMove(group.id, idx, 1)}
-                                    className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] p-0.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] disabled:opacity-35 transition-colors"
+                                    className="btn-secondary p-0.5 disabled:opacity-35"
                                   >
                                     <ArrowDown className="h-3 w-3" strokeWidth={1.75} />
                                   </button>
@@ -318,7 +318,7 @@ export function OpenCodeRotationPage() {
                                     disabled={busy || state === "unavailable"}
                                     aria-busy={isSwitching}
                                     onClick={() => void handleSelectCurrent(group.id, model)}
-                                    className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-40 transition-colors"
+                                    className="btn-secondary inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] disabled:opacity-40"
                                   >
                                     <Check className="h-3 w-3" strokeWidth={1.75} />
                                     <span>{t(isSwitching ? "oc.common.loading" : "oc.rotation.setCurrent")}</span>

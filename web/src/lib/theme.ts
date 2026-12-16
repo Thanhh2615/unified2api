@@ -11,7 +11,7 @@ export function getStoredThemeMode(): ThemeMode {
   } catch {
     // ignore storage failures
   }
-  return "auto";
+  return "dark";
 }
 
 export function resolveDarkTheme(mode: ThemeMode): boolean {

@@ -20,7 +20,7 @@ import { Pagination } from "../../../components/Pagination";
 import { useToast } from "../../../components/Toast";
 
 const DAY_RANGES = [1, 7, 30, 90, 0] as const;
-const SOURCE_COLORS = ["#2563eb", "#059669", "#d97706", "#64748b"] as const;
+const SOURCE_COLORS = ["var(--chart-s1)", "var(--chart-s2)", "var(--chart-s3)", "var(--chart-s4)"] as const;
 
 const LATENCY_TONE_CLASS: Record<LatencyTone, string> = {
   neutral: "text-[var(--text-3)]",
@@ -156,27 +156,27 @@ export function ClaudeOverviewPage() {
       series: [
         {
           name: t("claude.overview.col.input"),
-          color: "#2563eb",
+          color: "var(--chart-s1)",
           values: filled.input,
           fill: true,
           axis: "left" as const,
         },
         {
           name: t("claude.overview.col.output"),
-          color: "#059669",
+          color: "var(--chart-s2)",
           values: filled.output,
           fill: true,
           axis: "left" as const,
         },
         {
           name: t("claude.overview.col.thinking"),
-          color: "#d97706",
+          color: "var(--chart-s3)",
           values: filled.thinking,
           axis: "left" as const,
         },
         {
           name: t("claude.overview.col.requests"),
-          color: "#64748b",
+          color: "var(--chart-s4)",
           values: filled.requests,
           dashed: true,
           axis: "right" as const,
@@ -195,7 +195,7 @@ export function ClaudeOverviewPage() {
           key: ep.name,
           label: key ? t(key) : ep.name,
           value: ep.requests,
-          color: SOURCE_COLORS[idx % SOURCE_COLORS.length] ?? "#64748b",
+          color: SOURCE_COLORS[idx % SOURCE_COLORS.length] ?? "var(--chart-s4)",
         };
       }),
     [endpoints, t],
@@ -392,7 +392,7 @@ export function ClaudeOverviewPage() {
             type="button"
             disabled={loading}
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-60"
+            className="btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium disabled:opacity-60"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             <span>{t("common.refresh")}</span>
@@ -479,7 +479,7 @@ export function ClaudeOverviewPage() {
               <div className="space-y-1">
                 {endpoints.map((ep, idx) => {
                   const key = sourceLabelKey(ep.name);
-                  const color = SOURCE_COLORS[idx % SOURCE_COLORS.length] ?? "#64748b";
+                  const color = SOURCE_COLORS[idx % SOURCE_COLORS.length] ?? "var(--chart-s4)";
                   const share = totalRequests > 0 ? formatPercent(ep.requests / totalRequests) : "—";
                   const okRate = ep.requests > 0 ? formatPercent(ep.successes / ep.requests) : "—";
                   return (

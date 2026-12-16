@@ -120,16 +120,16 @@ export function OverviewPage() {
           <p className="mt-0.5 text-xs text-[var(--text-2)]">{t("gemini.overview.subtitle")}</p>
         </div>
         <div className="flex items-center gap-2">
-          <div className="inline-flex rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5">
+          <div className="seg-track inline-flex items-center gap-0.5 p-0.5">
             {RANGES.map((r) => (
               <button
                 key={r}
                 type="button"
                 onClick={() => setRange(r)}
-                className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`seg-tab px-2.5 py-1 text-xs transition-colors ${
                   range === r
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                    ? "seg-tab-active font-semibold"
+                    : "font-medium"
                 }`}
               >
                 {t(`gemini.overview.range${r}`)}
@@ -140,7 +140,7 @@ export function OverviewPage() {
             type="button"
             onClick={() => void load(range)}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{t("gemini.common.refresh")}</span>

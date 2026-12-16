@@ -71,6 +71,7 @@ export interface HubSettingsView {
   };
   restart_required: boolean;
   restart_fields: string[];
+  pool_sync_warning?: string;
   providers: Array<{
     id: string;
     name: string;

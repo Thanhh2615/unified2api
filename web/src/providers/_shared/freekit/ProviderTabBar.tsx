@@ -11,6 +11,7 @@ import {
   OpenRouterMark,
 } from "../../../components/BrandMark";
 import { formatNumber } from "../../../lib/format";
+import { isWebMirrorProviderId } from "../../../lib/routing";
 import { FREE_MIRROR_PROVIDERS } from "./helpers";
 import { useFreeKitI18n } from "./i18n";
 import type { FreeMirrorProviderId, MarkComponent } from "./types";
@@ -117,31 +118,76 @@ function toStatusBarTone(status: string | undefined): Exclude<StatusTone, "ink">
 
 export type ProviderTabSelection = "all" | FreeMirrorProviderId;
 
-export function ProviderTabBar({
-  value,
-  onChange,
-  includeAll = false,
-  disabled = false,
-  providers,
-  counts,
-  statuses,
-  trailing,
-  className = "",
-}: {
+export interface ProviderTabItem<T extends string = string> {
+  readonly id: T;
+  readonly label: string;
+  readonly title?: string;
+  readonly mark: MarkComponent;
+  readonly hasWebMirror?: boolean;
+  readonly count?: number;
+  readonly status?: string;
+}
+
+type ProviderTabBarDefaultProps = {
   value: ProviderTabSelection;
   onChange: (next: ProviderTabSelection) => void;
   includeAll?: boolean;
   disabled?: boolean;
   providers?: readonly FreeMirrorProviderId[];
+  items?: undefined;
   counts?: Partial<Record<ProviderTabSelection, number>>;
   statuses?: Partial<Record<FreeMirrorProviderId, string>>;
   trailing?: ReactNode;
   className?: string;
-}) {
+};
+
+type ProviderTabBarCustomProps<T extends string> = {
+  value: T;
+  onChange: (next: T) => void;
+  includeAll?: boolean;
+  disabled?: boolean;
+  providers?: undefined;
+  items: readonly ProviderTabItem<T>[];
+  counts?: Partial<Record<string, number>>;
+  statuses?: Partial<Record<string, string>>;
+  trailing?: ReactNode;
+  className?: string;
+};
+
+export function ProviderTabBar(props: ProviderTabBarDefaultProps): ReactNode;
+export function ProviderTabBar<T extends string>(props: ProviderTabBarCustomProps<T>): ReactNode;
+export function ProviderTabBar<T extends string = ProviderTabSelection>({
+  value,
+  onChange,
+  includeAll = false,
+  disabled = false,
+  providers,
+  items,
+  counts,
+  statuses,
+  trailing,
+  className = "",
+}: ProviderTabBarDefaultProps | ProviderTabBarCustomProps<T>) {
   const { t, locale } = useFreeKitI18n();
   const visibleProviders = providers
     ? FREE_MIRROR_PROVIDERS.filter((meta) => providers.includes(meta.id))
     : FREE_MIRROR_PROVIDERS;
+
+  const resolvedItems: readonly ProviderTabItem<string>[] =
+    items ??
+    visibleProviders.map((meta) => ({
+      id: meta.id,
+      label: meta.shortName,
+      title: meta.name,
+      mark: getProviderMark(meta.id),
+      hasWebMirror: isWebMirrorProviderId(meta.id),
+      count: counts?.[meta.id],
+      status: statuses?.[meta.id],
+    }));
+
+  const emitChange = (next: string) => {
+    (onChange as (v: string) => void)(next);
+  };
 
   const tabItems = (
     <>
@@ -151,18 +197,16 @@ export function ProviderTabBar({
           role="tab"
           disabled={disabled}
           aria-selected={value === "all"}
-          onClick={() => onChange("all")}
-          className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] border px-2.5 text-xs font-medium whitespace-nowrap transition-colors disabled:opacity-50 ${
-            value === "all"
-              ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-              : "border-transparent text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+          onClick={() => emitChange("all")}
+          className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] px-2.5 text-xs whitespace-nowrap transition-colors disabled:opacity-50 ${
+            value === "all" ? "seg-tab-active font-semibold" : "seg-tab"
           }`}
         >
           <span>{t("freekit.common.allProviders")}</span>
           {counts?.all !== undefined && (
             <span
               className={`font-mono text-[11px] tabular-nums ${
-                value === "all" ? "opacity-80" : "text-[var(--text-3)]"
+                value === "all" ? "text-[var(--text-2)]" : "text-[var(--text-3)]"
               }`}
             >
               {formatNumber(counts.all, locale)}
@@ -171,39 +215,37 @@ export function ProviderTabBar({
         </button>
       )}
 
-      {visibleProviders.map((meta) => {
-        const Mark = getProviderMark(meta.id);
-        const active = value === meta.id;
-        const count = counts?.[meta.id];
-        const status = statuses?.[meta.id];
+      {resolvedItems.map((item) => {
+        const Mark = item.mark;
+        const active = value === item.id;
+        const count = item.count ?? (counts as Partial<Record<string, number>> | undefined)?.[item.id];
+        const status = item.status ?? (statuses as Partial<Record<string, string>> | undefined)?.[item.id];
         const statusLabel = status ? t(getFreeKitStatusKey(status)) : undefined;
-        const hasWebMirror = meta.id === "claude" || meta.id === "gemini";
+        const baseTitle = item.title ?? item.label;
         return (
           <button
-            key={meta.id}
+            key={item.id}
             type="button"
             role="tab"
             disabled={disabled}
             aria-selected={active}
-            title={statusLabel ? `${meta.name} · ${statusLabel}` : meta.name}
-            onClick={() => onChange(meta.id)}
-            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] border px-2.5 text-xs font-medium whitespace-nowrap transition-colors disabled:opacity-50 ${
-              active
-                ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-                : "border-transparent text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+            title={statusLabel ? `${baseTitle} · ${statusLabel}` : baseTitle}
+            onClick={() => emitChange(item.id)}
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] px-2.5 text-xs whitespace-nowrap transition-colors disabled:opacity-50 ${
+              active ? "seg-tab-active font-semibold" : "seg-tab"
             }`}
           >
             {status !== undefined && (
-              <StatusBar tone={active ? "ink" : toStatusBarTone(status)} size="xs" />
+              <StatusBar tone={toStatusBarTone(status)} size="xs" />
             )}
-            <Mark className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
-            <span>{meta.shortName}</span>
-            {hasWebMirror && (
+            <Mark className="h-4 w-4 shrink-0" strokeWidth={1.5} />
+            <span>{item.label}</span>
+            {item.hasWebMirror && (
               <span
                 className={`rounded-[var(--r-sm)] border px-1 py-0 font-mono text-[9.5px] leading-tight ${
                   active
-                    ? "border-current/30 text-current opacity-85"
-                    : "border-[var(--border-1)] bg-[var(--surface-2)] text-[var(--text-3)]"
+                    ? "border-[var(--btn-blue-border)] bg-[var(--btn-blue-bg)] text-[var(--btn-blue-text)]"
+                    : "border-[var(--border-2)] bg-[var(--surface-2)] text-[var(--text-3)]"
                 }`}
               >
                 WEB
@@ -212,7 +254,7 @@ export function ProviderTabBar({
             {count !== undefined && (
               <span
                 className={`font-mono text-[11px] tabular-nums ${
-                  active ? "opacity-80" : "text-[var(--text-3)]"
+                  active ? "text-[var(--text-2)]" : "text-[var(--text-3)]"
                 }`}
               >
                 {formatNumber(count, locale)}
@@ -227,12 +269,12 @@ export function ProviderTabBar({
   if (trailing) {
     return (
       <div
-        className={`shrink-0 flex flex-wrap items-center justify-between gap-1.5 rounded-[var(--r-lg)] border border-[var(--border-1)] bg-[var(--surface)] p-1 ${className}`}
+        className={`shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-lg)] border border-[var(--border-2)] bg-[var(--surface)] p-1.5 ${className}`}
       >
         <div
           role="tablist"
           aria-label={t("common.provider")}
-          className="flex min-w-0 items-center gap-1 overflow-x-auto"
+          className="seg-track flex min-w-0 items-center gap-1 overflow-x-auto rounded-[var(--r-md)] p-1"
         >
           {tabItems}
         </div>
@@ -245,7 +287,7 @@ export function ProviderTabBar({
     <div
       role="tablist"
       aria-label={t("common.provider")}
-      className={`shrink-0 flex items-center gap-1 rounded-[var(--r-lg)] border border-[var(--border-1)] bg-[var(--surface)] p-1 overflow-x-auto ${className}`}
+      className={`seg-track shrink-0 flex items-center gap-1 rounded-[var(--r-lg)] p-1 overflow-x-auto ${className}`}
     >
       {tabItems}
     </div>

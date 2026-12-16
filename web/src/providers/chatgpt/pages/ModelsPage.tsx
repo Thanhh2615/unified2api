@@ -144,7 +144,7 @@ export function ChatGPTModelsPage() {
             type="button"
             disabled={refreshing || loading}
             onClick={() => void handleRefreshUpstream()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{t("chatgpt.models.refreshUpstream")}</span>
@@ -153,7 +153,7 @@ export function ChatGPTModelsPage() {
             type="button"
             disabled={filtered.length === 0}
             onClick={() => handleSelectFiltered(true)}
-            className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center px-2.5 text-xs font-medium disabled:opacity-50"
           >
             {t("chatgpt.models.selectAll")}
           </button>
@@ -161,7 +161,7 @@ export function ChatGPTModelsPage() {
             type="button"
             disabled={filtered.length === 0}
             onClick={() => handleSelectFiltered(false)}
-            className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center px-2.5 text-xs font-medium disabled:opacity-50"
           >
             {t("chatgpt.models.selectNone")}
           </button>
@@ -186,19 +186,19 @@ export function ChatGPTModelsPage() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={t("chatgpt.models.searchPlaceholder")}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-8 pr-3 text-xs text-[var(--text-1)] focus:border-[var(--accent)] focus:outline-none"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-8 pr-3 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
             />
           </div>
 
           {availablePlans.length > 0 && (
-            <div className="inline-flex flex-wrap items-center rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-0.5">
+            <div className="seg-track inline-flex flex-wrap items-center gap-0.5 p-0.5">
               <button
                 type="button"
                 onClick={() => setPlanFilter("all")}
-                className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`seg-tab px-2.5 py-1 text-xs transition-colors ${
                   planFilter === "all"
-                    ? "bg-[var(--surface)] text-[var(--text-1)] shadow-[var(--shadow-sm)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                    ? "seg-tab-active font-semibold"
+                    : "font-medium"
                 }`}
               >
                 {t("chatgpt.accounts.filterAll")}
@@ -208,10 +208,10 @@ export function ChatGPTModelsPage() {
                   key={plan}
                   type="button"
                   onClick={() => setPlanFilter(plan)}
-                  className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                  className={`seg-tab px-2.5 py-1 text-xs transition-colors ${
                     planFilter === plan
-                      ? "bg-[var(--surface)] text-[var(--text-1)] shadow-[var(--shadow-sm)]"
-                      : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                      ? "seg-tab-active font-semibold"
+                      : "font-medium"
                   }`}
                 >
                   {formatChatGPTPlanLabel(plan)}
@@ -229,7 +229,7 @@ export function ChatGPTModelsPage() {
               setPolicy(e.target.value === "hide" ? "hide" : "expose");
               setDirty(true);
             }}
-            className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
+            className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           >
             <option value="expose">{t("chatgpt.models.policyExpose")}</option>
             <option value="hide">{t("chatgpt.models.policyHide")}</option>
@@ -296,7 +296,7 @@ export function ChatGPTModelsPage() {
                             model: m.id,
                           });
                         }}
-                        className="inline-flex h-6 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-[11px] font-medium text-[var(--text-1)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+                        className="btn-soft-blue inline-flex h-6 items-center gap-1 px-2 text-[11px] font-medium"
                       >
                         <Play className="h-2.5 w-2.5" strokeWidth={1.75} />
                         <span>{t("chatgpt.models.testPlayground")}</span>

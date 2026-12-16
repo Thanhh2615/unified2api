@@ -1,10 +1,16 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
+  CalendarCheck2,
   Check,
+  ChevronDown,
+  ChevronRight,
+  ChevronsDownUp,
+  ChevronsUpDown,
   Copy,
   Download,
   ExternalLink,
+  Gauge,
   KeyRound,
   Link2,
   Plug,
@@ -18,13 +24,22 @@ import {
   Upload,
 } from "lucide-react";
 import { Badge } from "../../../components/Badge";
+import { getProviderBrandTileClass } from "../../../components/BrandMark";
 import { StatusBar } from "../../../components/StatusIndicator";
 import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
 import { Modal } from "../../../components/Modal";
 import { useToast } from "../../../components/Toast";
-import { copyText, formatNumber, formatPercent, isMaskedProxyUrl, normalizeProxyMatchUrl } from "../../../lib/format";
-import { isFreeMirrorProviderId } from "../../../lib/routing";
+import {
+  copyText,
+  formatNumber,
+  formatPercent,
+  formatShortDate,
+  isMaskedProxyUrl,
+  normalizeProxyMatchUrl,
+} from "../../../lib/format";
+import { isFreeMirrorProviderId, isWebMirrorProviderId } from "../../../lib/routing";
 import { claudeApi } from "../../claude/api";
+import { formatClaudePlan } from "../../claude/helpers";
 import type { ClaudeAccount } from "../../claude/types";
 import {
   checkGeminiCookie,
@@ -49,6 +64,7 @@ import { BulkActionBar } from "./BulkActionBar";
 import { CloudflareDetectModal } from "./CloudflareDetectModal";
 import { GeminiAccountImportModal } from "./GeminiAccountImportModal";
 import {
+  FREE_MIRROR_PROVIDERS,
   FREE_PROVIDER_IDS,
   formatCooldownCountdown,
   formatPortalHost,
@@ -61,6 +77,11 @@ import {
 import { useFreeKitI18n } from "./i18n";
 import { ImportKeysModal } from "./ImportKeysModal";
 import { KeyDetailPane, type GeminiAccountPatch, type UnifiedKeyItem } from "./KeyDetailPane";
+import {
+  formatClaudeQuotaWindow,
+  isClaudeAccountCooling,
+  isGeminiAccountCooling,
+} from "./overviewMetrics";
 import { OAuthPKCEModal } from "./OAuthPKCEModal";
 import { ProxyAssignModal, accountSelectionKey } from "./ProxyAssignModal";
 import type { ProxyAssignAccountItem } from "./proxyAssign";
@@ -95,49 +116,98 @@ function formatFreeKeyUsage(k: FreeKitKeyView, locale: string): string {
   return `${formatNumber(k.requests ?? 0, locale)} req`;
 }
 
+type KeysStatusFilter = "all" | "healthy" | "attention" | "error";
+
+function isOpaqueHexHash(raw: string): boolean {
+  const s = raw.trim();
+  return s.length >= 16 && /^[a-f0-9-]+$/i.test(s);
+}
+
+function classifyItemFilterBucket(status: string): Exclude<KeysStatusFilter, "all"> {
+  const s = status.toLowerCase();
+  if (s === "ok" || s === "active" || s === "healthy") return "healthy";
+  if (s === "capped" || s === "cooling" || s === "cooldown" || s === "rate_limited" || s === "degraded") {
+    return "attention";
+  }
+  return "error";
+}
+
 function buildClaudeKeyItem(
   acc: ClaudeAccount,
+  nowMs: number,
   locale: string,
   t: (k: string, ...args: Array<string | number>) => string,
 ): UnifiedKeyItem {
   const w5h = acc.usage?.windows?.["5h"];
   const w7d = acc.usage?.windows?.["7d"];
+  const q5h = formatClaudeQuotaWindow(w5h, nowMs);
+  const q7d = formatClaudeQuotaWindow(w7d, nowMs);
   const usageText =
-    w5h || w7d
-      ? `5h ${w5h ? formatPercent(w5h.utilization) : "—"} · 7d ${w7d ? formatPercent(w7d.utilization) : "—"}`
+    q5h.hasData || q7d.hasData
+      ? `5h ${q5h.displayUtilization !== null ? formatPercent(q5h.displayUtilization) : "—"} · 7d ${q7d.displayUtilization !== null ? formatPercent(q7d.displayUtilization) : "—"}`
       : t("claude.accounts.modelsCount", formatNumber((acc.models ?? []).length, locale));
-  const resetTs = w5h?.resets_at ? new Date(w5h.resets_at * 1000).toISOString() : undefined;
+  const capped = q5h.isCapped || q7d.isCapped;
+  const cooling = isClaudeAccountCooling(acc, nowMs);
+  const resetCandidates = [w5h?.resets_at, w7d?.resets_at].filter(
+    (v): v is number => typeof v === "number" && Number.isFinite(v) && v > 0,
+  );
+  const futureResetSec = resetCandidates.filter((sec) => sec * 1000 > nowMs).sort((a, b) => a - b)[0];
+  const primaryResetSec = futureResetSec ?? resetCandidates[0];
+  const resetTs = futureResetSec ? new Date(futureResetSec * 1000).toISOString() : undefined;
+  const resetLabel = primaryResetSec ? formatShortDate(primaryResetSec, locale) : undefined;
+  const baseStatus =
+    acc.status === "expired"
+      ? "invalid"
+      : acc.status === "disabled" || acc.status === "invalid"
+        ? acc.status
+        : capped
+          ? "capped"
+          : cooling
+            ? "cooling"
+            : acc.status === "active"
+              ? "ok"
+              : acc.status || "unknown";
   return {
     uid: `claude:${acc.email}`,
     providerId: "claude",
     id: acc.email,
     name: acc.email,
     masked: acc.org_uuid ? `${acc.org_uuid.slice(0, 12)}…` : "sessionKey",
-    group: acc.subscription_plan || "claude",
-    status: acc.status === "active" ? "ok" : acc.status === "expired" ? "invalid" : acc.status || "unknown",
+    group: formatClaudePlan(acc.subscription_plan),
+    status: baseStatus,
     usageText,
+    usageCritical: capped,
+    resetLabel,
     cooldownUntil: resetTs,
     claudeAccount: acc,
   };
 }
 
-function buildGeminiKeyItem(acc: GeminiCookieAccount, locale: string): UnifiedKeyItem {
+function buildGeminiKeyItem(acc: GeminiCookieAccount, nowMs: number, locale: string): UnifiedKeyItem {
+  const cooling = isGeminiAccountCooling(acc, nowMs);
+  const geminiCooldownIso =
+    typeof acc.cooldown_until === "number" && Number.isFinite(acc.cooldown_until) && acc.cooldown_until > 0
+      ? new Date(acc.cooldown_until < 1e12 ? acc.cooldown_until * 1000 : acc.cooldown_until).toISOString()
+      : undefined;
   return {
     uid: `gemini:${acc.id}`,
     providerId: "gemini",
     id: String(acc.id),
     name: acc.label,
     masked: acc.sapisid_tail ? `…${acc.sapisid_tail}` : "web session",
-    group: acc.proxy_name || "gemini",
+    group: "Web Cookie",
     status:
       acc.status === "disabled"
         ? "disabled"
-        : acc.health === "ok"
-          ? "ok"
-          : acc.health === "dead"
-            ? "error"
-            : "pending",
+        : acc.health === "dead"
+          ? "error"
+          : cooling
+            ? "cooling"
+            : acc.health === "ok"
+              ? "ok"
+              : "pending",
     usageText: `${formatNumber(acc.cookie_count, locale)} cookies`,
+    cooldownUntil: geminiCooldownIso,
     geminiAccount: acc,
   };
 }
@@ -149,6 +219,8 @@ function buildCodeBuddyKeyItem(acc: CodeBuddyAccount, locale: string): UnifiedKe
       ? `${formatNumber(quota.remaining, locale)}/${formatNumber(quota.total, locale)}`
       : `${quota.pct}%`
     : `${formatNumber(acc.total_requests, locale)} req`;
+  const resetLabel =
+    acc.expires_at && acc.expires_at > 0 ? formatShortDate(acc.expires_at, locale) : undefined;
   return {
     uid: `codebuddy:${acc.id}`,
     providerId: "codebuddy",
@@ -158,6 +230,7 @@ function buildCodeBuddyKeyItem(acc: CodeBuddyAccount, locale: string): UnifiedKe
     group: `${acc.region === "cn" ? "CN" : "INTL"}${acc.quota?.plan ? ` · ${acc.quota.plan}` : ""}`,
     status: !acc.enabled ? "disabled" : acc.status === "active" ? "ok" : acc.status || "unknown",
     usageText,
+    resetLabel,
     cooldownUntil: acc.cooldown_until,
     codebuddyAccount: acc,
   };
@@ -165,6 +238,8 @@ function buildCodeBuddyKeyItem(acc: CodeBuddyAccount, locale: string): UnifiedKe
 
 function buildChatGPTKeyItem(acc: ChatGPTAccount, locale: string): UnifiedKeyItem {
   const st = acc.status.toLowerCase();
+  const resetLabel =
+    acc.expires_at && acc.expires_at > 0 ? formatShortDate(acc.expires_at, locale) : undefined;
   return {
     uid: `chatgpt:${acc.id}`,
     providerId: "chatgpt",
@@ -174,18 +249,25 @@ function buildChatGPTKeyItem(acc: ChatGPTAccount, locale: string): UnifiedKeyIte
     group: formatChatGPTPlanLabel(acc.plan),
     status: !acc.enabled ? "disabled" : st === "active" ? "ok" : st,
     usageText: `${formatNumber(acc.total_requests, locale)} req`,
+    resetLabel,
     chatgptAccount: acc,
   };
 }
 
 function buildFreeKeyItem(providerId: FreeMirrorProviderId, k: FreeKitKeyView, locale: string): UnifiedKeyItem {
+  const meta = getFreeProviderMeta(providerId);
+  const rawGroup = (k.quota_group ?? "").trim();
+  const cleanGroup =
+    rawGroup && !isOpaqueHexHash(rawGroup)
+      ? rawGroup
+      : k.tier_info?.trim() || meta.shortName;
   return {
     uid: `${providerId}:${k.id}`,
     providerId,
     id: k.id,
     name: k.name || k.id,
     masked: k.masked_key,
-    group: k.quota_group || k.account_id || `key:${k.name || k.id}`,
+    group: cleanGroup,
     status: !k.enabled ? "disabled" : k.status || "ok",
     usageText: formatFreeKeyUsage(k, locale),
     cooldownUntil: k.cooldown_until,
@@ -225,6 +307,11 @@ export function UnifiedKeysPage({
         setActiveProvider("openrouter");
         setOauthOpen(true);
       }
+      if (params.get("oauth") === "1" && (initialProvider === "codebuddy" || params.get("provider") === "codebuddy")) {
+        setTabSelection("codebuddy");
+        setActiveProvider("codebuddy");
+        setCbOauthOpen(true);
+      }
     }
   }, [initialProvider, setActiveProvider]);
 
@@ -238,6 +325,8 @@ export function UnifiedKeysPage({
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<KeysStatusFilter>("all");
+  const [collapsedProviders, setCollapsedProviders] = useState<Record<string, boolean>>({});
   const [selectedUid, setSelectedUid] = useState("");
   const [nowMs, setNowMs] = useState(() => Date.now());
 
@@ -388,13 +477,28 @@ export function UnifiedKeysPage({
     return () => window.clearInterval(timer);
   }, []);
 
+  const handleCloseOAuthPkce = useCallback(() => setOauthOpen(false), []);
+  const handleCloseBridgeModal = useCallback(
+    () => setBridgeModal((prev) => ({ ...prev, open: false })),
+    [],
+  );
+  const handleCloseCbOAuth = useCallback(() => setCbOauthOpen(false), []);
+  const handleCloseCbAdd = useCallback(() => setCbAddOpen(false), []);
+  const handleCloseCbImport = useCallback(() => setCbImportOpen(false), []);
+  const handleCloseCgOAuth = useCallback(() => setCgOauthOpen(false), []);
+  const handleCloseCgImport = useCallback(() => setCgImportOpen(false), []);
+  const handleCloseCgSources = useCallback(() => setCgSourcesOpen(false), []);
+  const handleReloadAfterModal = useCallback(async () => {
+    await load();
+  }, [load]);
+
   const allItems = useMemo<UnifiedKeyItem[]>(() => {
     const list: UnifiedKeyItem[] = [];
     for (const acc of claudeAccounts) {
-      list.push(buildClaudeKeyItem(acc, locale, t));
+      list.push(buildClaudeKeyItem(acc, nowMs, locale, t));
     }
     for (const acc of geminiAccounts) {
-      list.push(buildGeminiKeyItem(acc, locale));
+      list.push(buildGeminiKeyItem(acc, nowMs, locale));
     }
     for (const acc of codebuddyAccounts) {
       list.push(buildCodeBuddyKeyItem(acc, locale));
@@ -408,7 +512,7 @@ export function UnifiedKeysPage({
       }
     }
     return list;
-  }, [chatgptAccounts, claudeAccounts, codebuddyAccounts, geminiAccounts, keysByProvider, locale, t]);
+  }, [chatgptAccounts, claudeAccounts, codebuddyAccounts, geminiAccounts, keysByProvider, locale, nowMs, t]);
 
   const counts = useMemo<Partial<Record<ProviderTabSelection, number>>>(() => {
     const out: Partial<Record<ProviderTabSelection, number>> = {
@@ -450,10 +554,30 @@ export function UnifiedKeysPage({
     };
   }, [allItems]);
 
+  const tabScopedItems = useMemo(
+    () => (tabSelection === "all" ? allItems : allItems.filter((item) => item.providerId === tabSelection)),
+    [allItems, tabSelection],
+  );
+
+  const statusCounts = useMemo(() => {
+    let healthy = 0;
+    let attention = 0;
+    let error = 0;
+    for (const item of tabScopedItems) {
+      const bucket = classifyItemFilterBucket(item.status);
+      if (bucket === "healthy") healthy += 1;
+      else if (bucket === "attention") attention += 1;
+      else error += 1;
+    }
+    return { all: tabScopedItems.length, healthy, attention, error };
+  }, [tabScopedItems]);
+
   const filteredItems = useMemo(() => {
     const q = search.trim().toLowerCase();
-    return allItems.filter((item) => {
-      if (tabSelection !== "all" && item.providerId !== tabSelection) return false;
+    return tabScopedItems.filter((item) => {
+      if (statusFilter !== "all" && classifyItemFilterBucket(item.status) !== statusFilter) {
+        return false;
+      }
       if (!q) return true;
       return (
         item.name.toLowerCase().includes(q) ||
@@ -462,7 +586,41 @@ export function UnifiedKeysPage({
         item.providerId.toLowerCase().includes(q)
       );
     });
-  }, [allItems, search, tabSelection]);
+  }, [search, statusFilter, tabScopedItems]);
+
+  const groupedByProvider = useMemo(() => {
+    if (tabSelection !== "all") return [];
+    const byPid = new Map<FreeMirrorProviderId, UnifiedKeyItem[]>();
+    for (const item of filteredItems) {
+      const arr = byPid.get(item.providerId) ?? [];
+      arr.push(item);
+      byPid.set(item.providerId, arr);
+    }
+    return FREE_MIRROR_PROVIDERS.map((meta) => ({
+      meta,
+      items: byPid.get(meta.id) ?? [],
+    })).filter((g) => g.items.length > 0);
+  }, [filteredItems, tabSelection]);
+
+  const allGroupsCollapsed =
+    groupedByProvider.length > 0 &&
+    groupedByProvider.every((g) => Boolean(collapsedProviders[g.meta.id]));
+
+  const toggleProviderGroup = (pid: FreeMirrorProviderId) => {
+    setCollapsedProviders((prev) => ({ ...prev, [pid]: !prev[pid] }));
+  };
+
+  const toggleAllProviderGroups = () => {
+    if (allGroupsCollapsed) {
+      setCollapsedProviders({});
+      return;
+    }
+    const next: Record<string, boolean> = {};
+    for (const g of groupedByProvider) {
+      next[g.meta.id] = true;
+    }
+    setCollapsedProviders(next);
+  };
 
   const selectedItem = useMemo(() => {
     if (filteredItems.length === 0) return null;
@@ -600,6 +758,16 @@ export function UnifiedKeysPage({
       });
   }, [allItems, proxies, geminiProxies]);
 
+  const proxyNameByUid = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const acc of assignableAccounts) {
+      if (acc.currentProxyName) {
+        map.set(`${acc.providerId}:${acc.accountId}`, acc.currentProxyName);
+      }
+    }
+    return map;
+  }, [assignableAccounts]);
+
   const checkedAccountKeys = useMemo(
     () =>
       allItems
@@ -639,6 +807,31 @@ export function UnifiedKeysPage({
       if (tabSelection === "codebuddy" || (tabSelection === "all" && codebuddyAccounts.length > 0)) {
         tasks.push(codebuddyApi.testAllAccounts());
       }
+      if (tabSelection === "claude" || (tabSelection === "all" && claudeAccounts.length > 0)) {
+        tasks.push(
+          (async () => {
+            const settled = await Promise.allSettled(
+              claudeAccounts.map((acc) => claudeApi.refreshAccount(acc.email)),
+            );
+            const healthy = settled.filter((r) => r.status === "fulfilled").length;
+            return { total: claudeAccounts.length, healthy };
+          })(),
+        );
+      }
+      if (tabSelection === "gemini" || (tabSelection === "all" && geminiAccounts.length > 0)) {
+        const enabledGemini = geminiAccounts.filter((acc) => acc.status !== "disabled");
+        if (enabledGemini.length > 0) {
+          tasks.push(
+            (async () => {
+              const settled = await Promise.allSettled(
+                enabledGemini.map((acc) => checkGeminiCookie(acc.id)),
+              );
+              const healthy = settled.filter((r) => r.status === "fulfilled" && r.value.ok).length;
+              return { total: enabledGemini.length, healthy };
+            })(),
+          );
+        }
+      }
 
       let totalTested = 0;
       let totalHealthy = 0;
@@ -660,12 +853,43 @@ export function UnifiedKeysPage({
     }
   };
 
+  const handleRefreshAllCodeBuddyQuotas = async () => {
+    setBusyAction("quota-all");
+    try {
+      const res = await codebuddyApi.refreshAllQuotas();
+      pushToast(t("freekit.keys.quotaRefreshAllDone", (res.accounts ?? []).length), "ok");
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
+  const handleCheckinAllCodeBuddy = async () => {
+    setBusyAction("checkin-all");
+    try {
+      const res = await codebuddyApi.checkinAll();
+      pushToast(t("freekit.keys.checkinAllDone", (res.accounts ?? []).length), "ok");
+      await load();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setBusyAction("");
+    }
+  };
+
   const handleDeleteInvalidConfirm = async () => {
     setBusyAction("delete-invalid");
     try {
       if (tabSelection === "claude") {
         const res = await claudeApi.deleteExpired();
         pushToast(t("freekit.keys.claudeDeleteExpiredDone", res.removed), "ok");
+      } else if (tabSelection === "gemini") {
+        const dead = geminiAccounts.filter((acc) => acc.health === "dead");
+        const settled = await Promise.allSettled(dead.map((acc) => deleteGeminiCookie(acc.id)));
+        const removed = settled.filter((r) => r.status === "fulfilled").length;
+        pushToast(t("freekit.keys.geminiDeleteInvalidDone", removed), "ok");
       } else if (tabSelection === "chatgpt") {
         const res = await chatgptApi.deleteInvalidAccounts();
         pushToast(t("chatgpt.accounts.deleteInvalidDone", res.removed), "ok");
@@ -684,8 +908,18 @@ export function UnifiedKeysPage({
           tasks.push(createFreeKitApi(pid).deleteInvalidKeys());
         }
         if (tabSelection === "all") {
+          if (claudeAccounts.length > 0) tasks.push(claudeApi.deleteExpired());
           if (chatgptAccounts.length > 0) tasks.push(chatgptApi.deleteInvalidAccounts());
           if (codebuddyAccounts.length > 0) tasks.push(codebuddyApi.deleteInvalidAccounts());
+          const deadGemini = geminiAccounts.filter((acc) => acc.health === "dead");
+          if (deadGemini.length > 0) {
+            tasks.push(
+              (async () => {
+                const settled = await Promise.allSettled(deadGemini.map((acc) => deleteGeminiCookie(acc.id)));
+                return { removed: settled.filter((r) => r.status === "fulfilled").length };
+              })(),
+            );
+          }
         }
         let removed = 0;
         const results = await Promise.allSettled(tasks);
@@ -1151,12 +1385,16 @@ export function UnifiedKeysPage({
   };
 
   const jumpMirror = (pid: FreeMirrorProviderId, email?: string) => {
-    navigateFreeRoute(
-      "free",
-      "mirror",
-      { provider: pid, ...(email ? { email } : {}) },
-      onNavigate,
-    );
+    if (isWebMirrorProviderId(pid)) {
+      navigateFreeRoute(
+        "free",
+        "mirror",
+        { provider: pid, ...(email ? { email } : {}) },
+        onNavigate,
+      );
+      return;
+    }
+    navigateFreeRoute("hub", "playground", { provider: pid }, onNavigate);
   };
 
   const jumpLogs = (pid: FreeMirrorProviderId) => {
@@ -1176,10 +1414,12 @@ export function UnifiedKeysPage({
             <button
               type="button"
               onClick={() => setBridgeModal({ open: true, tab: "extension" })}
-              className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+              className={`inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium ${
+                bridgePaired ? "btn-soft-emerald" : "btn-secondary"
+              }`}
             >
               <StatusBar tone={bridgePaired ? "ok" : "neutral"} size="xs" />
-              <Plug className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
+              <Plug className={`h-3.5 w-3.5 ${bridgePaired ? "" : "text-[var(--text-2)]"}`} strokeWidth={1.5} />
               <span className="hidden md:inline">
                 {bridgePaired ? t("freekit.bridge.btnPaired") : t("freekit.bridge.btn")}
               </span>
@@ -1189,7 +1429,7 @@ export function UnifiedKeysPage({
               type="button"
               onClick={() => setBridgeModal({ open: true, tab: "scan" })}
               title={t("freekit.bridge.scanBtn")}
-              className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+              className="btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
             >
               <ScanSearch className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
               <span className="hidden lg:inline">{t("freekit.bridge.scanBtn")}</span>
@@ -1199,7 +1439,7 @@ export function UnifiedKeysPage({
               <button
                 type="button"
                 onClick={() => setOauthOpen(true)}
-                className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+                className="btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
               >
                 <Shield className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
                 <span>{t("freekit.keys.oauthBtn")}</span>
@@ -1210,7 +1450,7 @@ export function UnifiedKeysPage({
               <button
                 type="button"
                 onClick={() => setCfDetectOpen(true)}
-                className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+                className="btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
               >
                 <Search className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
                 <span>{t("freekit.keys.cfDetectBtn")}</span>
@@ -1223,7 +1463,7 @@ export function UnifiedKeysPage({
                 target="_blank"
                 rel="noopener noreferrer"
                 title={focusMeta.portalUrl}
-                className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+                className="btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
               >
                 <ExternalLink className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
                 <span className="hidden md:inline">{formatPortalHost(focusMeta.portalUrl)}</span>
@@ -1236,7 +1476,7 @@ export function UnifiedKeysPage({
               onClick={() => void load()}
               aria-label={t("common.refresh")}
               title={t("common.refresh")}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50 transition-colors"
+              className="btn-secondary inline-flex h-7 w-7 items-center justify-center disabled:opacity-50"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.5} />
             </button>
@@ -1255,17 +1495,17 @@ export function UnifiedKeysPage({
                 <button
                   type="button"
                   onClick={() => setCbImportOpen(true)}
-                  className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                  className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium"
                 >
-                  <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
                   <span>{t("codebuddy.accounts.importButton")}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setCbAddOpen(true)}
-                  className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                  className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium"
                 >
-                  <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
                   <span>{t("codebuddy.accounts.addManual")}</span>
                 </button>
                 <button
@@ -1273,7 +1513,7 @@ export function UnifiedKeysPage({
                   onClick={() => setCbOauthOpen(true)}
                   className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
                 >
-                  <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <KeyRound className="h-3.5 w-3.5" strokeWidth={1.5} />
                   <span>{t("codebuddy.accounts.oauthTitle")}</span>
                 </button>
               </div>
@@ -1282,17 +1522,17 @@ export function UnifiedKeysPage({
                 <button
                   type="button"
                   onClick={() => setCgSourcesOpen(true)}
-                  className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                  className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium"
                 >
-                  <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <Link2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                   <span>{t("chatgpt.sources.title")}</span>
                 </button>
                 <button
                   type="button"
                   onClick={() => setCgImportOpen(true)}
-                  className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                  className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium"
                 >
-                  <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <Upload className="h-3.5 w-3.5" strokeWidth={1.5} />
                   <span>{t("chatgpt.accounts.addManual")}</span>
                 </button>
                 <button
@@ -1300,7 +1540,7 @@ export function UnifiedKeysPage({
                   onClick={() => setCgOauthOpen(true)}
                   className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
                 >
-                  <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <KeyRound className="h-3.5 w-3.5" strokeWidth={1.5} />
                   <span>{t("chatgpt.accounts.oauthTitle")}</span>
                 </button>
               </div>
@@ -1321,7 +1561,7 @@ export function UnifiedKeysPage({
       {loadError && (
         <div
           role="alert"
-          className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]"
+          className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]"
         >
           <span className="inline-flex items-center gap-2 min-w-0">
             <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
@@ -1330,7 +1570,7 @@ export function UnifiedKeysPage({
           <button
             type="button"
             onClick={() => void load()}
-            className="inline-flex h-7 shrink-0 items-center rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="inline-flex h-7 shrink-0 items-center rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
           >
             {t("freekit.common.retry")}
           </button>
@@ -1345,13 +1585,62 @@ export function UnifiedKeysPage({
         }`}
       >
         <section className="panel-surface flex-1 flex min-h-[320px] flex-col overflow-hidden">
-          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
-            <h2 className="text-sm font-semibold text-[var(--text-1)] tabular-nums">
-              {t("freekit.keys.listTitle", formatNumber(filteredItems.length, locale))}
-            </h2>
+          <div className="shrink-0 flex flex-col gap-2 border-b border-[var(--border-1)] px-4 py-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <h2 className="text-sm font-semibold text-[var(--text-1)] tabular-nums shrink-0">
+                  {t("freekit.keys.listTitle", formatNumber(filteredItems.length, locale))}
+                </h2>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <div className="relative">
+                <div className="seg-track inline-flex items-center rounded-[var(--r-md)] p-0.5 text-[11px]">
+                  {(
+                    [
+                      { id: "all", label: t("freekit.keys.filterAll"), count: statusCounts.all },
+                      { id: "healthy", label: t("freekit.keys.filterHealthy"), count: statusCounts.healthy },
+                      { id: "attention", label: t("freekit.keys.filterAttention"), count: statusCounts.attention },
+                      { id: "error", label: t("freekit.keys.filterError"), count: statusCounts.error },
+                    ] as const
+                  ).map((chip) => {
+                    const active = statusFilter === chip.id;
+                    return (
+                      <button
+                        key={chip.id}
+                        type="button"
+                        onClick={() => setStatusFilter(chip.id)}
+                        className={`inline-flex items-center gap-1 rounded-[var(--r-sm)] px-2 py-0.5 whitespace-nowrap transition-colors ${
+                          active ? "seg-tab-active font-semibold" : "seg-tab"
+                        }`}
+                      >
+                        <span>{chip.label}</span>
+                        <span className="font-mono text-[10px] text-[var(--text-3)] tabular-nums">
+                          {formatNumber(chip.count, locale)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {tabSelection === "all" && groupedByProvider.length > 1 && (
+                <button
+                  type="button"
+                  onClick={toggleAllProviderGroups}
+                  className="btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium shrink-0"
+                >
+                  {allGroupsCollapsed ? (
+                    <ChevronsUpDown className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  ) : (
+                    <ChevronsDownUp className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  )}
+                  <span>
+                    {allGroupsCollapsed ? t("freekit.keys.expandAll") : t("freekit.keys.collapseAll")}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="relative flex-1 min-w-[180px]">
                 <Search
                   className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-3)]"
                   strokeWidth={1.5}
@@ -1362,47 +1651,87 @@ export function UnifiedKeysPage({
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder={t("freekit.keys.searchPlaceholder")}
                   aria-label={t("freekit.keys.searchPlaceholder")}
-                  className="h-7 w-44 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] pl-8 pr-2 text-xs text-[var(--text-1)]"
+                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-8 pr-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                 />
               </div>
 
-              {tabSelection !== "claude" && tabSelection !== "gemini" && (
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 <button
                   type="button"
                   disabled={testingAll || loading || filteredItems.length === 0}
                   onClick={() => void handleTestAll()}
-                  className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                  className="btn-soft-blue inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
                 >
-                  <Check className="h-3.5 w-3.5" strokeWidth={1.75} />
-                  <span>{testingAll ? t("freekit.keys.testingAll") : t("freekit.keys.testAll")}</span>
+                  <Check className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span>
+                    {testingAll
+                      ? t("freekit.keys.testingAll")
+                      : tabSelection === "claude"
+                        ? t("freekit.keys.claudeRefreshAll")
+                        : t("freekit.keys.testAll")}
+                  </span>
                 </button>
-              )}
 
-              {tabSelection === "gemini" ? null : (
+                {tabSelection === "codebuddy" && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={busyAction !== "" || codebuddyAccounts.length === 0}
+                      onClick={() => void handleRefreshAllCodeBuddyQuotas()}
+                      className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
+                    >
+                      <Gauge className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
+                      <span>{t("freekit.keys.quotaRefreshAll")}</span>
+                    </button>
+                    <button
+                      type="button"
+                      disabled={busyAction !== "" || codebuddyAccounts.length === 0}
+                      onClick={() => void handleCheckinAllCodeBuddy()}
+                      className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
+                    >
+                      <CalendarCheck2 className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
+                      <span>{t("freekit.keys.checkinAllBtn")}</span>
+                    </button>
+                  </>
+                )}
+
+                {proxies.length > 0 && assignableAccounts.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setBulkAssignModal({ open: true, initialMode: "one_to_one" })}
+                    className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
+                  >
+                    <Link2 className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
+                    <span>{t("freekit.keys.quickProxyBtn")}</span>
+                  </button>
+                )}
+
                 <button
                   type="button"
                   disabled={busyAction !== "" || filteredItems.length === 0}
                   onClick={() => setDeleteInvalidOpen(true)}
-                  className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                  className="btn-danger inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
                 >
-                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                  <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                   <span>
                     {tabSelection === "claude"
                       ? t("freekit.keys.claudeDeleteExpired")
                       : t("freekit.keys.deleteInvalid")}
                   </span>
                 </button>
-              )}
 
-              <button
-                type="button"
-                disabled={filteredItems.length === 0 || tabSelection === "gemini"}
-                onClick={() => setExportOpen(true)}
-                className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-transparent px-2 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
-              >
-                <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span>{t("freekit.keys.export")}</span>
-              </button>
+                {tabSelection !== "gemini" && (
+                  <button
+                    type="button"
+                    disabled={filteredItems.length === 0}
+                    onClick={() => setExportOpen(true)}
+                    className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
+                  >
+                    <Download className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
+                    <span>{t("freekit.keys.export")}</span>
+                  </button>
+                )}
+              </div>
             </div>
           </div>
 
@@ -1415,15 +1744,15 @@ export function UnifiedKeysPage({
               onClick={() => setBulkAssignModal({ open: true, initialMode: "one_to_one" })}
               className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
             >
-              <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <Link2 className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{t("freekit.bulk.assignProxy")}</span>
             </button>
             <button
               type="button"
               onClick={() => setBulkAssignModal({ open: true, initialMode: "unassign" })}
-              className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium"
             >
-              <Unlink className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <Unlink className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{t("freekit.bulk.unassignProxy")}</span>
             </button>
           </BulkActionBar>
@@ -1431,7 +1760,7 @@ export function UnifiedKeysPage({
           <div className="flex-1 min-h-0 overflow-auto">
             <table className="w-full border-collapse text-left text-xs">
               <thead className="sticky top-0 z-10 bg-[var(--surface-2)]">
-                <tr className="border-b border-[var(--border-1)] text-[11px] font-medium text-[var(--text-3)]">
+                <tr className="border-b border-[var(--border-2)] text-[11px] font-medium text-[var(--text-2)] whitespace-nowrap">
                   <th className="w-9 pl-3.5 pr-1 py-2">
                     <input
                       type="checkbox"
@@ -1443,7 +1772,8 @@ export function UnifiedKeysPage({
                     />
                   </th>
                   <th className="px-2.5 py-2">{t("freekit.keys.colName")}</th>
-                  <th className="px-2.5 py-2">{t("freekit.keys.colGroup")}</th>
+                  <th className="px-2.5 py-2">{t("freekit.keys.colPlan")}</th>
+                  <th className="px-2.5 py-2">{t("freekit.keys.colProxy")}</th>
                   <th className="px-2.5 py-2">{t("freekit.keys.colStatus")}</th>
                   <th className="px-2.5 py-2 text-right">{t("freekit.keys.colUsage")}</th>
                   <th className="px-3.5 py-2 text-right">{t("freekit.keys.colReset")}</th>
@@ -1452,13 +1782,13 @@ export function UnifiedKeysPage({
               <tbody className="divide-y divide-[var(--border-1)]">
                 {loading && filteredItems.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-4 py-8 text-center text-xs text-[var(--text-3)]">
+                    <td colSpan={7} className="px-4 py-8 text-center text-xs text-[var(--text-3)]">
                       {t("common.loading")}
                     </td>
                   </tr>
                 ) : filteredItems.length === 0 ? (
                   <tr>
-                    <td colSpan={6} className="px-6 py-10 text-center">
+                    <td colSpan={7} className="px-6 py-10 text-center">
                       <div className="mx-auto flex max-w-md flex-col items-center gap-3">
                         <div className="space-y-1">
                           <div className="text-sm font-semibold text-[var(--text-1)]">
@@ -1475,7 +1805,7 @@ export function UnifiedKeysPage({
                               onClick={() => setGeminiImportOpen(true)}
                               className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
                             >
-                              <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
                               <span>{t("freekit.keys.geminiAddAccount")}</span>
                             </button>
                           ) : tabSelection === "codebuddy" ? (
@@ -1485,15 +1815,15 @@ export function UnifiedKeysPage({
                                 onClick={() => setCbOauthOpen(true)}
                                 className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
                               >
-                                <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                <KeyRound className="h-3.5 w-3.5" strokeWidth={1.5} />
                                 <span>{t("codebuddy.accounts.oauthTitle")}</span>
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setCbAddOpen(true)}
-                                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+                                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
                               >
-                                <Plus className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.75} />
+                                <Plus className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
                                 <span>{t("codebuddy.accounts.addManual")}</span>
                               </button>
                             </>
@@ -1504,15 +1834,15 @@ export function UnifiedKeysPage({
                                 onClick={() => setCgOauthOpen(true)}
                                 className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
                               >
-                                <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
+                                <KeyRound className="h-3.5 w-3.5" strokeWidth={1.5} />
                                 <span>{t("chatgpt.accounts.oauthTitle")}</span>
                               </button>
                               <button
                                 type="button"
                                 onClick={() => setCgImportOpen(true)}
-                                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+                                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
                               >
-                                <Upload className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.75} />
+                                <Upload className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
                                 <span>{t("chatgpt.accounts.addManual")}</span>
                               </button>
                             </>
@@ -1522,7 +1852,7 @@ export function UnifiedKeysPage({
                               onClick={() => setOauthOpen(true)}
                               className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
                             >
-                              <Shield className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              <Shield className="h-3.5 w-3.5" strokeWidth={1.5} />
                               <span>{t("freekit.keys.oauthBtn")}</span>
                             </button>
                           ) : (
@@ -1531,7 +1861,7 @@ export function UnifiedKeysPage({
                               onClick={() => setBridgeModal({ open: true, tab: "extension" })}
                               className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
                             >
-                              <Plug className="h-3.5 w-3.5" strokeWidth={1.75} />
+                              <Plug className="h-3.5 w-3.5" strokeWidth={1.5} />
                               <span>{t("freekit.bridge.tabExtension")}</span>
                             </button>
                           )}
@@ -1539,9 +1869,9 @@ export function UnifiedKeysPage({
                             <button
                               type="button"
                               onClick={() => setImportOpen(true)}
-                              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+                              className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
                             >
-                              <Plus className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.75} />
+                              <Plus className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.5} />
                               <span>{t("freekit.keys.addManual")}</span>
                             </button>
                           )}
@@ -1549,15 +1879,175 @@ export function UnifiedKeysPage({
                       </div>
                     </td>
                   </tr>
+                ) : tabSelection === "all" ? (
+                  groupedByProvider.map(({ meta, items }) => {
+                    const GroupMark = getProviderMark(meta.id);
+                    const collapsed = Boolean(collapsedProviders[meta.id]);
+                    const groupAllChecked = items.every((it) => checkedUidSet.has(it.uid));
+                    const healthyCount = items.filter((it) => classifyItemFilterBucket(it.status) === "healthy").length;
+                    const attentionCount = items.filter((it) => classifyItemFilterBucket(it.status) === "attention").length;
+                    const errorCount = items.length - healthyCount - attentionCount;
+                    const toggleGroupCheck = () => {
+                      const groupUids = items.map((it) => it.uid);
+                      if (groupAllChecked) {
+                        const remove = new Set(groupUids);
+                        setCheckedUids((prev) => prev.filter((id) => !remove.has(id)));
+                      } else {
+                        setCheckedUids((prev) => Array.from(new Set([...prev, ...groupUids])));
+                      }
+                    };
+                    return (
+                      <Fragment key={meta.id}>
+                        <tr className="bg-[var(--surface-2)]/80 hover:bg-[var(--surface-2)] transition-colors">
+                          <td className="w-9 pl-3.5 pr-1 py-2">
+                            <input
+                              type="checkbox"
+                              className="u-checkbox"
+                              aria-label={meta.name}
+                              checked={groupAllChecked}
+                              onChange={toggleGroupCheck}
+                            />
+                          </td>
+                          <td colSpan={6} className="px-2.5 py-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => toggleProviderGroup(meta.id)}
+                                className="inline-flex flex-wrap items-center gap-2 text-left text-xs font-semibold text-[var(--text-1)]"
+                              >
+                                {collapsed ? (
+                                  <ChevronRight className="h-3.5 w-3.5 text-[var(--text-3)]" strokeWidth={1.75} />
+                                ) : (
+                                  <ChevronDown className="h-3.5 w-3.5 text-[var(--text-3)]" strokeWidth={1.75} />
+                                )}
+                                <span
+                                  className={`inline-flex h-[20px] w-[20px] shrink-0 items-center justify-center rounded-[var(--r-sm)] ${getProviderBrandTileClass(meta.id)}`}
+                                >
+                                  <GroupMark className="h-[12px] w-[12px]" strokeWidth={1.5} />
+                                </span>
+                                <span>{meta.name}</span>
+                                <span className="rounded-full border border-[var(--border-2)] bg-[var(--surface)] px-2 py-0.5 font-mono text-[10px] font-medium text-[var(--text-2)] tabular-nums">
+                                  {formatNumber(items.length, locale)}
+                                </span>
+                                <span className="hidden sm:inline-flex items-center gap-1.5">
+                                  {healthyCount > 0 && (
+                                    <Badge tone="ok" dot className="px-2 py-0.5 text-[10.5px]">
+                                      {t("freekit.keys.groupSummaryHealthy", formatNumber(healthyCount, locale))}
+                                    </Badge>
+                                  )}
+                                  {attentionCount > 0 && (
+                                    <Badge tone="warn" dot className="px-2 py-0.5 text-[10.5px]">
+                                      {t("freekit.keys.groupSummaryCapped", formatNumber(attentionCount, locale))}
+                                    </Badge>
+                                  )}
+                                  {errorCount > 0 && (
+                                    <Badge tone="bad" dot className="px-2 py-0.5 text-[10.5px]">
+                                      {t("freekit.keys.groupSummaryError", formatNumber(errorCount, locale))}
+                                    </Badge>
+                                  )}
+                                </span>
+                              </button>
+
+                              <button
+                                type="button"
+                                onClick={() => handleTabChange(meta.id)}
+                                className="btn-soft-blue inline-flex h-6 shrink-0 items-center px-2 text-[11px] font-medium"
+                              >
+                                {t("freekit.keys.openProviderTab")}
+                              </button>
+                            </div>
+                          </td>
+                        </tr>
+                        {!collapsed &&
+                          items.map((row) => {
+                            const isSelected = selectedItem?.uid === row.uid;
+                            const isChecked = checkedUidSet.has(row.uid);
+                            const countdown = formatCooldownCountdown(
+                              row.cooldownUntil ?? row.cooldownSec,
+                              nowMs,
+                            );
+                            const resetDisplay = countdown !== "—" ? countdown : row.resetLabel || "—";
+                            const proxyText = proxyNameByUid.get(row.uid) || t("freekit.keys.proxyDirect");
+                            const hasProxy = proxyNameByUid.has(row.uid);
+                            return (
+                              <tr
+                                key={row.uid}
+                                onClick={() => setSelectedUid(row.uid)}
+                                className={`cursor-pointer transition-colors ${
+                                  isSelected
+                                    ? "bg-[var(--accent-soft)]"
+                                    : isChecked
+                                      ? "bg-[var(--accent-soft)]/40"
+                                      : "hover:bg-[var(--surface-2)]/70"
+                                }`}
+                              >
+                                <td
+                                  className="w-9 pl-3.5 pr-1 py-2"
+                                  onClick={(e) => e.stopPropagation()}
+                                >
+                                  <input
+                                    type="checkbox"
+                                    className="u-checkbox"
+                                    aria-label={row.name}
+                                    checked={isChecked}
+                                    onChange={() => toggleRowCheck(row.uid)}
+                                  />
+                                </td>
+                                <td className="px-2.5 py-2">
+                                  <div className="font-medium text-[var(--text-1)] truncate max-w-[200px]">
+                                    {row.name}
+                                  </div>
+                                  <div className="font-mono text-[11px] text-[var(--text-3)] truncate max-w-[200px]">
+                                    {row.masked}
+                                  </div>
+                                </td>
+                                <td className="px-2.5 py-2 whitespace-nowrap">
+                                  <span className="font-mono text-xs text-[var(--text-2)] truncate max-w-[140px] block">
+                                    {row.group}
+                                  </span>
+                                </td>
+                                <td className="px-2.5 py-2 whitespace-nowrap">
+                                  <span
+                                    className={`font-mono text-[11px] truncate max-w-[120px] block ${
+                                      hasProxy ? "text-[var(--text-1)]" : "text-[var(--text-3)]"
+                                    }`}
+                                    title={proxyText}
+                                  >
+                                    {proxyText}
+                                  </span>
+                                </td>
+                                <td className="px-2.5 py-2 whitespace-nowrap">
+                                  <Badge tone={freekitStatusTone(row.status)}>
+                                    {t(getFreeKitStatusKey(row.status))}
+                                  </Badge>
+                                </td>
+                                <td
+                                  className={`px-2.5 py-2 text-right font-mono tabular-nums whitespace-nowrap ${
+                                    row.usageCritical ? "text-[var(--bad)] font-medium" : "text-[var(--text-1)]"
+                                  }`}
+                                >
+                                  {row.usageText}
+                                </td>
+                                <td className="px-3.5 py-2 text-right font-mono tabular-nums text-[var(--text-2)] whitespace-nowrap">
+                                  {resetDisplay}
+                                </td>
+                              </tr>
+                            );
+                          })}
+                      </Fragment>
+                    );
+                  })
                 ) : (
                   filteredItems.map((row) => {
-                    const Mark = getProviderMark(row.providerId);
                     const isSelected = selectedItem?.uid === row.uid;
                     const isChecked = checkedUidSet.has(row.uid);
-                    const resetLabel = formatCooldownCountdown(
+                    const countdown = formatCooldownCountdown(
                       row.cooldownUntil ?? row.cooldownSec,
                       nowMs,
                     );
+                    const resetDisplay = countdown !== "—" ? countdown : row.resetLabel || "—";
+                    const proxyText = proxyNameByUid.get(row.uid) || t("freekit.keys.proxyDirect");
+                    const hasProxy = proxyNameByUid.has(row.uid);
                     return (
                       <tr
                         key={row.uid}
@@ -1567,7 +2057,7 @@ export function UnifiedKeysPage({
                             ? "bg-[var(--accent-soft)]"
                             : isChecked
                               ? "bg-[var(--accent-soft)]/40"
-                              : "hover:bg-[var(--surface-2)]"
+                              : "hover:bg-[var(--surface-2)]/70"
                         }`}
                       >
                         <td
@@ -1590,27 +2080,35 @@ export function UnifiedKeysPage({
                             {row.masked}
                           </div>
                         </td>
-                        <td className="px-2.5 py-2">
-                          <div className="flex items-center gap-1.5">
-                            <Mark
-                              className="h-3.5 w-3.5 shrink-0 text-[var(--text-2)]"
-                              strokeWidth={1.5}
-                            />
-                            <span className="font-mono text-xs text-[var(--text-2)] truncate max-w-[160px]">
-                              {row.group}
-                            </span>
-                          </div>
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          <span className="font-mono text-xs text-[var(--text-2)] truncate max-w-[140px] block">
+                            {row.group}
+                          </span>
                         </td>
-                        <td className="px-2.5 py-2">
+                        <td className="px-2.5 py-2 whitespace-nowrap">
+                          <span
+                            className={`font-mono text-[11px] truncate max-w-[120px] block ${
+                              hasProxy ? "text-[var(--text-1)]" : "text-[var(--text-3)]"
+                            }`}
+                            title={proxyText}
+                          >
+                            {proxyText}
+                          </span>
+                        </td>
+                        <td className="px-2.5 py-2 whitespace-nowrap">
                           <Badge tone={freekitStatusTone(row.status)}>
                             {t(getFreeKitStatusKey(row.status))}
                           </Badge>
                         </td>
-                        <td className="px-2.5 py-2 text-right font-mono tabular-nums text-[var(--text-1)]">
+                        <td
+                          className={`px-2.5 py-2 text-right font-mono tabular-nums whitespace-nowrap ${
+                            row.usageCritical ? "text-[var(--bad)] font-medium" : "text-[var(--text-1)]"
+                          }`}
+                        >
                           {row.usageText}
                         </td>
-                        <td className="px-3.5 py-2 text-right font-mono tabular-nums text-[var(--text-2)]">
-                          {resetLabel}
+                        <td className="px-3.5 py-2 text-right font-mono tabular-nums text-[var(--text-2)] whitespace-nowrap">
+                          {resetDisplay}
                         </td>
                       </tr>
                     );
@@ -1679,21 +2177,21 @@ export function UnifiedKeysPage({
 
       <OAuthPKCEModal
         open={oauthOpen}
-        onClose={() => setOauthOpen(false)}
-        onSuccess={() => void load()}
+        onClose={handleCloseOAuthPkce}
+        onSuccess={handleReloadAfterModal}
       />
 
       <CloudflareDetectModal
         open={cfDetectOpen}
         onClose={() => setCfDetectOpen(false)}
-        onSavedKey={() => void load()}
+        onSavedKey={handleReloadAfterModal}
       />
 
       <BrowserBridgeModal
         open={bridgeModal.open}
         initialTab={bridgeModal.tab}
-        onClose={() => setBridgeModal((prev) => ({ ...prev, open: false }))}
-        onSynced={() => void load()}
+        onClose={handleCloseBridgeModal}
+        onSynced={handleReloadAfterModal}
       />
 
       <PromptModal
@@ -1736,7 +2234,7 @@ export function UnifiedKeysPage({
             <button
               type="button"
               onClick={() => setRevealedSecret(null)}
-              className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium"
             >
               {t("common.close")}
             </button>
@@ -1805,26 +2303,22 @@ export function UnifiedKeysPage({
 
       <CodeBuddyAccountModals
         oauthOpen={cbOauthOpen}
-        onCloseOAuth={() => setCbOauthOpen(false)}
+        onCloseOAuth={handleCloseCbOAuth}
         addOpen={cbAddOpen}
-        onCloseAdd={() => setCbAddOpen(false)}
+        onCloseAdd={handleCloseCbAdd}
         importOpen={cbImportOpen}
-        onCloseImport={() => setCbImportOpen(false)}
-        onChanged={async () => {
-          await load();
-        }}
+        onCloseImport={handleCloseCbImport}
+        onChanged={handleReloadAfterModal}
       />
 
       <ChatGPTAccountModals
         oauthOpen={cgOauthOpen}
-        onCloseOAuth={() => setCgOauthOpen(false)}
+        onCloseOAuth={handleCloseCgOAuth}
         importOpen={cgImportOpen}
-        onCloseImport={() => setCgImportOpen(false)}
+        onCloseImport={handleCloseCgImport}
         sourcesOpen={cgSourcesOpen}
-        onCloseSources={() => setCgSourcesOpen(false)}
-        onChanged={async () => {
-          await load();
-        }}
+        onCloseSources={handleCloseCgSources}
+        onChanged={handleReloadAfterModal}
       />
     </div>
   );

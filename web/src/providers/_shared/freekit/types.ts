@@ -2,6 +2,9 @@ import type { ComponentType } from "react";
 
 export type FreeProviderId = "openrouter" | "cloudflare" | "nvidia-nim";
 export type FreeMirrorProviderId = "claude" | "gemini" | "codebuddy" | "chatgpt" | FreeProviderId;
+export type UnifiedLogProviderId = FreeMirrorProviderId | "cmdcode" | "opencode";
+export type UnifiedLogFilterProvider = "all" | UnifiedLogProviderId;
+export type UnifiedLogStatusFilter = "all" | "2xx" | "errors";
 export type FreeTabId = "overview" | "keys" | "mirror" | "models" | "pool" | "logs" | "config";
 
 export type RotationStrategy =
@@ -217,6 +220,7 @@ export interface FreeKitLogEntry {
   error?: string;
   detail?: string;
   trace?: string[];
+  payload?: string;
 }
 
 export interface SharedProxyProfile {

@@ -78,6 +78,23 @@ export function bridgeStatusLabelKey(status: string): string {
   }
 }
 
+const SUPPORTED_BRIDGE_PROVIDERS = [
+  "Claude.ai",
+  "Gemini",
+  "ChatGPT",
+  "CodeBuddy",
+  "OpenRouter",
+  "Cloudflare",
+  "NVIDIA NIM",
+  "Command Code",
+] as const;
+
+const EXTRA_LOCAL_SCAN_SOURCES = [
+  "~/.codex/auth.json",
+  "~/.codebuddy/.info",
+  "CODEBUDDY_API_KEY",
+] as const;
+
 export function BrowserBridgeModal({
   open,
   initialTab = "extension",
@@ -89,7 +106,7 @@ export function BrowserBridgeModal({
   onClose: () => void;
   onSynced?: () => void;
 }) {
-  const { t, locale } = useFreeKitI18n();
+  const { t, lang, locale } = useFreeKitI18n();
   const { pushToast } = useToast();
 
   const [tab, setTab] = useState<BridgeModalTab>(initialTab);
@@ -105,6 +122,8 @@ export function BrowserBridgeModal({
   const [nowMs, setNowMs] = useState(() => Date.now());
 
   const copyTimerRef = useRef<number | null>(null);
+  const callbacksRef = useRef({ onClose, onSynced, pushToast, t });
+  callbacksRef.current = { onClose, onSynced, pushToast, t };
 
   const loadStatus = useCallback(
     async (signal?: AbortSignal, challengeId?: string): Promise<BridgeStatusResponse | null> => {
@@ -119,14 +138,14 @@ export function BrowserBridgeModal({
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return null;
         if (!signal?.aborted) {
-          setStatusError(err instanceof Error ? err.message : t("status.error"));
+          setStatusError(err instanceof Error ? err.message : callbacksRef.current.t("status.error"));
         }
       } finally {
         if (!signal?.aborted) setLoading(false);
       }
       return null;
     },
-    [t],
+    [],
   );
 
   useEffect(() => {
@@ -139,41 +158,61 @@ export function BrowserBridgeModal({
     return () => controller.abort();
   }, [open, initialTab, loadStatus]);
 
+  const activeChallengeId = open ? (pairCode?.challenge_id ?? "") : "";
+  const activeChallengeExpiresAt = open ? (pairCode?.expires_at ?? "") : "";
+
   // Countdown tick + live challenge_id polling while a pairing code is open.
   useEffect(() => {
-    if (!open || !pairCode) return;
-    const challengeId = pairCode.challenge_id;
-    const expiresAtMs = Date.parse(pairCode.expires_at);
+    if (!activeChallengeId) return;
+    const challengeId = activeChallengeId;
+    const expiresAtMs = Date.parse(activeChallengeExpiresAt);
     let cancelled = false;
 
     const tickTimer = window.setInterval(() => setNowMs(Date.now()), 1000);
+    let pollInFlight = false;
+    const controller = new AbortController();
     const pollTimer = window.setInterval(() => {
-      if (cancelled || Date.now() >= expiresAtMs) return;
+      if (cancelled || pollInFlight || Date.now() >= expiresAtMs) return;
+      pollInFlight = true;
       void hubBridgeApi
-        .getStatus(undefined, challengeId)
+        .getStatus(controller.signal, challengeId)
         .then((res) => {
-          if (cancelled) return;
+          if (cancelled || controller.signal.aborted) return;
           setStatus(res);
           if (res.challenge_status === "paired") {
+            cancelled = true;
+            controller.abort();
+            window.clearInterval(tickTimer);
+            window.clearInterval(pollTimer);
             setPairCode(null);
-            pushToast(t("freekit.bridge.pairedSuccessToast"), "ok");
-            onSynced?.();
-            onClose();
+            const { onClose: closeModal, onSynced: notifySynced, pushToast: toast, t: tr } =
+              callbacksRef.current;
+            toast(tr("freekit.bridge.pairedSuccessToast"), "ok");
+            notifySynced?.();
+            closeModal();
           } else if (res.challenge_status === "expired") {
+            cancelled = true;
+            controller.abort();
+            window.clearInterval(tickTimer);
+            window.clearInterval(pollTimer);
             setPairCode(null);
           }
         })
         .catch(() => {
           // Ignore transient polling failures; manual refresh surfaces errors cleanly.
+        })
+        .finally(() => {
+          pollInFlight = false;
         });
     }, 2000);
 
     return () => {
       cancelled = true;
+      controller.abort();
       window.clearInterval(tickTimer);
       window.clearInterval(pollTimer);
     };
-  }, [open, pairCode, onClose, onSynced, pushToast, t]);
+  }, [activeChallengeId, activeChallengeExpiresAt]);
 
   useEffect(() => {
     return () => {
@@ -266,17 +305,15 @@ export function BrowserBridgeModal({
       <div className="space-y-4">
         <div
           role="tablist"
-          className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-1"
+          className="seg-track inline-flex items-center gap-1 rounded-[var(--r-md)] p-1"
         >
           <button
             type="button"
             role="tab"
             aria-selected={tab === "extension"}
             onClick={() => setTab("extension")}
-            className={`inline-flex h-8 items-center gap-2 rounded-[var(--r-sm)] px-3 text-xs font-medium transition-colors ${
-              tab === "extension"
-                ? "bg-[var(--surface)] text-[var(--text-1)] border border-[var(--border-2)]"
-                : "border border-transparent text-[var(--text-2)] hover:text-[var(--text-1)]"
+            className={`inline-flex h-8 items-center gap-2 rounded-[var(--r-sm)] px-3 text-xs transition-colors ${
+              tab === "extension" ? "seg-tab-active font-semibold" : "seg-tab"
             }`}
           >
             <Plug className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -287,10 +324,8 @@ export function BrowserBridgeModal({
             role="tab"
             aria-selected={tab === "scan"}
             onClick={() => setTab("scan")}
-            className={`inline-flex h-8 items-center gap-2 rounded-[var(--r-sm)] px-3 text-xs font-medium transition-colors ${
-              tab === "scan"
-                ? "bg-[var(--surface)] text-[var(--text-1)] border border-[var(--border-2)]"
-                : "border border-transparent text-[var(--text-2)] hover:text-[var(--text-1)]"
+            className={`inline-flex h-8 items-center gap-2 rounded-[var(--r-sm)] px-3 text-xs transition-colors ${
+              tab === "scan" ? "seg-tab-active font-semibold" : "seg-tab"
             }`}
           >
             <ScanSearch className="h-3.5 w-3.5" strokeWidth={1.5} />
@@ -301,7 +336,7 @@ export function BrowserBridgeModal({
         {statusError && (
           <div
             role="alert"
-            className="flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]"
+            className="flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]"
           >
             <span className="inline-flex items-center gap-2 min-w-0">
               <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
@@ -310,7 +345,7 @@ export function BrowserBridgeModal({
             <button
               type="button"
               onClick={() => void loadStatus()}
-              className="inline-flex h-7 shrink-0 items-center rounded-[var(--r-sm)] border border-[var(--bad)]/40 bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)]"
+              className="btn-secondary inline-flex h-7 shrink-0 items-center px-2 text-xs font-medium"
             >
               {t("freekit.common.retry")}
             </button>
@@ -346,7 +381,7 @@ export function BrowserBridgeModal({
                   }}
                   aria-label={t("common.refresh")}
                   title={t("common.refresh")}
-                  className="inline-flex h-8 w-8 items-center justify-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+                  className="btn-secondary inline-flex h-8 w-8 items-center justify-center disabled:opacity-50"
                 >
                   <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.5} />
                 </button>
@@ -355,7 +390,7 @@ export function BrowserBridgeModal({
                     type="button"
                     disabled={disconnecting}
                     onClick={() => void handleDisconnect()}
-                    className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-2)] hover:text-[var(--bad)] disabled:opacity-50"
+                    className="btn-danger inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
                   >
                     <Unplug className="h-3.5 w-3.5" strokeWidth={1.5} />
                     <span>{t("freekit.bridge.disconnect")}</span>
@@ -386,7 +421,7 @@ export function BrowserBridgeModal({
                   <button
                     type="button"
                     onClick={() => void handleCopy("pair-code", pairCode.code)}
-                    className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                    className="btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
                   >
                     {copiedId === "pair-code" ? (
                       <Check className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.5} />
@@ -415,6 +450,17 @@ export function BrowserBridgeModal({
                 <li>{t("freekit.bridge.installStep3")}</li>
               </ol>
 
+              <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                {SUPPORTED_BRIDGE_PROVIDERS.map((name) => (
+                  <span
+                    key={name}
+                    className="inline-flex items-center rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10.5px] font-medium text-[var(--text-2)]"
+                  >
+                    {name}
+                  </span>
+                ))}
+              </div>
+
               <div className="space-y-2">
                 {status?.extension_path && (
                   <div className="flex items-center justify-between gap-2 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-3 py-2">
@@ -427,7 +473,7 @@ export function BrowserBridgeModal({
                     <button
                       type="button"
                       onClick={() => void handleCopy("ext-path", status.extension_path)}
-                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--r-sm)] px-2 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+                      className="btn-secondary inline-flex h-7 shrink-0 items-center gap-1.5 px-2 text-xs font-medium"
                     >
                       {copiedId === "ext-path" ? (
                         <Check className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.5} />
@@ -453,7 +499,7 @@ export function BrowserBridgeModal({
                     <button
                       type="button"
                       onClick={() => void handleCopy("bridge-url", status.bridge_url)}
-                      className="inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--r-sm)] px-2 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+                      className="btn-secondary inline-flex h-7 shrink-0 items-center gap-1.5 px-2 text-xs font-medium"
                     >
                       {copiedId === "bridge-url" ? (
                         <Check className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.5} />
@@ -505,21 +551,34 @@ export function BrowserBridgeModal({
           </div>
         ) : (
           <div className="space-y-4">
-            <div className="rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <p className="text-xs text-[var(--text-2)] leading-relaxed">
-                {t("freekit.bridge.scanDesc")}
-              </p>
-              <button
-                type="button"
-                disabled={scanning}
-                onClick={() => void handleScanLocal()}
-                className="btn-primary inline-flex h-8 shrink-0 items-center justify-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
-              >
-                <ScanSearch className="h-3.5 w-3.5" strokeWidth={1.5} />
-                <span>
-                  {scanning ? t("freekit.bridge.scanning") : t("freekit.bridge.scanAction")}
-                </span>
-              </button>
+            <div className="rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-4 space-y-2.5">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <p className="text-xs text-[var(--text-2)] leading-relaxed">
+                  {t("freekit.bridge.scanDesc")}
+                </p>
+                <button
+                  type="button"
+                  disabled={scanning}
+                  onClick={() => void handleScanLocal()}
+                  className="btn-primary inline-flex h-8 shrink-0 items-center justify-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
+                >
+                  <ScanSearch className="h-3.5 w-3.5" strokeWidth={1.5} />
+                  <span>
+                    {scanning ? t("freekit.bridge.scanning") : t("freekit.bridge.scanAction")}
+                  </span>
+                </button>
+              </div>
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] text-[var(--text-3)]">
+                <span>{lang === "vi" ? "ChatGPT & CodeBuddy:" : "ChatGPT & CodeBuddy:"}</span>
+                {EXTRA_LOCAL_SCAN_SOURCES.map((src) => (
+                  <code
+                    key={src}
+                    className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-1.5 py-0.5 font-mono text-[10.5px] text-[var(--text-2)]"
+                  >
+                    {src}
+                  </code>
+                ))}
+              </div>
             </div>
 
             {scanResult && (
@@ -560,7 +619,11 @@ export function BrowserBridgeModal({
                             <span className="font-medium text-[var(--text-1)]">{item.provider}</span>
                             <span className="font-mono text-[11px] text-[var(--text-3)]">{item.source}</span>
                           </div>
-                          {item.message && item.status !== "added" && item.status !== "exists" && (
+                          {item.message &&
+                            item.status !== "added" &&
+                            item.status !== "updated" &&
+                            item.status !== "exists" &&
+                            item.status !== "unchanged" && (
                             <div className="text-[11px] text-[var(--bad)] truncate">{item.message}</div>
                           )}
                         </div>

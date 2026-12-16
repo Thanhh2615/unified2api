@@ -1,5 +1,7 @@
 import type { StatusTone } from "../../components/StatusIndicator";
 import type { SegmentedTone } from "../../components/SegmentedMeter";
+import { formatProxyDisplay } from "../../lib/format";
+import type { SharedProxyProfile } from "../_shared/freekit/types";
 import type {
   CodeBuddyAccount,
   CodeBuddyAccountStatus,
@@ -74,7 +76,29 @@ export function summarizeCodeBuddyQuota(quota?: CodeBuddyQuotaSnapshot): CodeBud
 }
 
 export function formatCodeBuddyRegionLabel(region: string | undefined): string {
-  return (region ?? "").toLowerCase() === "cn" ? "CN" : "INTL";
+  const norm = (region ?? "").toLowerCase();
+  if (norm === "cn") return "CN";
+  if (norm === "both") return "INTL / CN";
+  return "INTL";
+}
+
+export function formatCodeBuddyProxyOption(
+  proxy: Pick<SharedProxyProfile, "id" | "url" | "masked_url" | "type">,
+): string {
+  const suffix = proxy.type ? ` (${proxy.type})` : "";
+  try {
+    let raw = (proxy.masked_url || proxy.url).trim();
+    if (raw.toLowerCase().startsWith("pool+")) raw = raw.slice(5).trim();
+    if (raw.toLowerCase().endsWith("#pool")) raw = raw.slice(0, -5).trim();
+    const url = new URL(formatProxyDisplay(raw));
+    if (!["http:", "https:", "socks:", "socks5:", "socks5h:"].includes(url.protocol) || !url.host) {
+      return `${proxy.id}${suffix}`;
+    }
+    // Use only the authority's host/port, never user info, path, or query.
+    return `${url.protocol}//${url.host}${suffix}`;
+  } catch {
+    return `${proxy.id}${suffix}`;
+  }
 }
 
 export function classifyCodeBuddySecret(raw: string): "api_key" | "oauth" {
@@ -125,7 +149,7 @@ export function filterCodeBuddyModels(
   return models.filter((m) => {
     if (opts.regionFilter !== "all") {
       const mRegion = (m.region ?? "").toLowerCase();
-      if (mRegion && mRegion !== "all" && mRegion !== opts.regionFilter) {
+      if (mRegion && mRegion !== "all" && mRegion !== "both" && mRegion !== opts.regionFilter) {
         return false;
       }
     }

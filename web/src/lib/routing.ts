@@ -10,7 +10,7 @@ export interface RouteModuleMeta {
   readonly tabs: ReadonlyArray<{ readonly id: string }>;
 }
 
-const HUB_TABS = new Set(["overview", "keys", "playground", "access", "settings"]);
+const HUB_TABS = new Set(["overview", "keys", "playground", "access", "logs", "settings"]);
 
 export const FREE_TABS = new Set(["overview", "keys", "mirror", "models", "pool", "logs", "config"]);
 

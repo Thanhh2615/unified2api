@@ -38,7 +38,7 @@ export function DataTable<T>({
     <div className={wrapperClass}>
       <table className="w-full border-collapse text-left text-xs">
         <thead className={isScrollContainer ? "sticky top-0 z-10 bg-[var(--surface-2)]" : undefined}>
-          <tr className="border-b border-[var(--border-1)] bg-[var(--surface-2)] text-[11px] font-medium text-[var(--text-3)]">
+          <tr className="border-b border-[var(--border-2)] bg-[var(--surface-2)] text-[11px] font-medium text-[var(--text-2)]">
             {columns.map((col) => (
               <th
                 key={col.key}

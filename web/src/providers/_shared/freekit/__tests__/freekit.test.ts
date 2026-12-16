@@ -286,6 +286,63 @@ describe("freekit API contracts and SSE log store", () => {
     expect(headers.get("X-CSRF-Token")).toBe("csrf-test-token");
   });
 
+  it("sends admin password to reveal raw shared proxy URLs", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/hub/pool/proxies/reveal" && init?.method === "POST") {
+        return jsonResponse({
+          proxies: [{ id: "px-orig", url: "http://orig:OrigSecret@10.0.0.1:8080" }],
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const revealed = await hubPoolApi.revealProxies("correct-horse-battery", ["px-orig"]);
+    expect(revealed).toEqual([
+      { id: "px-orig", url: "http://orig:OrigSecret@10.0.0.1:8080" },
+    ]);
+    const call = fetchMock.mock.calls.find(([url]) => url === "/api/hub/pool/proxies/reveal");
+    expect(call).toBeDefined();
+    expect(JSON.parse(String(call?.[1]?.body))).toEqual({
+      password: "correct-horse-battery",
+      ids: ["px-orig"],
+    });
+    const headers = new Headers(call?.[1]?.headers);
+    expect(headers.get("X-CSRF-Token")).toBe("csrf-test-token");
+  });
+
+  it("defaults missing skipped counts from older pool sync servers to zero", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (url === "/api/hub/pool/proxies/sync/from-opencode") {
+        return jsonResponse({
+          proxies: [{ id: "px-1", name: "Imported", masked_url: "http://***:8080" }],
+          imported: 1,
+        });
+      }
+      if (url === "/api/hub/pool/proxies/sync/to-opencode") {
+        return jsonResponse({
+          proxies: [{ id: "px-1", name: "Synced", masked_url: "http://***:8080" }],
+          synced: 1,
+          skipped: 2,
+        });
+      }
+      return jsonResponse({});
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    const from = await hubPoolApi.syncProxiesFromOpenCode();
+    expect(from.imported).toBe(1);
+    expect(from.skipped).toBe(0);
+    expect(from.proxies).toHaveLength(1);
+
+    const to = await hubPoolApi.syncProxiesToOpenCode();
+    expect(to.synced).toBe(1);
+    expect(to.skipped).toBe(2);
+    expect(to.proxies).toHaveLength(1);
+  });
+
   it("parses SSE events from POST /keys/import", async () => {
     const fetchMock = vi.fn(async () =>
       sseResponse([
@@ -662,31 +719,56 @@ describe("Pools Account overview metrics and Claude quota formatting", () => {
     expect(result.missingApiProviders).toEqual(["openrouter", "cloudflare"]);
   });
 
-  it("clamps Claude quota bar at 100% while preserving real utilization value and handling missing windows", async () => {
+  it("caps active Claude quota display at 100% with overage metadata and resets expired windows to 0%", async () => {
     const mod = await import("../overviewMetrics");
-    const futureResetSec = Math.floor(Date.parse("2026-12-12T12:00:00Z") / 1000);
-    expect(mod.formatClaudeQuotaWindow(undefined)).toEqual({
+    const nowMs = Date.parse("2026-12-15T10:00:00Z");
+    const futureResetSec = Math.floor(Date.parse("2026-12-15T12:00:00Z") / 1000);
+    const pastResetSec = Math.floor(Date.parse("2026-12-11T22:00:00Z") / 1000);
+    expect(mod.formatClaudeQuotaWindow(undefined, nowMs)).toEqual({
       hasData: false,
       barRatio: 0,
+      displayUtilization: null,
       rawUtilization: null,
+      overagePercent: 0,
+      isResetPending: false,
       isCapped: false,
       tone: "pending",
     });
     expect(
-      mod.formatClaudeQuotaWindow({ status: "active", utilization: 0.85, resets_at: futureResetSec }),
+      mod.formatClaudeQuotaWindow({ status: "active", utilization: 0.85, resets_at: futureResetSec }, nowMs),
     ).toEqual({
       hasData: true,
       barRatio: 0.85,
+      displayUtilization: 0.85,
       rawUtilization: 0.85,
+      overagePercent: 0,
+      isResetPending: false,
       isCapped: false,
       tone: "warn",
     });
-    expect(mod.formatClaudeQuotaWindow({ status: "active", utilization: 1.12, resets_at: futureResetSec })).toEqual({
+    expect(
+      mod.formatClaudeQuotaWindow({ status: "exceeded_limit", utilization: 1.12, resets_at: futureResetSec }, nowMs),
+    ).toEqual({
       hasData: true,
       barRatio: 1,
+      displayUtilization: 1,
       rawUtilization: 1.12,
+      overagePercent: 12,
+      isResetPending: false,
       isCapped: true,
       tone: "bad",
+    });
+    expect(
+      mod.formatClaudeQuotaWindow({ status: "exceeded_limit", utilization: 1.35, resets_at: pastResetSec }, nowMs),
+    ).toEqual({
+      hasData: true,
+      barRatio: 0,
+      displayUtilization: 0,
+      rawUtilization: 1.35,
+      overagePercent: 0,
+      isResetPending: true,
+      isCapped: false,
+      tone: "pending",
     });
   });
 

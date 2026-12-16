@@ -396,7 +396,7 @@ export function ProxyAssignModal({
             type="button"
             disabled={submitting}
             onClick={onClose}
-            className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium disabled:opacity-50"
           >
             {t("common.cancel")}
           </button>
@@ -438,8 +438,8 @@ export function ProxyAssignModal({
                   onClick={() => setMode(m)}
                   className={`text-left rounded-[var(--r-md)] border p-2.5 transition-colors ${
                     active
-                      ? "border-[var(--accent)] bg-[var(--accent-soft)] text-[var(--text-1)]"
-                      : "border-[var(--border-2)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--border-3)] hover:text-[var(--text-1)]"
+                      ? "border-[var(--btn-blue-border)] bg-[var(--accent-soft)] text-[var(--text-1)]"
+                      : "border-[var(--border-2)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--border-strong)] hover:text-[var(--text-1)]"
                   }`}
                 >
                   <div className="font-semibold text-xs text-[var(--text-1)]">
@@ -463,7 +463,7 @@ export function ProxyAssignModal({
             <select
               value={targetProxyId}
               onChange={(e) => setTargetProxyId(e.target.value)}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               {proxies.length === 0 ? (
                 <option value="">{t("freekit.assign.noProxiesAvailable")}</option>

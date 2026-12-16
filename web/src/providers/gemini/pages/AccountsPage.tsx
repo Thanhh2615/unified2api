@@ -12,7 +12,12 @@ import {
 import { Badge } from "../../../components/Badge";
 import { ConfirmModal } from "../../../components/ConfirmModal";
 import { Modal } from "../../../components/Modal";
+import { StatusTag, type StatusTone } from "../../../components/StatusIndicator";
 import { useToast } from "../../../components/Toast";
+
+function toStatusTagTone(tone: ReturnType<typeof geminiCookieTone>): StatusTone {
+  return tone === "ok" || tone === "warn" || tone === "bad" ? tone : "neutral";
+}
 import { useI18n } from "../../../i18n";
 import { apiRequest } from "../../../lib/api";
 import { formatProxyDisplay, formatShortDate } from "../../../lib/format";
@@ -261,13 +266,23 @@ export function AccountsPage() {
           </div>
           <p className="mt-0.5 text-xs text-[var(--text-2)]">{t("gemini.accounts.subtitle")}</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => void load()}
+            disabled={loading}
+            aria-label={t("common.refresh")}
+            title={t("common.refresh")}
+            className="btn-secondary inline-flex h-8 w-8 items-center justify-center disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.5} />
+          </button>
           <button
             type="button"
             onClick={() => setBridgeOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
           >
-            <Plug className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <Plug className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{t("gemini.accounts.openBridge")}</span>
           </button>
           <button
@@ -276,18 +291,10 @@ export function AccountsPage() {
               setImportError(null);
               setImportOpen(true);
             }}
-            className="btn-primary inline-flex items-center gap-1.5 rounded-[var(--r-md)] px-3 py-1.5 text-xs font-medium"
+            className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
           >
-            <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{t("gemini.accounts.importBtn")}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => void load()}
-            disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
           </button>
         </div>
       </div>
@@ -295,9 +302,9 @@ export function AccountsPage() {
       <div className="shrink-0 panel-surface flex flex-wrap items-center justify-between gap-3 px-4 py-3">
         <div className="flex items-start gap-2.5 min-w-0">
           {pairedClients > 0 ? (
-            <CheckCircle2 className="mt-0.5 h-4 w-4 text-[var(--ok)] shrink-0" strokeWidth={1.75} />
+            <CheckCircle2 className="mt-0.5 h-4 w-4 text-[var(--ok)] shrink-0" strokeWidth={1.5} />
           ) : (
-            <Plug className="mt-0.5 h-4 w-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.75} />
+            <Plug className="mt-0.5 h-4 w-4 text-[var(--accent-text)] shrink-0" strokeWidth={1.5} />
           )}
           <div className="min-w-0">
             <div className="text-xs font-semibold text-[var(--text-1)]">
@@ -313,14 +320,16 @@ export function AccountsPage() {
         <button
           type="button"
           onClick={() => setBridgeOpen(true)}
-          className="rounded-[var(--r-md)] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-3 py-1 text-xs font-medium text-[var(--accent-text)] hover:opacity-90 shrink-0"
+          className={`inline-flex h-8 items-center px-3 text-xs font-medium shrink-0 ${
+            pairedClients > 0 ? "btn-soft-emerald" : "btn-soft-blue"
+          }`}
         >
           {t("gemini.accounts.openBridge")}
         </button>
       </div>
 
       {error && (
-        <div role="alert" className="shrink-0 panel-surface border-[var(--bad)] bg-[var(--bad-bg)] px-3.5 py-2.5 text-xs text-[var(--bad)]">
+        <div role="alert" className="shrink-0 panel-surface border-[var(--bad-border)] bg-[var(--bad-bg)] px-3.5 py-2.5 text-xs text-[var(--bad)]">
           {error}
         </div>
       )}
@@ -333,6 +342,27 @@ export function AccountsPage() {
         <div className="panel-surface flex-1 flex flex-col items-center justify-center gap-2 p-8 text-center">
           <p className="text-sm font-medium text-[var(--text-1)]">{t("gemini.accounts.emptyTitle")}</p>
           <p className="text-xs text-[var(--text-2)] max-w-md mx-auto">{t("gemini.accounts.emptySub")}</p>
+          <div className="mt-2 flex flex-wrap items-center justify-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setImportError(null);
+                setImportOpen(true);
+              }}
+              className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+            >
+              <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>{t("gemini.accounts.importBtn")}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setBridgeOpen(true)}
+              className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+            >
+              <Plug className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>{t("gemini.accounts.openBridge")}</span>
+            </button>
+          </div>
         </div>
       ) : (
         <div className="panel-surface flex-1 min-h-0 flex flex-col overflow-hidden">
@@ -376,7 +406,9 @@ export function AccountsPage() {
                         )}
                       </td>
                       <td className="px-3 py-2.5">
-                        <Badge tone={geminiCookieTone(acc)}>{geminiCookieLabel(acc, t)}</Badge>
+                        <StatusTag tone={toStatusTagTone(geminiCookieTone(acc))}>
+                          {geminiCookieLabel(acc, t)}
+                        </StatusTag>
                       </td>
                       <td className="px-3 py-2.5">
                         <div className="flex flex-wrap items-center gap-1">
@@ -402,7 +434,7 @@ export function AccountsPage() {
                           value={acc.proxy_id ?? 0}
                           disabled={isBusy}
                           onChange={(e) => void handleProxyChange(acc, Number(e.target.value))}
-                          className="h-7 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--bg)] px-2 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+                          className="h-7 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                         >
                           <option value={0}>{t("gemini.common.auto")}</option>
                           {proxies.map((p) => (
@@ -421,7 +453,7 @@ export function AccountsPage() {
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleCheck(acc)}
-                            className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                            className="btn-soft-blue inline-flex h-7 items-center px-2 text-xs font-medium disabled:opacity-50"
                           >
                             {isBusy ? t("gemini.accounts.checking") : t("gemini.accounts.check")}
                           </button>
@@ -430,15 +462,16 @@ export function AccountsPage() {
                             disabled={isBusy}
                             onClick={() => void handleRotate(acc)}
                             title={t("gemini.accounts.rotate")}
-                            className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] p-1 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+                            aria-label={t("gemini.accounts.rotate")}
+                            className="btn-secondary inline-flex h-7 w-7 items-center justify-center disabled:opacity-50"
                           >
-                            <RotateCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            <RotateCw className="h-3.5 w-3.5" strokeWidth={1.5} />
                           </button>
                           <button
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleToggle(acc)}
-                            className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+                            className="btn-secondary inline-flex h-7 items-center px-2 text-xs font-medium disabled:opacity-50"
                           >
                             {acc.status === "enabled"
                               ? t("gemini.common.disable")
@@ -449,18 +482,20 @@ export function AccountsPage() {
                             disabled={isBusy}
                             onClick={() => openEditModal(acc)}
                             title={t("gemini.common.edit")}
-                            className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] p-1 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+                            aria-label={t("gemini.common.edit")}
+                            className="btn-secondary inline-flex h-7 w-7 items-center justify-center disabled:opacity-50"
                           >
-                            <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            <Pencil className="h-3.5 w-3.5" strokeWidth={1.5} />
                           </button>
                           <button
                             type="button"
                             disabled={isBusy}
                             onClick={() => setDeleteTarget(acc)}
                             title={t("gemini.common.delete")}
-                            className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] p-1 text-[var(--bad)] hover:bg-[var(--bad-bg)] disabled:opacity-50"
+                            aria-label={t("gemini.common.delete")}
+                            className="btn-danger inline-flex h-7 w-7 items-center justify-center disabled:opacity-50"
                           >
-                            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                           </button>
                         </div>
                       </td>
@@ -493,15 +528,15 @@ export function AccountsPage() {
               type="button"
               disabled={importing}
               onClick={() => setImportOpen(false)}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium"
             >
               {t("gemini.common.cancel")}
             </button>
             <button
-              type="button"
+              type="submit"
               disabled={importing || !parsedImport.cookieHeader}
               onClick={() => void handleImportSubmit()}
-              className="btn-primary rounded-[var(--r-md)] px-3.5 py-1.5 text-xs font-medium disabled:opacity-50"
+              className="btn-primary inline-flex h-8 items-center px-3.5 text-xs font-medium disabled:opacity-50"
             >
               {t("gemini.accounts.importSubmit")}
             </button>
@@ -519,7 +554,7 @@ export function AccountsPage() {
                 value={importLabel}
                 onChange={(e) => setImportLabel(e.target.value)}
                 placeholder={t("gemini.accounts.labelPlaceholder")}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
               />
             </label>
             <label className="space-y-1">
@@ -529,7 +564,7 @@ export function AccountsPage() {
               <select
                 value={importAuthuser}
                 onChange={(e) => setImportAuthuser(Number(e.target.value))}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               >
                 {AUTHUSER_SLOTS.map((slot) => (
                   <option key={slot} value={slot}>
@@ -549,7 +584,7 @@ export function AccountsPage() {
               value={importRaw}
               onChange={(e) => setImportRaw(e.target.value)}
               placeholder={t("gemini.accounts.importRawPlaceholder")}
-              className="w-full rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--bg)] p-2.5 font-mono text-[11px] text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2.5 font-mono text-[11px] text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
             />
           </label>
 
@@ -572,13 +607,13 @@ export function AccountsPage() {
               </div>
               {!parsedImport.has1PSID && (
                 <div className="flex items-center gap-1.5 text-[11px] text-[var(--bad)]">
-                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
                   <span>{t("gemini.accounts.importMissing1PSID")}</span>
                 </div>
               )}
               {!parsedImport.hasOSID && (
                 <div className="flex items-center gap-1.5 text-[11px] text-[var(--warn)]">
-                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                  <ShieldAlert className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
                   <span>{t("gemini.accounts.importMissingOSID")}</span>
                 </div>
               )}
@@ -595,7 +630,7 @@ export function AccountsPage() {
                 value={importNote}
                 onChange={(e) => setImportNote(e.target.value)}
                 placeholder={t("gemini.accounts.notePlaceholder")}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
               />
             </label>
           )}
@@ -631,7 +666,7 @@ export function AccountsPage() {
               type="button"
               disabled={savingEdit}
               onClick={() => setEditTarget(null)}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium"
             >
               {t("gemini.common.cancel")}
             </button>
@@ -639,7 +674,7 @@ export function AccountsPage() {
               type="button"
               disabled={savingEdit}
               onClick={() => void handleSaveEdit()}
-              className="btn-primary rounded-[var(--r-md)] px-3.5 py-1.5 text-xs font-medium disabled:opacity-50"
+              className="btn-primary inline-flex h-8 items-center px-3.5 text-xs font-medium disabled:opacity-50"
             >
               {t("gemini.common.save")}
             </button>
@@ -653,7 +688,7 @@ export function AccountsPage() {
               type="text"
               value={editLabel}
               onChange={(e) => setEditLabel(e.target.value)}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
           </label>
           <label className="block space-y-1">
@@ -661,7 +696,7 @@ export function AccountsPage() {
             <select
               value={editAuthuser}
               onChange={(e) => setEditAuthuser(Number(e.target.value))}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               {AUTHUSER_SLOTS.map((slot) => (
                 <option key={slot} value={slot}>
@@ -676,7 +711,7 @@ export function AccountsPage() {
               type="text"
               value={editNote}
               onChange={(e) => setEditNote(e.target.value)}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
           </label>
         </div>

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { KeyRound, Plus, RefreshCw, RotateCcw, Search, X } from "lucide-react";
+import { KeyRound, Plus, RefreshCw, Search, X } from "lucide-react";
 import { cmdcodeApi } from "../api";
 import {
   AccountDetailPane,
@@ -27,10 +27,15 @@ import { useI18n } from "../../../i18n";
 import { formatNumber } from "../../../lib/format";
 import { Badge } from "../../../components/Badge";
 import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
+import { SegmentedMeter, type SegmentedTone } from "../../../components/SegmentedMeter";
 import { useToast } from "../../../components/Toast";
 
 const FILTER_OPTIONS: readonly CmdCodeAccountFilter[] = ["all", "ok", "issue", "disabled"];
 const SELECTED_ACCOUNT_STORAGE_KEY = "u2a.cc.selectedAccountId";
+
+function toSegmentedTone(tone: ReturnType<typeof quotaProgressTone>): SegmentedTone {
+  return tone === "accent" ? "primary" : tone;
+}
 
 function readStoredSelectedId(): string {
   try {
@@ -317,9 +322,9 @@ export function CmdCodeAccountsPage() {
             type="button"
             disabled={loading}
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
-            <RotateCcw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.5} />
             <span>{t("cc.accounts.refreshNow")}</span>
           </button>
 
@@ -327,27 +332,27 @@ export function CmdCodeAccountsPage() {
             type="button"
             disabled={refreshingAll || accounts.length === 0}
             onClick={() => void handleRefreshAllQuotas()}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshingAll ? "animate-spin" : ""}`} strokeWidth={1.75} />
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshingAll ? "animate-spin" : ""}`} strokeWidth={1.5} />
             <span>{t("cc.accounts.refreshAllQuotas")}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setOauthOpen(true)}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-soft-blue inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
           >
-            <KeyRound className="h-3.5 w-3.5 text-[var(--accent-text)]" strokeWidth={1.75} />
+            <KeyRound className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{t("cc.accounts.connectOAuth")}</span>
           </button>
 
           <button
             type="button"
             onClick={() => setAddOpen(true)}
-            className="btn-primary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium"
+            className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
           >
-            <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{t("cc.accounts.addAccount")}</span>
           </button>
         </div>
@@ -365,7 +370,7 @@ export function CmdCodeAccountsPage() {
             onChange={(e) => setSearch(e.target.value)}
             placeholder={t("cc.accounts.searchPlaceholder")}
             aria-label={t("cc.accounts.searchPlaceholder")}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-8 pr-7 py-1 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)]"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-8 pr-7 py-1 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)] outline-none focus:border-[var(--accent-border)]"
           />
           {search && (
             <button
@@ -379,16 +384,14 @@ export function CmdCodeAccountsPage() {
           )}
         </div>
 
-        <div className="inline-flex flex-wrap items-center gap-0.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5">
+        <div className="seg-track inline-flex flex-wrap items-center gap-0.5 rounded-[var(--r-md)] p-0.5">
           {FILTER_OPTIONS.map((opt) => (
             <button
               key={opt}
               type="button"
               onClick={() => setFilter(opt)}
-              className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium tabular-nums transition-colors ${
-                filter === opt
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+              className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs tabular-nums transition-colors ${
+                filter === opt ? "seg-tab-active font-semibold" : "seg-tab"
               }`}
             >
               {t(`cc.accounts.filter.${opt}`)} ({formatNumber(counts[opt], locale)})
@@ -435,9 +438,9 @@ export function CmdCodeAccountsPage() {
             <button
               type="button"
               onClick={() => setOauthOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-soft-blue inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
             >
-              <KeyRound className="h-3.5 w-3.5 text-[var(--accent-text)]" strokeWidth={1.75} />
+              <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>{t("cc.accounts.connectOAuth")}</span>
             </button>
           </div>
@@ -451,7 +454,7 @@ export function CmdCodeAccountsPage() {
               setSearch("");
               setFilter("all");
             }}
-            className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary px-3 py-1 text-xs font-medium"
           >
             {t("cc.accounts.clearFilter")}
           </button>
@@ -510,11 +513,12 @@ export function CmdCodeAccountsPage() {
                             <span>5h</span>
                             <span className="font-mono">{Math.round(fivePct)}%</span>
                           </div>
-                          <progress
-                            className="usage-meter"
-                            data-tone={quotaProgressTone(fivePct)}
-                            max={100}
+                          <SegmentedMeter
                             value={Math.min(100, Math.max(0, fivePct))}
+                            max={100}
+                            segments={10}
+                            size="xs"
+                            tone={toSegmentedTone(quotaProgressTone(fivePct))}
                           />
                         </div>
                       )}
@@ -524,11 +528,12 @@ export function CmdCodeAccountsPage() {
                             <span>7d</span>
                             <span className="font-mono">{Math.round(weekPct)}%</span>
                           </div>
-                          <progress
-                            className="usage-meter"
-                            data-tone={quotaProgressTone(weekPct)}
-                            max={100}
+                          <SegmentedMeter
                             value={Math.min(100, Math.max(0, weekPct))}
+                            max={100}
+                            segments={10}
+                            size="xs"
+                            tone={toSegmentedTone(quotaProgressTone(weekPct))}
                           />
                         </div>
                       )}

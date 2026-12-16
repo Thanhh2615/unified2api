@@ -74,6 +74,7 @@ export const HUB_TABS: readonly TopTabDef[] = [
   { id: "keys", labelKey: "nav.hub.keys", icon: KeyRound },
   { id: "playground", labelKey: "nav.hub.playground", icon: Terminal },
   { id: "access", labelKey: "nav.hub.access", icon: Layers },
+  { id: "logs", labelKey: "nav.hub.logs", icon: ScrollText },
   { id: "settings", labelKey: "nav.hub.settings", icon: Settings },
 ];
 
@@ -174,15 +175,15 @@ function SidebarGroupHeader({
   return (
     <div
       data-group-header="true"
-      className={`group relative flex h-8 items-center rounded-[var(--r-sm)] transition-[background-color,box-shadow] duration-150 ${
+      className={`group relative flex h-8 items-center rounded-[var(--r-sm)] border transition-colors duration-150 ${
         dragging
-          ? "bg-[var(--surface-2)] shadow-[inset_0_0_0_1px_var(--accent-border)]"
-          : "hover:bg-[var(--surface-2)] focus-within:bg-[var(--surface-2)]"
+          ? "border-[var(--accent-border)] bg-[var(--surface-2)]"
+          : "border-transparent hover:bg-[var(--surface-2)] focus-within:bg-[var(--surface-2)]"
       }`}
     >
       {active && (
         <span
-          className="absolute inset-y-1.5 left-0 w-[2.5px] rounded-[2px] bg-[var(--ink)]"
+          className="absolute inset-y-1.5 left-0 w-[2.5px] rounded-[2px] bg-[var(--accent-hover)]"
           aria-hidden="true"
         />
       )}
@@ -660,7 +661,7 @@ function SidebarNavContent({
                 aria-current={group.active ? "page" : undefined}
                 className={`mx-auto flex h-9 w-9 items-center justify-center rounded-[var(--r-md)] border transition-colors duration-150 ${
                   group.active
-                    ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
+                    ? "border-[var(--nav-active-border)] bg-[var(--nav-active-bg)] text-[var(--nav-active-text)]"
                     : "border-transparent text-[var(--nav-item-text)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
                 }`}
               >
@@ -700,7 +701,7 @@ function SidebarNavContent({
                           aria-current={isActive ? "page" : undefined}
                           className={`flex h-8 w-full items-center gap-2 rounded-[var(--r-md)] border px-2.5 text-[12.5px] font-medium transition-colors duration-150 ${
                             isActive
-                              ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
+                              ? "border-[var(--nav-active-border)] bg-[var(--nav-active-bg)] text-[var(--nav-active-text)]"
                               : "border-transparent text-[var(--nav-item-text)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
                           }`}
                         >
@@ -851,7 +852,7 @@ export function AppSidebar({
               </span>
               <span
                 title={`${channel} · ${badgeVersion}`}
-                className="rounded-[var(--r-sm)] bg-[var(--bg-subtle)] px-1 py-0.5 text-[10px] font-mono tabular-nums text-[var(--text-2)] shrink-0"
+                className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-mono tabular-nums text-[var(--text-2)] shrink-0"
               >
                 {badgeVersion}
               </span>
@@ -954,7 +955,7 @@ export function AppSidebar({
                 </span>
                 <span
                   title={`${channel} · ${badgeVersion}`}
-                  className="rounded-[var(--r-sm)] bg-[var(--bg-subtle)] px-1.5 py-0.5 text-[10px] font-mono tabular-nums text-[var(--text-2)]"
+                  className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface-2)] px-1.5 py-0.5 text-[10px] font-mono tabular-nums text-[var(--text-2)]"
                 >
                   {badgeVersion}
                 </span>
@@ -1172,7 +1173,7 @@ export function TopUtilityBar({
   const ThemeIcon = themeMode === "dark" ? Moon : themeMode === "light" ? Sun : Monitor;
 
   return (
-    <header className="shrink-0 h-11 border-b border-[var(--border-1)] bg-[var(--surface)] px-3 lg:px-4 flex items-center justify-between gap-2">
+    <header className="shrink-0 h-11 border-b border-[var(--border-1)] bg-[var(--topbar-bg)] px-3 lg:px-4 flex items-center justify-between gap-2">
       <div className="flex items-center gap-2 min-w-0">
         <button
           type="button"
@@ -1216,10 +1217,8 @@ export function TopUtilityBar({
               syncPopoverPos();
               setFreePopoverOpen((prev) => !prev);
             }}
-            className={`inline-flex h-7 items-center gap-2 rounded-[var(--r-md)] border px-2.5 text-[11px] font-mono tabular-nums transition-colors ${
-              freePopoverOpen
-                ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-                : "border-[var(--border-1)] bg-[var(--surface-2)] text-[var(--text-2)] hover:border-[var(--border-2)] hover:text-[var(--text-1)]"
+            className={`inline-flex h-7 items-center gap-2 px-2.5 text-[11px] font-mono tabular-nums ${
+              freePopoverOpen ? "btn-soft-blue" : "btn-secondary"
             }`}
             title={t("nav.freeMirror.popoverTitle", FREE_MIRROR_PROVIDER_IDS.length)}
           >
@@ -1250,7 +1249,7 @@ export function TopUtilityBar({
                       setFreePopoverOpen(false);
                       onNavigate("free", "mirror");
                     }}
-                    className="rounded-[var(--r-sm)] bg-[var(--ink)] px-2 py-1 text-[11px] font-medium text-[var(--ink-inv)] hover:opacity-90"
+                    className="btn-soft-blue px-2.5 py-1 text-[11px] font-medium"
                   >
                     {t("nav.freeMirror.openMirror")}
                   </button>
@@ -1340,7 +1339,7 @@ export function TopUtilityBar({
         <button
           type="button"
           onClick={onOpenCommandPalette}
-          className="inline-flex items-center gap-2 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 h-7 text-xs text-[var(--text-2)] hover:border-[var(--accent-border)] hover:text-[var(--text-1)] transition-colors"
+          className="btn-secondary inline-flex items-center gap-2 px-2.5 h-7 text-xs"
           title={t("nav.commandPalette")}
           aria-label={t("nav.commandPalette")}
         >
@@ -1354,10 +1353,8 @@ export function TopUtilityBar({
         <button
           type="button"
           onClick={onToggleLivePoll}
-          className={`inline-flex items-center justify-center rounded-[var(--r-md)] border h-7 w-7 text-xs transition-colors ${
-            livePoll
-              ? "border-[var(--border-1)] bg-[var(--surface)] text-[var(--ok)] hover:border-[var(--accent-border)]"
-              : "border-[var(--border-1)] bg-[var(--surface-2)] text-[var(--text-3)] hover:text-[var(--text-1)]"
+          className={`inline-flex items-center justify-center h-7 w-7 text-xs ${
+            livePoll ? "btn-soft-emerald" : "btn-secondary text-[var(--text-3)]"
           }`}
           title={livePoll ? t("nav.livePoll") : t("nav.pollPaused")}
           aria-label={livePoll ? t("nav.livePoll") : t("nav.pollPaused")}
@@ -1373,7 +1370,7 @@ export function TopUtilityBar({
         <button
           type="button"
           onClick={onOpenUpdates}
-          className="relative inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] px-2 h-7 text-xs font-medium text-[var(--text-1)] hover:border-[var(--accent-border)] transition-colors"
+          className="btn-secondary relative inline-flex items-center gap-1.5 px-2.5 h-7 text-xs font-medium"
           title={t("nav.checkUpdate")}
           aria-label={t("nav.checkUpdate")}
         >
@@ -1393,7 +1390,7 @@ export function TopUtilityBar({
             type="button"
             disabled={restartingProcess}
             onClick={onRequestRestart}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] px-2 h-7 text-xs font-medium text-[var(--text-2)] hover:border-[var(--accent-border)] hover:text-[var(--text-1)] disabled:opacity-50 transition-colors"
+            className="btn-secondary inline-flex items-center gap-1.5 px-2.5 h-7 text-xs font-medium disabled:opacity-50"
             title={restartingProcess ? t("nav.restarting") : t("nav.restart")}
             aria-label={restartingProcess ? t("nav.restarting") : t("nav.restart")}
           >
@@ -1410,7 +1407,7 @@ export function TopUtilityBar({
         <button
           type="button"
           onClick={() => setLang(lang === "vi" ? "en" : "vi")}
-          className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] px-2 h-7 text-xs font-medium text-[var(--text-2)] hover:text-[var(--text-1)] transition-colors"
+          className="btn-secondary inline-flex items-center gap-1 px-2.5 h-7 text-xs font-medium"
           title={lang === "vi" ? "Vietnamese" : "English"}
           aria-label={t("cmd.toggleLang")}
         >
@@ -1421,7 +1418,7 @@ export function TopUtilityBar({
         <button
           type="button"
           onClick={onCycleTheme}
-          className="inline-flex items-center justify-center rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] w-7 h-7 text-xs text-[var(--text-2)] hover:text-[var(--text-1)] transition-colors"
+          className="btn-secondary inline-flex items-center justify-center w-7 h-7 text-xs"
           title={t(`theme.${themeMode}`)}
           aria-label={t(`theme.${themeMode}`)}
         >
@@ -1435,7 +1432,7 @@ export function TopUtilityBar({
         <button
           type="button"
           onClick={onLogout}
-          className="inline-flex items-center justify-center rounded-[var(--r-md)] w-7 h-7 text-xs text-[var(--text-2)] hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] transition-colors"
+          className="btn-danger inline-flex items-center justify-center w-7 h-7 text-xs"
           title={t("nav.logout")}
           aria-label={t("nav.logout")}
         >

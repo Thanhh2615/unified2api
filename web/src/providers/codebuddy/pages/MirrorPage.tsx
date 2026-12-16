@@ -245,20 +245,18 @@ export function CodeBuddyMirrorPage({
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t("codebuddy.mirror.searchPlaceholder")}
-                className="h-7 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-7 pr-2 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)]"
+                className="h-7 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-7 pr-2 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)] outline-none focus:border-[var(--accent-border)]"
               />
             </div>
 
-            <div className="flex flex-wrap gap-1">
+            <div className="seg-track flex flex-wrap gap-1 rounded-[var(--r-md)] p-0.5">
               {REGION_FILTERS.map((reg) => (
                 <button
                   key={reg}
                   type="button"
                   onClick={() => setRegionFilter(reg)}
-                  className={`rounded-[var(--r-sm)] border px-2 py-0.5 text-[10.5px] font-medium transition-colors ${
-                    regionFilter === reg
-                      ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-                      : "border-[var(--border-1)] bg-[var(--surface)] text-[var(--text-2)] hover:text-[var(--text-1)]"
+                  className={`rounded-[var(--r-sm)] px-2 py-0.5 text-[10.5px] transition-colors ${
+                    regionFilter === reg ? "seg-tab-active font-semibold" : "seg-tab"
                   }`}
                 >
                   {reg === "all"

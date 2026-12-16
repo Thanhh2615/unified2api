@@ -73,12 +73,12 @@ export function MetricCard({
             <button
               type="button"
               onClick={onCalloutClick}
-              className="shrink-0 rounded-[var(--r-sm)] bg-[var(--ink)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--ink-inv)] tabular-nums hover:opacity-90 transition-opacity"
+              className="btn-soft-blue shrink-0 px-2 py-0.5 font-mono text-[11px] font-medium tabular-nums"
             >
               {callout}
             </button>
           ) : (
-            <span className="shrink-0 rounded-[var(--r-sm)] bg-[var(--ink)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--ink-inv)] tabular-nums">
+            <span className="shrink-0 rounded-[var(--r-sm)] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 font-mono text-[11px] font-medium text-[var(--accent-text)] tabular-nums">
               {callout}
             </span>
           ))}

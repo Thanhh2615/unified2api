@@ -3,19 +3,19 @@ import type { ReactNode } from "react";
 export type StatusTone = "ok" | "warn" | "bad" | "neutral" | "ink";
 
 const BAR_BG: Record<StatusTone, string> = {
-  ok: "bg-[var(--ok)]",
-  warn: "bg-[var(--warn)]",
-  bad: "bg-[var(--bad)]",
+  ok: "bg-[var(--ok-dot)]",
+  warn: "bg-[var(--warn-dot)]",
+  bad: "bg-[var(--bad-dot)]",
   neutral: "bg-[var(--border-2)]",
-  ink: "bg-[var(--ink)]",
+  ink: "bg-[var(--accent-text)]",
 };
 
 const TAG_CLASS: Record<StatusTone, string> = {
-  ok: "bg-[var(--ok-bg)] text-[var(--ok)] border-[var(--ok-border)]",
-  warn: "bg-[var(--warn-bg)] text-[var(--warn)] border-[var(--warn-border)]",
-  bad: "bg-[var(--bad-bg)] text-[var(--bad)] border-[var(--bad-border)]",
-  neutral: "bg-[var(--bg-subtle)] text-[var(--text-2)] border-[var(--border-1)]",
-  ink: "bg-[var(--ink)] text-[var(--ink-inv)] border-transparent",
+  ok: "bg-[var(--ok-bg)] text-[var(--ok-text)] border-[var(--ok-border)]",
+  warn: "bg-[var(--warn-bg)] text-[var(--warn-text)] border-[var(--warn-border)]",
+  bad: "bg-[var(--bad-bg)] text-[var(--bad-text)] border-[var(--bad-border)]",
+  neutral: "bg-[var(--surface-2)] text-[var(--text-2)] border-[var(--border-2)]",
+  ink: "bg-[var(--btn-blue-bg)] text-[var(--btn-blue-text)] border-[var(--btn-blue-border)]",
 };
 
 /**

@@ -245,7 +245,7 @@ export function OpenCodeModelsPage() {
             type="button"
             disabled={loading}
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{loading ? t("oc.common.loading") : t("oc.common.refresh")}</span>
@@ -275,7 +275,7 @@ export function OpenCodeModelsPage() {
               onChange={(e) => setSearch(e.target.value)}
               placeholder={t("oc.modelsPage.searchPlaceholder")}
               aria-label={t("oc.modelsPage.searchPlaceholder")}
-              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-8 pr-7 py-1 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)]"
+              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-8 pr-7 py-1 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)] outline-none focus:border-[var(--accent-border)]"
             />
             {search && (
               <button
@@ -289,16 +289,16 @@ export function OpenCodeModelsPage() {
             )}
           </div>
 
-          <div className="inline-flex items-center gap-0.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-0.5">
+          <div className="seg-track">
             {CHANNEL_FILTERS.map((ch) => (
               <button
                 key={ch}
                 type="button"
                 onClick={() => setChannelFilter(ch)}
-                className={`rounded-[var(--r-sm)] px-2 py-0.5 text-xs font-medium transition-colors ${
+                className={`seg-tab px-2 py-0.5 text-xs transition-colors ${
                   channelFilter === ch
-                    ? "bg-[var(--surface)] text-[var(--accent-text)] shadow-xs"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                    ? "seg-tab-active font-semibold"
+                    : "font-medium"
                 }`}
               >
                 {t(`oc.modelsPage.channel.${ch}`)}
@@ -307,16 +307,16 @@ export function OpenCodeModelsPage() {
           </div>
         </div>
 
-        <div className="inline-flex items-center gap-0.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-0.5">
+        <div className="seg-track">
           {PROTOCOL_FILTERS.map((proto) => (
             <button
               key={proto}
               type="button"
               onClick={() => setProtocolFilter(proto)}
-              className={`rounded-[var(--r-sm)] px-2 py-0.5 text-xs font-medium transition-colors ${
+              className={`seg-tab px-2 py-0.5 text-xs transition-colors ${
                 protocolFilter === proto
-                  ? "bg-[var(--surface)] text-[var(--accent-text)] shadow-xs"
-                  : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                  ? "seg-tab-active font-semibold"
+                  : "font-medium"
               }`}
             >
               {proto === "all" ? t("oc.modelsPage.proto.all") : PROTOCOL_LABELS[proto]}
@@ -467,7 +467,7 @@ export function OpenCodeModelsPage() {
                             onClick={() =>
                               void runRowAction(m.model, () => opencodeApi.restoreModel(m.model))
                             }
-                            className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                            className="btn-secondary px-2 py-0.5 text-[11px] font-medium disabled:opacity-50"
                           >
                             {t("oc.quotas.restore")}
                           </button>
@@ -481,14 +481,14 @@ export function OpenCodeModelsPage() {
                                 opencodeApi.setManualModel(m.model, !avail.manual),
                               )
                             }
-                            className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium text-[var(--text-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+                            className="btn-secondary px-2 py-0.5 text-[11px] font-medium disabled:opacity-50"
                           >
                             {avail.manual ? t("oc.quotas.manualOff") : t("oc.quotas.manualOn")}
                           </button>
                         )}
                         <a
                           href={`#hub/playground?provider=opencode&model=${encodeURIComponent(m.model)}`}
-                          className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--accent-text)] hover:opacity-90"
+                          className="btn-soft-blue inline-flex items-center gap-1 px-2 py-0.5 text-[11px] font-medium"
                         >
                           <Play className="h-3 w-3" strokeWidth={1.75} />
                           <span>{t("oc.modelsPage.testPlayground")}</span>

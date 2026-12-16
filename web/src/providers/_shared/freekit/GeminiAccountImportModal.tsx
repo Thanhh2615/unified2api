@@ -97,7 +97,7 @@ export function GeminiAccountImportModal({
             href="https://gemini.google.com/app"
             target="_blank"
             rel="noopener noreferrer"
-            className="mr-auto inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+            className="btn-secondary mr-auto inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
           >
             <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>gemini.google.com</span>
@@ -106,7 +106,7 @@ export function GeminiAccountImportModal({
             type="button"
             disabled={submitting}
             onClick={onClose}
-            className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium"
           >
             {t("common.cancel")}
           </button>
@@ -132,7 +132,7 @@ export function GeminiAccountImportModal({
               value={label}
               onChange={(e) => setLabel(e.target.value)}
               placeholder={t("gemini.accounts.labelPlaceholder")}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
           </label>
           <label className="space-y-1">
@@ -142,7 +142,7 @@ export function GeminiAccountImportModal({
             <select
               value={authuser}
               onChange={(e) => setAuthuser(Number(e.target.value))}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               {AUTHUSER_SLOTS.map((slot) => (
                 <option key={slot} value={slot}>
@@ -162,7 +162,7 @@ export function GeminiAccountImportModal({
             value={raw}
             onChange={(e) => setRaw(e.target.value)}
             placeholder={t("gemini.accounts.importRawPlaceholder")}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] p-2.5 font-mono text-[11px] text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2.5 font-mono text-[11px] text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
         </label>
 

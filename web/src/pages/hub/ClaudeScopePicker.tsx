@@ -105,9 +105,9 @@ export function ClaudeScopePicker({
   ];
 
   return (
-    <div className="space-y-1.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-2.5">
+    <div className="space-y-2 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-3">
       <span className="block text-xs font-medium text-[var(--text-2)]">{t("hub.keys.claudeScope")}</span>
-      <div className="grid grid-cols-3 gap-1" role="radiogroup" aria-label={t("hub.keys.claudeScope")}>
+      <div className="grid grid-cols-3 gap-1.5" role="radiogroup" aria-label={t("hub.keys.claudeScope")}>
         {modes.map((m) => {
           const active = draft.mode === m.id;
           return (
@@ -117,10 +117,10 @@ export function ClaudeScopePicker({
               role="radio"
               aria-checked={active}
               onClick={() => onChange({ ...draft, mode: m.id })}
-              className={`rounded-[var(--r-sm)] border px-2 py-1 text-[11px] font-medium transition-colors truncate ${
+              className={`rounded-[var(--r-sm)] border px-2.5 py-1.5 text-xs transition-colors truncate ${
                 active
-                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "border-[var(--border-1)] bg-[var(--surface)] text-[var(--text-2)] hover:text-[var(--text-1)]"
+                  ? "border-[var(--btn-blue-border)] bg-[var(--btn-blue-bg)] text-[var(--btn-blue-text)] font-semibold"
+                  : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:text-[var(--text-1)]"
               }`}
               title={m.label}
             >
@@ -142,7 +142,7 @@ export function ClaudeScopePicker({
                 type="button"
                 onClick={selectAllFilteredAccounts}
                 disabled={accountItems.length === 0}
-                className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                className="btn-secondary px-1.5 py-0.5 text-[11px] disabled:opacity-50"
               >
                 {t("hub.keys.claudeScopeSelectAll")}
               </button>
@@ -150,7 +150,7 @@ export function ClaudeScopePicker({
                 type="button"
                 onClick={() => onChange({ ...draft, accounts: [] })}
                 disabled={draft.accounts.length === 0}
-                className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                className="btn-secondary px-1.5 py-0.5 text-[11px] disabled:opacity-50"
               >
                 {t("hub.keys.claudeScopeClear")}
               </button>
@@ -162,9 +162,9 @@ export function ClaudeScopePicker({
             onChange={(e) => setAccountSearch(e.target.value)}
             placeholder={t("hub.keys.claudeScopeSearch")}
             aria-label={t("hub.keys.claudeScopeSearch")}
-            className="w-full rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)]"
+            className="w-full rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2 py-1 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)] outline-none focus:border-[var(--accent-border)]"
           />
-          <div className="max-h-32 overflow-y-auto space-y-1 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] p-1.5">
+          <div className="max-h-64 overflow-y-auto space-y-1 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] p-2">
             {accountItems.length === 0 ? (
               <div className="py-2 text-center text-[11px] text-[var(--text-3)]">
                 {accounts.length === 0 ? t("hub.keys.claudeScopeNoAccounts") : t("hub.keys.claudeScopeNoMatch")}
@@ -223,12 +223,12 @@ export function ClaudeScopePicker({
               type="button"
               onClick={() => onChange({ ...draft, plans: [] })}
               disabled={draft.plans.length === 0}
-              className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+              className="btn-secondary px-1.5 py-0.5 text-[11px] disabled:opacity-50"
             >
               {t("hub.keys.claudeScopeClear")}
             </button>
           </div>
-          <div className="max-h-32 overflow-y-auto space-y-1 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] p-1.5">
+          <div className="max-h-64 overflow-y-auto space-y-1 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] p-2">
             {planItems.length === 0 ? (
               <div className="py-2 text-center text-[11px] text-[var(--text-3)]">
                 {t("hub.keys.claudeScopeNoPlans")}

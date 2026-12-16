@@ -32,7 +32,7 @@ export function CmdCodeConfigLogsPage() {
   }, []);
 
   return (
-    <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-y-auto xl:overflow-hidden">
+    <div className="flex-1 min-h-0 flex flex-col gap-2.5">
       <div className="shrink-0 flex flex-wrap items-baseline gap-x-2.5 gap-y-0.5">
         <h1 className="text-[20px] font-semibold tracking-[-0.02em] leading-tight text-[var(--text-1)]">
           {t("cc.nav.config")}
@@ -40,18 +40,20 @@ export function CmdCodeConfigLogsPage() {
         <p className="text-xs text-[var(--text-2)]">{t("cc.config.subtitle")}</p>
       </div>
 
-      <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[minmax(360px,5fr)_minmax(0,7fr)] gap-2.5 items-stretch">
-        <div className="min-h-0 min-w-0 flex flex-col">
-          <CmdCodeConfigPage embedded />
-        </div>
+      <div className="flex-1 min-h-0 overflow-y-auto pr-0.5">
+        <div className="grid grid-cols-1 xl:grid-cols-[minmax(360px,5fr)_minmax(0,7fr)] gap-2.5 items-start">
+          <div className="min-w-0">
+            <CmdCodeConfigPage embedded />
+          </div>
 
-        <div
-          ref={logsPaneRef}
-          tabIndex={-1}
-          aria-label={t("cc.logs.title")}
-          className="min-h-[340px] xl:min-h-0 min-w-0 flex flex-col rounded-[var(--r-lg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
-        >
-          <CmdCodeLogsPage embedded />
+          <div
+            ref={logsPaneRef}
+            tabIndex={-1}
+            aria-label={t("cc.logs.title")}
+            className="min-h-[340px] xl:h-[calc(100vh-148px)] xl:max-h-[calc(100vh-148px)] min-w-0 flex flex-col rounded-[var(--r-lg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent)]"
+          >
+            <CmdCodeLogsPage embedded />
+          </div>
         </div>
       </div>
     </div>

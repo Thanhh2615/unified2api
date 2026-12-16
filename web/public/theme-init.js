@@ -1,6 +1,6 @@
 (function () {
   var key = "unified2api.ui.theme";
-  var mode = "auto";
+  var mode = "dark";
   try {
     var saved = localStorage.getItem(key);
     if (saved === "light" || saved === "dark" || saved === "auto") mode = saved;

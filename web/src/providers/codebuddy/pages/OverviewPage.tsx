@@ -126,7 +126,7 @@ export function CodeBuddyOverviewPage() {
           <button
             type="button"
             onClick={() => setLive((prev) => !prev)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
           >
             <StatusBar tone={live ? "ok" : "neutral"} size="xs" />
             {live ? <Pause className="h-3 w-3" strokeWidth={1.75} /> : <Play className="h-3 w-3" strokeWidth={1.75} />}
@@ -136,7 +136,7 @@ export function CodeBuddyOverviewPage() {
             type="button"
             onClick={() => void load()}
             disabled={loading}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{t("common.refresh")}</span>

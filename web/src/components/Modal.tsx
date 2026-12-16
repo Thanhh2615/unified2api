@@ -66,7 +66,7 @@ export function Modal({
       <div
         ref={panelRef}
         tabIndex={-1}
-        className={`panel-surface w-full ${maxWidth} max-h-[88vh] flex flex-col overflow-hidden shadow-[var(--shadow-md)] outline-none`}
+        className={`panel-surface border-[var(--border-2)] w-full ${maxWidth} max-h-[88vh] flex flex-col overflow-hidden shadow-[var(--shadow-md)] outline-none`}
       >
         <div className="flex items-start justify-between gap-3 border-b border-[var(--border-1)] px-5 py-3">
           <div className="min-w-0">

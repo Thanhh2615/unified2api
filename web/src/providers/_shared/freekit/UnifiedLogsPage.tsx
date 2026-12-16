@@ -1,64 +1,196 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Pause, Play, RefreshCw, Search, Trash2 } from "lucide-react";
-import { Badge } from "../../../components/Badge";
-import { useToast } from "../../../components/Toast";
-import { formatDurationMs, formatNumber, formatTimeOnly } from "../../../lib/format";
-import { isFreeMirrorProviderId } from "../../../lib/routing";
-import { claudeApi } from "../../claude/api";
-import { listGeminiLogs } from "../../gemini/api";
-import { codebuddyApi } from "../../codebuddy/api";
-import { chatgptApi } from "../../chatgpt/api";
-import { createFreeKitApi, FreeKitLogStore } from "./api";
-import { mapDiagnosticLogs, replaceDiagnosticSnapshot } from "./diagnosticLogs";
 import {
+  AlertTriangle,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  Pause,
+  Play,
+  RefreshCw,
+  Search,
+  Trash2,
+  X,
+} from "lucide-react";
+import { CommandCodeMark, OpenCodeMark } from "../../../components/BrandMark";
+import { StatusTag } from "../../../components/StatusIndicator";
+import { useToast } from "../../../components/Toast";
+import { copyText, formatDateTime, formatDurationMs, formatNumber } from "../../../lib/format";
+import { isFreeMirrorProviderId } from "../../../lib/routing";
+import { chatgptApi } from "../../chatgpt/api";
+import { claudeApi } from "../../claude/api";
+import { cmdcodeApi } from "../../cmdcode/api";
+import { codebuddyApi } from "../../codebuddy/api";
+import { listGeminiLogs, listGeminiRequests } from "../../gemini/api";
+import { opencodeApi } from "../../opencode/api";
+import { OpenCodeLogStore } from "../../opencode/logStore";
+import { createFreeKitApi, FreeKitLogStore } from "./api";
+import {
+  formatLogSummary,
+  formatLogTime,
+  getLogEntryBadgeTone,
+  getLogEntryKey,
+  mapClaudeLogs,
+  mapCmdCodeLogs,
+  mapDiagnosticLogs,
+  mapGeminiRequestLogs,
+  mapGeminiSystemLogs,
+  mapOpenCodeLogs,
+  matchesLogStatusFilter,
+  normalizeLogLevel,
+  replaceDiagnosticSnapshot,
+} from "./diagnosticLogs";
+import {
+  FREE_MIRROR_PROVIDERS,
   FREE_PROVIDER_IDS,
   getFreeProviderMeta,
   useActiveFreeProvider,
 } from "./helpers";
 import { useFreeKitI18n } from "./i18n";
-import { getProviderMark, ProviderTabBar, type ProviderTabSelection } from "./ProviderTabBar";
-import type { FreeKitLogEntry, FreeMirrorProviderId } from "./types";
+import { getLogsText } from "./logsText";
+import { getProviderMark } from "./ProviderTabBar";
+import type {
+  FreeKitLogEntry,
+  FreeMirrorProviderId,
+  MarkComponent,
+  UnifiedLogFilterProvider,
+  UnifiedLogProviderId,
+  UnifiedLogStatusFilter,
+} from "./types";
+
+const LOG_CAP = 500;
+
+function isUnifiedLogProviderId(id: string): id is UnifiedLogProviderId {
+  return id === "cmdcode" || id === "opencode" || isFreeMirrorProviderId(id);
+}
+
+interface LogProviderTabMeta {
+  readonly id: UnifiedLogProviderId;
+  readonly name: string;
+  readonly shortName: string;
+  readonly Mark: MarkComponent;
+}
+
+function buildExpandedBody(entry: FreeKitLogEntry): string {
+  const sections: string[] = [];
+  if (entry.trace && entry.trace.length > 0) {
+    sections.push(entry.trace.join("\n"));
+  }
+  if (entry.payload) {
+    sections.push(entry.payload);
+  }
+  if (sections.length === 0) {
+    sections.push(entry.detail || entry.error || (entry.status > 0 ? `HTTP ${entry.status}` : "—"));
+  }
+  return sections.join("\n\n");
+}
+
+function resolveSortTime(entry: FreeKitLogEntry): number {
+  const parsed = Date.parse(entry.time || "");
+  return Number.isFinite(parsed) ? parsed : 0;
+}
 
 export function UnifiedLogsPage({
   initialProvider,
 }: {
   initialProvider?: string;
 }) {
-  const { t, locale } = useFreeKitI18n();
+  const { t, lang, locale } = useFreeKitI18n();
+  const copy = useMemo(() => getLogsText(lang), [lang]);
   const { pushToast } = useToast();
 
   const [, setActiveProvider] = useActiveFreeProvider(initialProvider);
-  const [tabSelection, setTabSelection] = useState<ProviderTabSelection>(() =>
-    initialProvider && isFreeMirrorProviderId(initialProvider)
-      ? (initialProvider as FreeMirrorProviderId)
-      : "all",
+  const [tabSelection, setTabSelection] = useState<UnifiedLogFilterProvider>(() =>
+    initialProvider && isUnifiedLogProviderId(initialProvider) ? initialProvider : "all",
   );
   const [paused, setPaused] = useState(false);
   const [search, setSearch] = useState("");
-  const [errorsOnly, setErrorsOnly] = useState(false);
+  const [statusFilter, setStatusFilter] = useState<UnifiedLogStatusFilter>("all");
   const [loading, setLoading] = useState(true);
   const [loadError, setLoadError] = useState("");
   const [logs, setLogs] = useState<FreeKitLogEntry[]>([]);
-  const [selectedIdx, setSelectedIdx] = useState(0);
-  const storesRef = useRef<FreeKitLogStore[]>([]);
+  const [expandedKeys, setExpandedKeys] = useState<Set<string>>(() => new Set());
+  const [copiedKey, setCopiedKey] = useState<string | null>(null);
 
-  const mergeIncoming = useCallback((incoming: readonly FreeKitLogEntry[], refreshedProviders: readonly string[] = []) => {
-    setLogs((previous) => {
-      const prev = replaceDiagnosticSnapshot(previous, [], refreshedProviders);
-      const map = new Map<string, FreeKitLogEntry>();
-      for (const item of incoming) {
-        const k = `${item.provider_id}:${item.id ?? item.seq ?? `${item.time}:${item.model}`}`;
-        map.set(k, item);
-      }
-      for (const item of prev) {
-        const k = `${item.provider_id}:${item.id ?? item.seq ?? `${item.time}:${item.model}`}`;
-        if (!map.has(k)) map.set(k, item);
-      }
-      return Array.from(map.values())
-        .sort((a, b) => Date.parse(b.time || "") - Date.parse(a.time || ""))
-        .slice(0, 400);
-    });
-  }, []);
+  const freeStoresRef = useRef<FreeKitLogStore[]>([]);
+  const ocStoreRef = useRef<OpenCodeLogStore | null>(null);
+  const pausedRef = useRef(paused);
+  pausedRef.current = paused;
+
+  const providerTabs = useMemo<readonly LogProviderTabMeta[]>(
+    () => [
+      ...FREE_MIRROR_PROVIDERS.map((meta) => ({
+        id: meta.id,
+        name: meta.name,
+        shortName: meta.shortName,
+        Mark: getProviderMark(meta.id),
+      })),
+      {
+        id: "cmdcode",
+        name: copy.cmdcodeName,
+        shortName: copy.cmdcodeShort,
+        Mark: CommandCodeMark,
+      },
+      {
+        id: "opencode",
+        name: copy.opencodeName,
+        shortName: copy.opencodeShort,
+        Mark: OpenCodeMark,
+      },
+    ],
+    [copy],
+  );
+
+  const resolveProviderMeta = useCallback(
+    (providerId: string): LogProviderTabMeta => {
+      const found = providerTabs.find((item) => item.id === providerId);
+      if (found) return found;
+      const fallback = getFreeProviderMeta(providerId);
+      return {
+        id: fallback.id,
+        name: fallback.name,
+        shortName: fallback.shortName,
+        Mark: getProviderMark(fallback.id),
+      };
+    },
+    [providerTabs],
+  );
+
+  const mergeIncoming = useCallback(
+    (
+      incoming: readonly FreeKitLogEntry[],
+      refreshedProviders: readonly string[] = [],
+      replacedIdPrefixes: readonly string[] = [],
+    ) => {
+      setLogs((previous) => {
+        let base = replaceDiagnosticSnapshot(previous, [], refreshedProviders);
+        if (replacedIdPrefixes.length > 0) {
+          base = base.filter((entry) => {
+            const idStr = String(entry.id ?? "");
+            return !replacedIdPrefixes.some((prefix) => idStr.startsWith(prefix));
+          });
+        }
+        const map = new Map<string, FreeKitLogEntry>();
+        for (const item of incoming) {
+          map.set(getLogEntryKey(item), item);
+        }
+        for (const item of base) {
+          const key = getLogEntryKey(item);
+          if (!map.has(key)) {
+            map.set(key, item);
+          }
+        }
+        return Array.from(map.values())
+          .sort((a, b) => {
+            const diff = resolveSortTime(b) - resolveSortTime(a);
+            if (diff !== 0) return diff;
+            return (b.seq ?? b.sequence ?? 0) - (a.seq ?? a.sequence ?? 0);
+          })
+          .slice(0, LOG_CAP);
+      });
+    },
+    [],
+  );
 
   const loadSnapshot = useCallback(
     async (signal?: AbortSignal, silent = false) => {
@@ -66,15 +198,28 @@ export function UnifiedLogsPage({
       setLoadError("");
       try {
         const results = await Promise.allSettled([
-          claudeApi.listLogs(40, 0),
-          listGeminiLogs({ tail: 60 }),
+          claudeApi.listLogs(120, 0),
+          listGeminiLogs({ tail: 100 }),
+          listGeminiRequests({ limit: 80, offset: 0 }),
           codebuddyApi.getLogs(signal),
           chatgptApi.getLogs(),
+          cmdcodeApi.getLogs(0, signal),
+          opencodeApi.getLogs(200),
           ...FREE_PROVIDER_IDS.map((pid) => createFreeKitApi(pid).listLogs(signal)),
         ]);
         if (signal?.aborted) return;
 
-        const [claudeRes, geminiRes, codebuddyRes, chatgptRes, ...freeResults] = results;
+        const [
+          claudeRes,
+          geminiLogsRes,
+          geminiReqRes,
+          codebuddyRes,
+          chatgptRes,
+          cmdcodeRes,
+          opencodeRes,
+          ...freeResults
+        ] = results;
+
         const anyFulfilled = results.some((r) => r.status === "fulfilled");
         if (!anyFulfilled) {
           const firstRejected = results.find(
@@ -89,61 +234,53 @@ export function UnifiedLogsPage({
         }
 
         const batch: FreeKitLogEntry[] = [];
+        const refreshedProviders: string[] = [];
+        const replacedIdPrefixes: string[] = [];
+
         if (claudeRes.status === "fulfilled") {
-          for (const row of claudeRes.value.logs ?? []) {
-            batch.push({
-              id: `cl-${row.id}`,
-              time: row.created_at,
-              provider_id: "claude",
-              protocol: row.endpoint,
-              model: row.model,
-              status: row.status_code || (row.success ? 200 : 500),
-              latency_ms: row.duration_ms,
-              hops: 1,
-              key_name: row.account,
-              error: row.error || undefined,
-              detail:
-                row.error ||
-                `Account ${row.account || "pool"} · ${row.endpoint} (${formatNumber(row.input_tokens, locale)} in / ${formatNumber(row.output_tokens, locale)} out)`,
-            });
+          refreshedProviders.push("claude");
+          batch.push(...mapClaudeLogs(claudeRes.value.logs ?? [], locale));
+        }
+
+        if (geminiLogsRes.status === "fulfilled" && geminiReqRes.status === "fulfilled") {
+          refreshedProviders.push("gemini");
+          batch.push(...mapGeminiSystemLogs(geminiLogsRes.value.items ?? []));
+          batch.push(...mapGeminiRequestLogs(geminiReqRes.value.items ?? [], locale));
+        } else {
+          if (geminiLogsRes.status === "fulfilled") {
+            replacedIdPrefixes.push("gm-sys-");
+            batch.push(...mapGeminiSystemLogs(geminiLogsRes.value.items ?? []));
+          }
+          if (geminiReqRes.status === "fulfilled") {
+            replacedIdPrefixes.push("gm-req-");
+            batch.push(...mapGeminiRequestLogs(geminiReqRes.value.items ?? [], locale));
           }
         }
-        // Gemini emits structured system logs rather than per-request rows; map each
-        // entry into the shared stream so the provider filter and search still apply.
-        if (geminiRes.status === "fulfilled") {
-          for (const row of geminiRes.value.items ?? []) {
-            batch.push({
-              id: `gm-${row.id}`,
-              time: row.time || new Date(row.ts * 1000).toISOString(),
-              provider_id: "gemini",
-              protocol: row.source || "gemini",
-              model: "",
-              status: row.level === "error" ? 500 : 200,
-              latency_ms: 0,
-              hops: 1,
-              key_name: row.source,
-              error: row.level === "error" ? row.message : undefined,
-              detail: row.message,
-            });
-          }
-        }
+
         if (codebuddyRes.status === "fulfilled") {
+          refreshedProviders.push("codebuddy");
           batch.push(...mapDiagnosticLogs("codebuddy", codebuddyRes.value.logs ?? []));
         }
         if (chatgptRes.status === "fulfilled") {
+          refreshedProviders.push("chatgpt");
           batch.push(...mapDiagnosticLogs("chatgpt", chatgptRes.value.logs ?? []));
         }
+        if (cmdcodeRes.status === "fulfilled") {
+          refreshedProviders.push("cmdcode");
+          batch.push(...mapCmdCodeLogs(cmdcodeRes.value.entries ?? []));
+        }
+        if (opencodeRes.status === "fulfilled") {
+          batch.push(...mapOpenCodeLogs(opencodeRes.value.events ?? []));
+        }
+
         FREE_PROVIDER_IDS.forEach((_pid, idx) => {
           const r = freeResults[idx];
           if (r && r.status === "fulfilled") {
             batch.push(...r.value);
           }
         });
-        const refreshedProviders = [
-          ...(codebuddyRes.status === "fulfilled" ? ["codebuddy"] : []),
-          ...(chatgptRes.status === "fulfilled" ? ["chatgpt"] : []),
-        ];
-        mergeIncoming(batch, refreshedProviders);
+
+        mergeIncoming(batch, refreshedProviders, replacedIdPrefixes);
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
         const msg = err instanceof Error ? err.message : t("status.error");
@@ -164,7 +301,7 @@ export function UnifiedLogsPage({
 
   useEffect(() => {
     const stores = FREE_PROVIDER_IDS.map((pid) => new FreeKitLogStore(pid, 200));
-    storesRef.current = stores;
+    freeStoresRef.current = stores;
     const unsubs = stores.map((store) =>
       store.subscribe(() => {
         const snap = store.snapshot();
@@ -174,13 +311,28 @@ export function UnifiedLogsPage({
       }),
     );
     for (const s of stores) {
-      s.setPaused(paused);
+      s.setPaused(pausedRef.current);
       s.connect();
     }
+
+    const ocStore = new OpenCodeLogStore({ maxEvents: 200 });
+    ocStoreRef.current = ocStore;
+    const ocUnsub = ocStore.subscribe(() => {
+      const snap = ocStore.getSnapshot();
+      if (snap.events.length > 0) {
+        mergeIncoming(mapOpenCodeLogs(snap.events));
+      }
+    });
+    ocStore.setPaused(pausedRef.current);
+    ocStore.ensureConnected();
+
     return () => {
       for (const unsub of unsubs) unsub();
       for (const s of stores) s.disconnect();
-      storesRef.current = [];
+      freeStoresRef.current = [];
+      ocUnsub();
+      ocStore.disconnect();
+      ocStoreRef.current = null;
     };
   }, [mergeIncoming]);
 
@@ -193,257 +345,427 @@ export function UnifiedLogsPage({
   }, [loadSnapshot, paused]);
 
   useEffect(() => {
-    for (const s of storesRef.current) {
+    for (const s of freeStoresRef.current) {
       s.setPaused(paused);
     }
+    ocStoreRef.current?.setPaused(paused);
   }, [paused]);
+
+  const countsByProvider = useMemo(() => {
+    const counts: Record<string, number> = { all: logs.length };
+    for (const entry of logs) {
+      counts[entry.provider_id] = (counts[entry.provider_id] ?? 0) + 1;
+    }
+    return counts;
+  }, [logs]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return logs.filter((entry) => {
       if (tabSelection !== "all" && entry.provider_id !== tabSelection) return false;
-      if (errorsOnly && (entry.level ? !["warn", "warning", "error"].includes(entry.level) : entry.status >= 200 && entry.status < 400 && !entry.error)) return false;
+      if (!matchesLogStatusFilter(entry, statusFilter)) return false;
       if (!q) return true;
       return (
         (entry.model || "").toLowerCase().includes(q) ||
         (entry.key_name || "").toLowerCase().includes(q) ||
+        (entry.quota_group || "").toLowerCase().includes(q) ||
         (entry.protocol || "").toLowerCase().includes(q) ||
         (entry.error || "").toLowerCase().includes(q) ||
         (entry.detail || "").toLowerCase().includes(q) ||
+        (entry.payload || "").toLowerCase().includes(q) ||
+        normalizeLogLevel(entry.level).includes(q) ||
         String(entry.status).includes(q)
       );
     });
-  }, [errorsOnly, logs, search, tabSelection]);
+  }, [logs, search, statusFilter, tabSelection]);
 
-  const selectedEntry = filtered[selectedIdx] ?? filtered[0] ?? null;
-
-  const handleTabChange = (next: ProviderTabSelection) => {
+  const handleTabChange = (next: UnifiedLogFilterProvider) => {
     setTabSelection(next);
-    setSelectedIdx(0);
-    if (next !== "all") setActiveProvider(next);
+    if (next !== "all" && isFreeMirrorProviderId(next)) {
+      setActiveProvider(next as FreeMirrorProviderId);
+    }
   };
 
   const handleClear = () => {
-    for (const s of storesRef.current) s.clear();
+    for (const s of freeStoresRef.current) s.clear();
+    ocStoreRef.current?.clear();
     setLogs([]);
-    setSelectedIdx(0);
+    setExpandedKeys(new Set());
+  };
+
+  const toggleRow = (rowKey: string) => {
+    setExpandedKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(rowKey)) next.delete(rowKey);
+      else next.add(rowKey);
+      return next;
+    });
+  };
+
+  const handleCopyPayload = async (rowKey: string, text: string) => {
+    const ok = await copyText(text);
+    if (ok) {
+      setCopiedKey(rowKey);
+      window.setTimeout(() => {
+        setCopiedKey((curr) => (curr === rowKey ? null : curr));
+      }, 1500);
+    } else {
+      pushToast(t("common.copyFailed"), "bad");
+    }
   };
 
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2.5">
-      <ProviderTabBar
-        value={tabSelection}
-        onChange={handleTabChange}
-        includeAll
-        trailing={
-          <>
-            <button
-              type="button"
-              onClick={() => setPaused((p) => !p)}
-              aria-pressed={paused}
-              className={`inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border px-2.5 text-xs font-medium transition-colors ${
-                paused
-                  ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-                  : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+      <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-lg)] border border-[var(--border-2)] bg-[var(--surface)] p-1.5">
+        <div
+          role="tablist"
+          aria-label={t("common.provider")}
+          className="seg-track flex min-w-0 flex-1 items-center gap-1 overflow-x-auto rounded-[var(--r-md)] p-1"
+        >
+          <button
+            type="button"
+            role="tab"
+            aria-selected={tabSelection === "all"}
+            onClick={() => handleTabChange("all")}
+            className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] px-2.5 text-xs whitespace-nowrap transition-colors ${
+              tabSelection === "all" ? "seg-tab-active font-semibold" : "seg-tab"
+            }`}
+          >
+            <span>{t("freekit.common.allProviders")}</span>
+            <span
+              className={`font-mono text-[11px] tabular-nums ${
+                tabSelection === "all" ? "text-[var(--text-2)]" : "text-[var(--text-3)]"
               }`}
             >
-              {paused ? (
-                <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
-              ) : (
-                <Pause className="h-3.5 w-3.5" strokeWidth={1.75} />
-              )}
-              <span>{paused ? t("freekit.logs.resume") : t("freekit.logs.pause")}</span>
-            </button>
+              {formatNumber(countsByProvider.all ?? 0, locale)}
+            </span>
+          </button>
 
-            <button
-              type="button"
-              disabled={loading}
-              onClick={() => void loadSnapshot()}
-              aria-label={t("common.refresh")}
-              title={t("common.refresh")}
-              className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
-            >
-              <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
-            </button>
+          {providerTabs.map((meta) => {
+            const Mark = meta.Mark;
+            const active = tabSelection === meta.id;
+            const count = countsByProvider[meta.id] ?? 0;
+            return (
+              <button
+                key={meta.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                title={meta.name}
+                onClick={() => handleTabChange(meta.id)}
+                className={`inline-flex h-7 shrink-0 items-center gap-1.5 rounded-[var(--r-md)] px-2.5 text-xs whitespace-nowrap transition-colors ${
+                  active ? "seg-tab-active font-semibold" : "seg-tab"
+                }`}
+              >
+                <Mark className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
+                <span>{meta.shortName}</span>
+                {count > 0 && (
+                  <span
+                    className={`font-mono text-[11px] tabular-nums ${
+                      active ? "text-[var(--text-2)]" : "text-[var(--text-3)]"
+                    }`}
+                  >
+                    {formatNumber(count, locale)}
+                  </span>
+                )}
+              </button>
+            );
+          })}
+        </div>
 
-            <button
-              type="button"
-              disabled={logs.length === 0}
-              onClick={handleClear}
-              title={t("freekit.logs.clear")}
-              aria-label={t("freekit.logs.clear")}
-              className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] px-2 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
-            >
-              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span className="hidden sm:inline">{t("freekit.logs.clear")}</span>
-            </button>
-          </>
-        }
-      />
+        <div className="flex shrink-0 flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setPaused((p) => !p)}
+            aria-pressed={paused}
+            className={`inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium ${
+              paused ? "btn-soft-blue" : "btn-secondary"
+            }`}
+          >
+            {paused ? (
+              <Play className="h-3.5 w-3.5" strokeWidth={1.5} />
+            ) : (
+              <Pause className="h-3.5 w-3.5" strokeWidth={1.5} />
+            )}
+            <span>{paused ? t("freekit.logs.resume") : t("freekit.logs.pause")}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={loading}
+            onClick={() => void loadSnapshot()}
+            aria-label={t("common.refresh")}
+            title={t("common.refresh")}
+            className="btn-secondary inline-flex h-7 w-7 items-center justify-center disabled:opacity-50"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.5} />
+          </button>
+
+          <button
+            type="button"
+            disabled={logs.length === 0}
+            onClick={handleClear}
+            title={t("freekit.logs.clear")}
+            aria-label={t("freekit.logs.clear")}
+            className="btn-danger inline-flex h-7 items-center gap-1 px-2 text-xs font-medium disabled:opacity-50"
+          >
+            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+            <span className="hidden sm:inline">{t("freekit.logs.clear")}</span>
+          </button>
+        </div>
+      </div>
 
       {loadError && (
         <div
           role="alert"
-          className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]"
+          className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]"
         >
           <span className="inline-flex items-center gap-2 min-w-0">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
             <span className="truncate">{loadError}</span>
           </span>
           <button
             type="button"
             onClick={() => void loadSnapshot()}
-            className="inline-flex h-7 shrink-0 items-center rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex h-7 shrink-0 items-center px-2 text-xs font-medium"
           >
             {t("freekit.common.retry")}
           </button>
         </div>
       )}
 
-      <div
-        className={`flex-1 min-h-0 overflow-y-auto xl:overflow-hidden ${
-          selectedEntry
-            ? "grid grid-cols-1 xl:grid-cols-[minmax(0,1.45fr)_minmax(320px,0.95fr)] gap-3"
-            : "flex flex-col"
-        }`}
-      >
-        <section className="panel-surface flex-1 flex min-h-[300px] flex-col overflow-hidden">
-          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
-            <div className="flex items-baseline gap-2">
-              <h2 className="text-sm font-semibold text-[var(--text-1)]">
-                {t("freekit.logs.streamTitle")}
-              </h2>
-              <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
-                ({formatNumber(filtered.length, locale)})
-              </span>
-            </div>
-
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                aria-pressed={errorsOnly}
-                onClick={() => {
-                  setErrorsOnly((v) => !v);
-                  setSelectedIdx(0);
-                }}
-                className={`h-7 rounded-[var(--r-md)] border px-2 text-xs font-medium transition-colors ${
-                  errorsOnly
-                    ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-                    : "border-[var(--border-1)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
-                }`}
-              >
-                4xx / 5xx
-              </button>
-
-              <div className="relative w-44 sm:w-52">
-                <Search
-                  className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-3)]"
-                  strokeWidth={1.75}
-                />
-                <input
-                  type="text"
-                  value={search}
-                  onChange={(e) => {
-                    setSearch(e.target.value);
-                    setSelectedIdx(0);
-                  }}
-                  placeholder={t("common.search")}
-                  aria-label={t("common.search")}
-                  className="h-7 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] pl-8 pr-2 text-xs text-[var(--text-1)]"
-                />
-              </div>
-            </div>
+      <section className="panel-surface flex-1 min-h-0 flex flex-col overflow-hidden">
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
+          <div className="flex flex-wrap items-baseline gap-2">
+            <h2 className="text-sm font-semibold text-[var(--text-1)]">
+              {t("freekit.logs.streamTitle")}
+            </h2>
+            <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
+              ({formatNumber(filtered.length, locale)})
+            </span>
+            <span className="hidden lg:inline text-[11px] text-[var(--text-3)]">
+              · {copy.clickToExpand}
+            </span>
           </div>
 
-          <div className="flex-1 min-h-0 overflow-auto divide-y divide-[var(--border-1)]">
-            {filtered.length === 0 ? (
-              <div className="p-8 text-center text-xs text-[var(--text-3)]">
-                {loading ? t("common.loading") : t("freekit.logs.detailEmpty")}
-              </div>
-            ) : (
-              filtered.map((entry, idx) => {
-                const hops = entry.hops ?? 1;
-                const badgeTone = entry.level
-                  ? entry.level === "error" ? "bad" : ["warn", "warning"].includes(entry.level) ? "warn" : "neutral"
-                  : entry.status < 200 || entry.status >= 400
-                    ? "bad"
-                    : hops > 1
-                      ? "warn"
-                      : "ok";
-                const meta = getFreeProviderMeta(entry.provider_id);
-                const Mark = getProviderMark(meta.id as FreeMirrorProviderId);
-                const selected = selectedEntry === entry;
-                return (
+          <div className="flex flex-wrap items-center gap-1.5">
+            <div className="seg-track inline-flex h-7 items-center rounded-[var(--r-md)] p-0.5">
+              {(
+                [
+                  { id: "all", label: copy.filterAll },
+                  { id: "2xx", label: copy.filterOk },
+                  { id: "errors", label: copy.filterErrors },
+                ] as const
+              ).map((opt) => (
+                <button
+                  key={opt.id}
+                  type="button"
+                  aria-pressed={statusFilter === opt.id}
+                  onClick={() => setStatusFilter(opt.id)}
+                  className={`inline-flex h-6 items-center rounded-[var(--r-sm)] px-2 text-[11px] transition-colors ${
+                    statusFilter === opt.id ? "seg-tab-active font-semibold" : "seg-tab"
+                  }`}
+                >
+                  {opt.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="relative w-44 sm:w-56">
+              <Search
+                className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-3)]"
+                strokeWidth={1.5}
+              />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder={t("common.search")}
+                aria-label={t("common.search")}
+                className="h-7 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-8 pr-7 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              />
+              {search && (
+                <button
+                  type="button"
+                  onClick={() => setSearch("")}
+                  aria-label={t("common.clear")}
+                  className="absolute right-2 top-1/2 -translate-y-1/2 text-[var(--text-3)] hover:text-[var(--text-1)]"
+                >
+                  <X className="h-3 w-3" strokeWidth={1.5} />
+                </button>
+              )}
+            </div>
+          </div>
+        </div>
+
+        <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-[var(--border-1)]">
+          {filtered.length === 0 ? (
+            <div className="p-8 text-center text-xs text-[var(--text-3)]">
+              {loading ? t("common.loading") : t("freekit.logs.detailEmpty")}
+            </div>
+          ) : (
+            filtered.map((entry, idx) => {
+              const rowKey = getLogEntryKey(entry, idx);
+              const isExpanded = expandedKeys.has(rowKey);
+              const hops = entry.hops ?? 1;
+              const badgeTone = getLogEntryBadgeTone(entry);
+              const normalizedLevel = normalizeLogLevel(entry.level);
+              const statusText = normalizedLevel
+                ? normalizedLevel.toUpperCase()
+                : entry.status > 0
+                  ? String(entry.status)
+                  : "—";
+              const meta = resolveProviderMeta(entry.provider_id);
+              const Mark = meta.Mark;
+              const modelOrComponent = entry.model || entry.protocol || entry.key_name || "—";
+              const summaryText = formatLogSummary(entry, 180);
+              const expandedBody = isExpanded ? buildExpandedBody(entry) : "";
+
+              return (
+                <div key={rowKey} className={isExpanded ? "bg-[var(--surface-2)]/40" : ""}>
                   <button
-                    key={`${entry.provider_id}-${entry.id ?? idx}`}
                     type="button"
-                    onClick={() => setSelectedIdx(idx)}
-                    className={`w-full min-w-[460px] grid grid-cols-[64px_minmax(96px,auto)_minmax(88px,auto)_minmax(0,1fr)_68px] items-center gap-3 px-3.5 py-2 text-left text-xs transition-colors ${
-                      selected ? "bg-[var(--accent-soft)]" : "hover:bg-[var(--surface-2)]"
+                    aria-expanded={isExpanded}
+                    onClick={() => toggleRow(rowKey)}
+                    className={`w-full flex items-center gap-2.5 px-3.5 py-2 text-left text-xs transition-colors ${
+                      isExpanded ? "bg-[var(--accent-soft)]/50" : "hover:bg-[var(--surface-2)]"
                     }`}
                   >
-                    <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums whitespace-nowrap">
-                      {formatTimeOnly(entry.time, locale)}
+                    <span
+                      title={formatDateTime(entry.time, locale)}
+                      className="w-16 shrink-0 font-mono text-[11px] text-[var(--text-3)] tabular-nums whitespace-nowrap"
+                    >
+                      {formatLogTime(entry.time, locale)}
                     </span>
-                    <span className="whitespace-nowrap">
-                      <Badge tone={badgeTone} className="tabular-nums">
-                        {entry.level?.toUpperCase() || entry.status}
-                        {hops > 1 ? ` · ${t("freekit.logs.hops", hops)}` : ""}
-                      </Badge>
-                    </span>
-                    <span className="inline-flex items-center gap-1.5 text-[var(--text-2)] truncate">
-                      <Mark className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+
+                    <span className="w-[104px] shrink-0 inline-flex items-center gap-1.5 text-[var(--text-2)] truncate">
+                      <Mark className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
                       <span className="truncate">{meta.shortName}</span>
                     </span>
-                    <span className="font-mono text-xs text-[var(--text-1)] truncate">
-                      {entry.model || "—"}
+
+                    <span className="shrink-0">
+                      <StatusTag tone={badgeTone}>
+                        {statusText}
+                        {hops > 1 ? ` · ${t("freekit.logs.hops", hops)}` : ""}
+                      </StatusTag>
                     </span>
-                    <span className="text-right font-mono text-xs text-[var(--text-2)] tabular-nums whitespace-nowrap">
+
+                    <span
+                      title={modelOrComponent}
+                      className="max-w-[170px] shrink-0 font-mono text-[11px] text-[var(--text-1)] truncate"
+                    >
+                      {modelOrComponent}
+                    </span>
+
+                    <span className="min-w-0 flex-1 truncate font-mono text-[11px] text-[var(--text-2)]">
+                      {summaryText}
+                    </span>
+
+                    <span className="w-14 shrink-0 text-right font-mono text-[11px] text-[var(--text-3)] tabular-nums whitespace-nowrap">
                       {formatDurationMs(entry.latency_ms)}
                     </span>
+
+                    {isExpanded ? (
+                      <ChevronDown className="h-3.5 w-3.5 shrink-0 text-[var(--text-2)]" strokeWidth={1.5} />
+                    ) : (
+                      <ChevronRight className="h-3.5 w-3.5 shrink-0 text-[var(--text-3)]" strokeWidth={1.5} />
+                    )}
                   </button>
-                );
-              })
-            )}
-          </div>
-        </section>
 
-        {selectedEntry && (
-          <section className="panel-surface min-h-[240px] xl:min-h-0 flex flex-col overflow-hidden">
-            <div className="shrink-0 flex items-center justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
-              <h2 className="text-sm font-semibold text-[var(--text-1)]">
-                {t("freekit.logs.detailTitle")}
-              </h2>
-              <Badge tone="neutral">
-                {t("freekit.logs.providerBadge", getFreeProviderMeta(selectedEntry.provider_id).shortName)}
-              </Badge>
-            </div>
+                  {isExpanded && (
+                    <div className="border-t border-[var(--border-1)] bg-[var(--surface-2)]/65 px-3.5 py-3 space-y-2.5">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--text-2)]">
+                          <span>
+                            <span className="text-[var(--text-3)]">{copy.metaTime}: </span>
+                            <span className="font-mono text-[var(--text-1)] tabular-nums">
+                              {formatDateTime(entry.time, locale)}
+                            </span>
+                          </span>
+                          <span>
+                            <span className="text-[var(--text-3)]">{copy.metaProvider}: </span>
+                            <span className="font-medium text-[var(--text-1)]">{meta.name}</span>
+                          </span>
+                          {entry.protocol && (
+                            <span>
+                              <span className="text-[var(--text-3)]">{copy.metaProtocol}: </span>
+                              <span className="font-mono text-[var(--text-1)]">{entry.protocol}</span>
+                            </span>
+                          )}
+                          {entry.model && (
+                            <span>
+                              <span className="text-[var(--text-3)]">{copy.metaModel}: </span>
+                              <span className="font-mono text-[var(--text-1)]">{entry.model}</span>
+                            </span>
+                          )}
+                          {entry.key_name && (
+                            <span>
+                              <span className="text-[var(--text-3)]">{copy.metaAccount}: </span>
+                              <span className="font-mono text-[var(--text-1)]">{entry.key_name}</span>
+                            </span>
+                          )}
+                          {entry.quota_group && (
+                            <span>
+                              <span className="text-[var(--text-3)]">{copy.metaProxy}: </span>
+                              <span className="font-mono text-[var(--text-1)]">{entry.quota_group}</span>
+                            </span>
+                          )}
+                          {entry.status > 0 && (
+                            <span>
+                              <span className="text-[var(--text-3)]">{copy.metaStatus}: </span>
+                              <span className="font-mono text-[var(--text-1)] tabular-nums">
+                                HTTP {entry.status}
+                              </span>
+                            </span>
+                          )}
+                          {entry.latency_ms > 0 && (
+                            <span>
+                              <span className="text-[var(--text-3)]">{copy.metaLatency}: </span>
+                              <span className="font-mono text-[var(--text-1)] tabular-nums">
+                                {formatDurationMs(entry.latency_ms)}
+                              </span>
+                            </span>
+                          )}
+                        </div>
+                      </div>
 
-            <div className="flex-1 min-h-0 p-3.5 space-y-3 overflow-y-auto">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-mono text-xs font-medium text-[var(--text-1)] break-all">
-                  {selectedEntry.model || "—"}
+                      {entry.error && (
+                        <div className="rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]">
+                          <div className="font-semibold mb-0.5">{copy.errorLabel}</div>
+                          <div className="font-mono whitespace-pre-wrap break-words">{entry.error}</div>
+                        </div>
+                      )}
+
+                      <div className="rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] overflow-hidden">
+                        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-1)] bg-[var(--surface-2)] px-3 py-1.5">
+                          <span className="text-[11px] font-medium text-[var(--text-2)]">
+                            {entry.trace && entry.trace.length > 0 ? copy.traceLabel : copy.payloadLabel}
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => void handleCopyPayload(rowKey, expandedBody)}
+                            className="inline-flex h-6 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-[11px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                          >
+                            {copiedKey === rowKey ? (
+                              <Check className="h-3 w-3 text-[var(--ok)]" strokeWidth={1.5} />
+                            ) : (
+                              <Copy className="h-3 w-3" strokeWidth={1.5} />
+                            )}
+                            <span>{copiedKey === rowKey ? copy.copiedPayload : copy.copyPayload}</span>
+                          </button>
+                        </div>
+                        <pre className="m-0 max-h-60 overflow-auto p-3 font-mono text-xs leading-relaxed text-[var(--text-1)] whitespace-pre-wrap break-words">
+                          {expandedBody}
+                        </pre>
+                      </div>
+                    </div>
+                  )}
                 </div>
-                {selectedEntry.protocol && (
-                  <Badge tone="neutral">{selectedEntry.protocol}</Badge>
-                )}
-              </div>
-
-              {(selectedEntry.key_name || selectedEntry.quota_group) && (
-                <div className="font-mono text-[11px] text-[var(--text-3)]">
-                  {[selectedEntry.key_name, selectedEntry.quota_group].filter(Boolean).join(" · ")}
-                </div>
-              )}
-
-              <pre className="rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-3 font-mono text-xs leading-relaxed text-[var(--text-2)] whitespace-pre-wrap break-words">
-                {selectedEntry.trace && selectedEntry.trace.length > 0
-                  ? selectedEntry.trace.join("\n")
-                  : selectedEntry.detail || selectedEntry.error || `HTTP ${selectedEntry.status}`}
-              </pre>
-            </div>
-          </section>
-        )}
-      </div>
+              );
+            })
+          )}
+        </div>
+      </section>
     </div>
   );
 }

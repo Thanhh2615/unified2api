@@ -431,7 +431,7 @@ export function ChatGPTAccountsPage() {
             type="button"
             disabled={refreshingAll}
             onClick={() => void handleRefreshAll()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshingAll ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{t("chatgpt.accounts.refreshAll")}</span>
@@ -439,7 +439,7 @@ export function ChatGPTAccountsPage() {
           <button
             type="button"
             onClick={() => setSourcesOpen(true)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
           >
             <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{t("chatgpt.sources.manageBtn", sources.length)}</span>
@@ -447,7 +447,7 @@ export function ChatGPTAccountsPage() {
           <button
             type="button"
             onClick={() => setImportOpen(true)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
           >
             <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{t("chatgpt.accounts.addManual")}</span>
@@ -472,11 +472,11 @@ export function ChatGPTAccountsPage() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={t("chatgpt.accounts.searchPlaceholder")}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-8 pr-3 text-xs text-[var(--text-1)] focus:border-[var(--accent)] focus:outline-none"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-8 pr-3 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
             />
           </div>
 
-          <div className="inline-flex items-center rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-0.5">
+          <div className="seg-track inline-flex items-center gap-0.5 p-0.5">
             {(
               [
                 { id: "all", label: t("chatgpt.accounts.filterAll") },
@@ -489,10 +489,10 @@ export function ChatGPTAccountsPage() {
                 key={item.id}
                 type="button"
                 onClick={() => setStatusFilter(item.id)}
-                className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`seg-tab px-2.5 py-1 text-xs transition-colors ${
                   statusFilter === item.id
-                    ? "bg-[var(--surface)] text-[var(--text-1)] shadow-[var(--shadow-sm)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                    ? "seg-tab-active font-semibold"
+                    : "font-medium"
                 }`}
               >
                 {item.label}
@@ -501,14 +501,14 @@ export function ChatGPTAccountsPage() {
           </div>
 
           {availablePlans.length > 0 && (
-            <div className="inline-flex items-center rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-0.5">
+            <div className="seg-track inline-flex items-center gap-0.5 p-0.5">
               <button
                 type="button"
                 onClick={() => setPlanFilter("all")}
-                className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`seg-tab px-2.5 py-1 text-xs transition-colors ${
                   planFilter === "all"
-                    ? "bg-[var(--surface)] text-[var(--text-1)] shadow-[var(--shadow-sm)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                    ? "seg-tab-active font-semibold"
+                    : "font-medium"
                 }`}
               >
                 {t("chatgpt.accounts.filterAll")}
@@ -518,10 +518,10 @@ export function ChatGPTAccountsPage() {
                   key={plan}
                   type="button"
                   onClick={() => setPlanFilter(plan)}
-                  className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                  className={`seg-tab px-2.5 py-1 text-xs transition-colors ${
                     planFilter === plan
-                      ? "bg-[var(--surface)] text-[var(--text-1)] shadow-[var(--shadow-sm)]"
-                      : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                      ? "seg-tab-active font-semibold"
+                      : "font-medium"
                   }`}
                 >
                   {formatChatGPTPlanLabel(plan)}
@@ -550,7 +550,7 @@ export function ChatGPTAccountsPage() {
                 <button
                   type="button"
                   onClick={() => setOauthOpen(true)}
-                  className="btn-primary mt-4 px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
+                  className="btn-primary mt-4 inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
                 >
                   <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>{t("chatgpt.accounts.oauthTitle")}</span>
@@ -656,7 +656,7 @@ export function ChatGPTAccountsPage() {
                       type="button"
                       disabled={isBusy}
                       onClick={() => void handleToggleEnabled(selectedAccount)}
-                      className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                      className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium disabled:opacity-50"
                     >
                       <Power className="h-3.5 w-3.5" strokeWidth={1.75} />
                       <span>
@@ -675,7 +675,7 @@ export function ChatGPTAccountsPage() {
                           type="text"
                           value={draftName}
                           onChange={(e) => setDraftName(e.target.value)}
-                          className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)] focus:border-[var(--accent)] focus:outline-none"
+                          className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                         />
                       </label>
 
@@ -690,12 +690,12 @@ export function ChatGPTAccountsPage() {
                               setSelectedPoolProxyId(e.target.value);
                               if (!e.target.value) setDraftProxy("");
                             }}
-                            className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
+                            className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                           >
                             <option value="">{t("chatgpt.accounts.proxySharedHint")}</option>
                             {sharedProxies.map((px) => (
                               <option key={px.id} value={px.id}>
-                                {px.name} ({px.type})
+                                {px.name} ({formatProxyDisplay(px.masked_url ?? px.url)})
                               </option>
                             ))}
                           </select>
@@ -706,7 +706,7 @@ export function ChatGPTAccountsPage() {
                           disabled={Boolean(selectedPoolProxyId)}
                           onChange={(e) => setDraftProxy(e.target.value)}
                           placeholder={t("chatgpt.accounts.proxyPoolDefault")}
-                          className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)] focus:border-[var(--accent)] focus:outline-none"
+                          className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
                         />
                       </div>
 
@@ -717,7 +717,7 @@ export function ChatGPTAccountsPage() {
                         <button
                           type="button"
                           onClick={() => setRevealPromptOpen(true)}
-                          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-[11px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                          className="btn-secondary inline-flex h-6 shrink-0 items-center gap-1 px-2 text-[11px] font-medium"
                         >
                           <Eye className="h-3 w-3" strokeWidth={1.75} />
                           <span>{t("chatgpt.accounts.revealSecret")}</span>
@@ -777,9 +777,9 @@ export function ChatGPTAccountsPage() {
                         type="button"
                         disabled={isBusy}
                         onClick={() => void handleTest(selectedAccount)}
-                        className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                        className="btn-soft-blue inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
                       >
-                        <Activity className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        <Activity className="h-3.5 w-3.5" strokeWidth={1.5} />
                         <span>{t("chatgpt.accounts.test")}</span>
                       </button>
                       {selectedAccount.has_refresh_token && (
@@ -787,9 +787,9 @@ export function ChatGPTAccountsPage() {
                           type="button"
                           disabled={isBusy}
                           onClick={() => void handleRefresh(selectedAccount)}
-                          className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                          className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
                         >
-                          <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                          <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? "animate-spin" : ""}`} strokeWidth={1.5} />
                           <span>{t("chatgpt.accounts.refresh")}</span>
                         </button>
                       )}
@@ -799,9 +799,9 @@ export function ChatGPTAccountsPage() {
                       type="button"
                       disabled={isBusy}
                       onClick={() => setDeleteAccountTarget(selectedAccount)}
-                      className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-2.5 text-xs font-medium text-[var(--bad)] hover:opacity-90 disabled:opacity-50"
+                      className="btn-danger inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                       <span>{t("chatgpt.accounts.delete")}</span>
                     </button>
                   </div>
@@ -825,13 +825,13 @@ export function ChatGPTAccountsPage() {
               value={oauthEmail}
               onChange={(e) => setOauthEmail(e.target.value)}
               placeholder={t("chatgpt.accounts.oauthEmailPlaceholder")}
-              className="h-9 min-w-[220px] flex-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs text-[var(--text-1)]"
+              className="h-8 min-w-[220px] flex-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-3 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
             />
             <button
               type="button"
               disabled={oauthBusy}
               onClick={() => void handleStartOAuth()}
-              className="btn-primary h-9 px-3.5 text-xs font-medium disabled:opacity-50"
+              className="btn-primary h-8 px-3.5 text-xs font-medium disabled:opacity-50"
             >
               {t("chatgpt.accounts.oauthStart")}
             </button>
@@ -862,7 +862,7 @@ export function ChatGPTAccountsPage() {
                 value={oauthCallback}
                 onChange={(e) => setOauthCallback(e.target.value)}
                 placeholder={t("chatgpt.accounts.oauthCallbackPlaceholder")}
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2.5 font-mono text-xs text-[var(--text-1)]"
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
               />
               <button
                 type="button"
@@ -888,13 +888,13 @@ export function ChatGPTAccountsPage() {
             value={importPayload}
             onChange={(e) => setImportPayload(e.target.value)}
             placeholder={t("chatgpt.accounts.importPlaceholder")}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2.5 font-mono text-xs text-[var(--text-1)]"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
           />
           <div className="flex justify-end gap-2">
             <button
               type="button"
               onClick={() => setImportOpen(false)}
-              className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)]"
+              className="btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium"
             >
               {t("common.cancel")}
             </button>
@@ -921,7 +921,7 @@ export function ChatGPTAccountsPage() {
               <select
                 value={sourceKind}
                 onChange={(e) => setSourceKind(e.target.value === "sub2api" ? "sub2api" : "cpa")}
-                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
+                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               >
                 <option value="cpa">CPA</option>
                 <option value="sub2api">Sub2API</option>
@@ -931,14 +931,14 @@ export function ChatGPTAccountsPage() {
                 value={sourceName}
                 onChange={(e) => setSourceName(e.target.value)}
                 placeholder={t("chatgpt.sources.name")}
-                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
+                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
               />
               <input
                 type="url"
                 value={sourceBaseURL}
                 onChange={(e) => setSourceBaseURL(e.target.value)}
                 placeholder={t("chatgpt.sources.baseUrl")}
-                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
               />
             </div>
 
@@ -948,7 +948,7 @@ export function ChatGPTAccountsPage() {
                 value={sourceSecret}
                 onChange={(e) => setSourceSecret(e.target.value)}
                 placeholder={sourceKind === "cpa" ? t("chatgpt.sources.secretKey") : t("chatgpt.sources.apiKey")}
-                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
               />
               {sourceKind === "sub2api" && (
                 <>
@@ -957,21 +957,21 @@ export function ChatGPTAccountsPage() {
                     value={sourceEmail}
                     onChange={(e) => setSourceEmail(e.target.value)}
                     placeholder={t("chatgpt.sources.email")}
-                    className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
+                    className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
                   />
                   <input
                     type="password"
                     value={sourcePassword}
                     onChange={(e) => setSourcePassword(e.target.value)}
                     placeholder={t("chatgpt.sources.password")}
-                    className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
+                    className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
                   />
                   <input
                     type="text"
                     value={sourceGroupID}
                     onChange={(e) => setSourceGroupID(e.target.value)}
                     placeholder={t("chatgpt.sources.groupId")}
-                    className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                    className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
                   />
                 </>
               )}
@@ -1009,7 +1009,7 @@ export function ChatGPTAccountsPage() {
                       type="button"
                       disabled={syncingSourceId === src.id}
                       onClick={() => void handleSyncSource(src.id)}
-                      className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                      className="btn-secondary inline-flex h-7 items-center gap-1 px-2.5 text-xs font-medium disabled:opacity-50"
                     >
                       <RefreshCw
                         className={`h-3 w-3 ${syncingSourceId === src.id ? "animate-spin" : ""}`}
@@ -1020,7 +1020,7 @@ export function ChatGPTAccountsPage() {
                     <button
                       type="button"
                       onClick={() => setDeleteSourceTarget(src)}
-                      className="inline-flex h-7 items-center rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-2 text-[var(--bad)] hover:opacity-90"
+                      className="btn-danger inline-flex h-7 items-center px-2"
                       aria-label={t("chatgpt.accounts.delete")}
                     >
                       <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />

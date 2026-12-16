@@ -284,6 +284,29 @@ export const hubPoolApi = {
     };
   },
 
+  revealProxies: async (password: string, ids: readonly string[]): Promise<Array<{ id: string; url: string }>> => {
+    const raw = await apiRequest<unknown>("/api/hub/pool/proxies/reveal", {
+      method: "POST",
+      body: JSON.stringify({ password, ids: Array.from(ids) }),
+    });
+    const list =
+      raw !== null && typeof raw === "object" && "proxies" in raw && Array.isArray(raw.proxies)
+        ? raw.proxies
+        : [];
+    const out: Array<{ id: string; url: string }> = [];
+    for (const item of list) {
+      if (item === null || typeof item !== "object" || !("id" in item) || !("url" in item)) {
+        throw new Error("Unexpected proxy reveal response");
+      }
+      if (typeof item.id !== "string" || typeof item.url !== "string") {
+        throw new Error("Unexpected proxy reveal response");
+      }
+      out.push({ id: item.id, url: item.url });
+    }
+    if (out.length === 0) throw new Error("No proxies were revealed");
+    return out;
+  },
+
   getCooldowns: async (signal?: AbortSignal): Promise<SharedCooldownEntry[]> => {
     const raw = await apiRequest<unknown>("/api/hub/pool/cooldowns", { signal });
     return normalizeCooldownList(raw);
@@ -311,6 +334,32 @@ export const hubPoolApi = {
       body: JSON.stringify(patch),
     });
     return normalizeResilienceConfig(raw);
+  },
+
+  syncProxiesFromOpenCode: async (): Promise<{ proxies: SharedProxyProfile[]; imported: number; skipped: number }> => {
+    const raw = await apiRequest<unknown>("/api/hub/pool/proxies/sync/from-opencode", {
+      method: "POST",
+      body: "{}",
+    });
+    const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    return {
+      proxies: normalizeProxyList(raw),
+      imported: typeof rec.imported === "number" ? rec.imported : 0,
+      skipped: typeof rec.skipped === "number" ? rec.skipped : 0,
+    };
+  },
+
+  syncProxiesToOpenCode: async (): Promise<{ proxies: SharedProxyProfile[]; synced: number; skipped: number }> => {
+    const raw = await apiRequest<unknown>("/api/hub/pool/proxies/sync/to-opencode", {
+      method: "POST",
+      body: "{}",
+    });
+    const rec = raw && typeof raw === "object" ? (raw as Record<string, unknown>) : {};
+    return {
+      proxies: normalizeProxyList(raw),
+      synced: typeof rec.synced === "number" ? rec.synced : 0,
+      skipped: typeof rec.skipped === "number" ? rec.skipped : 0,
+    };
   },
 };
 

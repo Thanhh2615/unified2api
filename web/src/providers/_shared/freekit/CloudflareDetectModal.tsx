@@ -115,7 +115,7 @@ export function CloudflareDetectModal({
             <button
               type="button"
               onClick={onClose}
-              className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium"
             >
               {t("common.close")}
             </button>
@@ -123,7 +123,7 @@ export function CloudflareDetectModal({
               type="submit"
               form="cf-detect-form"
               disabled={detecting}
-              className="btn-accent inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
+              className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
             >
               <Search className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>{detecting ? t("freekit.cf.detecting") : t("freekit.cf.detectRun")}</span>
@@ -141,7 +141,7 @@ export function CloudflareDetectModal({
             <select
               value={authType}
               onChange={(e) => setAuthType(e.target.value === "global" ? "global" : "bearer")}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-3 text-xs text-[var(--text-1)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-3 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               <option value="bearer">{t("freekit.cf.authBearer")}</option>
               <option value="global">{t("freekit.cf.authGlobal")}</option>
@@ -157,7 +157,7 @@ export function CloudflareDetectModal({
               value={keyName}
               onChange={(e) => setKeyName(e.target.value)}
               placeholder="cf-personal"
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-3 text-xs text-[var(--text-1)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-3 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
           </label>
         </div>
@@ -172,7 +172,7 @@ export function CloudflareDetectModal({
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-3 font-mono text-xs text-[var(--text-1)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-3 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
           </label>
         )}
@@ -186,7 +186,7 @@ export function CloudflareDetectModal({
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
             placeholder={t("freekit.cf.tokenPlaceholder")}
-            className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-3 font-mono text-xs text-[var(--text-1)]"
+            className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-3 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
         </label>
 

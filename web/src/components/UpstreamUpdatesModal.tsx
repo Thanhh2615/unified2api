@@ -40,7 +40,7 @@ export function UpstreamUpdatesModal({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-[13px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary px-3 py-1.5 text-[13px] font-medium"
             >
               {t("common.close")}
             </button>
@@ -48,7 +48,7 @@ export function UpstreamUpdatesModal({
               type="button"
               disabled={checking}
               onClick={onCheckNow}
-              className="btn-accent inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] font-medium disabled:opacity-60"
+              className="btn-primary inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] font-medium disabled:opacity-60"
             >
               <RefreshCw className={`h-3.5 w-3.5 ${checking ? "animate-spin" : ""}`} strokeWidth={1.75} />
               <span>{checking ? t("updates.checking") : t("updates.checkNow")}</span>
@@ -95,7 +95,7 @@ export function UpstreamUpdatesModal({
                       </div>
                     )}
                   </div>
-                  <Badge tone={tone}>{statusText}</Badge>
+                  <Badge tone={tone} dot>{statusText}</Badge>
                 </div>
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">

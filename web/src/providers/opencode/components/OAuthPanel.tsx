@@ -292,7 +292,7 @@ function SingleOAuthCard({
                     value={selectedOrg}
                     disabled={working}
                     onChange={(e) => setSelectedOrg(e.target.value)}
-                    className="flex-1 min-w-[200px] rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-1)]"
+                    className="flex-1 min-w-[200px] rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                   >
                     <option value="">{t(`oc.oauth.${plan}.chooseOrg`)}</option>
                     {(pending.organizations ?? []).map((org) => (
@@ -325,7 +325,7 @@ function SingleOAuthCard({
                     <button
                       type="button"
                       onClick={handleCopyCode}
-                      className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-0.5 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                      className="btn-secondary inline-flex items-center gap-1 px-2 py-0.5 text-xs"
                     >
                       {copiedCode ? (
                         <Check className="h-3.5 w-3.5 text-[var(--ok)]" />
@@ -342,7 +342,7 @@ function SingleOAuthCard({
                       href={safeVerifyUrl}
                       target="_blank"
                       rel="noopener noreferrer"
-                      className="btn-accent inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
+                      className="btn-soft-blue inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
                       <span>{t("oc.oauth.openVerification")}</span>
@@ -388,7 +388,7 @@ function SingleOAuthCard({
           type="button"
           disabled={working}
           onClick={refresh}
-          className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+          className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
         >
           <RefreshCw className={`h-3 w-3 ${busy ? "animate-spin" : ""}`} />
           <span>{t("oc.common.refresh")}</span>
@@ -399,7 +399,7 @@ function SingleOAuthCard({
             type="button"
             disabled={working}
             onClick={cancelFlow}
-            className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
           >
             <XCircle className="h-3 w-3" />
             <span>{t("oc.oauth.cancel")}</span>
@@ -411,7 +411,7 @@ function SingleOAuthCard({
             type="button"
             disabled={working}
             onClick={() => setConfirmMode("disconnect")}
-            className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--bad)] hover:bg-[var(--bad-bg)] disabled:opacity-50"
+            className="btn-danger inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
           >
             <LogOut className="h-3 w-3" />
             <span>{t("oc.oauth.disconnectAction")}</span>

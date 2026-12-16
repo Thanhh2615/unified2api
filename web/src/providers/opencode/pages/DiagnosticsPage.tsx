@@ -51,6 +51,7 @@ export function OpenCodeDiagnosticsPage() {
   } | null>(null);
   const [lastResult, setLastResult] = useState<OpenCodeDebugInferenceResult | null>(null);
 
+  const [ledgerTab, setLedgerTab] = useState<"requests" | "attempts">("requests");
   const [reqPage, setReqPage] = useState(1);
   const [reqPageSize, setReqPageSize] = useState(100);
   const [attPage, setAttPage] = useState(1);
@@ -263,17 +264,15 @@ export function OpenCodeDiagnosticsPage() {
 
         <div className="flex flex-wrap items-center gap-1.5">
           <div
-            className="inline-flex rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5"
+            className="seg-track inline-flex rounded-[var(--r-md)] p-0.5"
             role="group"
             aria-label={t("nav.livePoll")}
           >
             <button
               type="button"
               onClick={() => setLivePoll(true)}
-              className={`rounded-[var(--r-sm)] px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                livePoll
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+              className={`rounded-[var(--r-sm)] px-2 py-0.5 text-[11px] transition-colors ${
+                livePoll ? "seg-tab-active font-semibold" : "seg-tab"
               }`}
             >
               {t("oc.common.live3s")}
@@ -281,10 +280,8 @@ export function OpenCodeDiagnosticsPage() {
             <button
               type="button"
               onClick={() => setLivePoll(false)}
-              className={`rounded-[var(--r-sm)] px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                !livePoll
-                  ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+              className={`rounded-[var(--r-sm)] px-2 py-0.5 text-[11px] transition-colors ${
+                !livePoll ? "seg-tab-active font-semibold" : "seg-tab"
               }`}
             >
               {t("oc.common.paused")}
@@ -295,7 +292,7 @@ export function OpenCodeDiagnosticsPage() {
             type="button"
             disabled={loading}
             onClick={() => void loadData()}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50 transition-colors"
+            className="btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
@@ -332,6 +329,8 @@ export function OpenCodeDiagnosticsPage() {
         <DiagnosticsLedgerTab
           requests={monitorData?.upstream?.requests ?? []}
           attempts={monitorData?.upstream?.recent ?? []}
+          activeTab={ledgerTab}
+          onTabChange={setLedgerTab}
           reqPage={reqPage}
           reqPageSize={reqPageSize}
           attPage={attPage}
@@ -350,6 +349,9 @@ export function OpenCodeDiagnosticsPage() {
           onSelectRequest={(requestId) => {
             setSelectedRequestId(requestId);
             setAttPage(1);
+            if (requestId !== null) {
+              setLedgerTab("attempts");
+            }
           }}
         />
       )}

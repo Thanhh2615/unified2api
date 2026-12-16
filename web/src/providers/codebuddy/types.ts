@@ -105,6 +105,7 @@ export interface CodeBuddyModelsResponse {
   exclude_models: string[];
   expose_models: string[];
   catalog_error?: string;
+  dynamic_count?: number;
 }
 
 export interface CodeBuddySettings {

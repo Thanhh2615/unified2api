@@ -11,7 +11,6 @@ import {
 import {
   ProxyExclusionBadge,
   ProxyPoolFilterTabs,
-  ProxyPoolSummaryBadges,
 } from "../components/ProxyStatusBadges";
 import { useI18n } from "../../../i18n";
 import { Badge, type BadgeTone } from "../../../components/Badge";
@@ -186,13 +185,6 @@ export function OverviewRuntimePanels({
             <Badge tone={proxyBadgeTone}>
               {t("oc.overview.proxyHealthBadge", healthyProxyCount, totalProxyCount)}
             </Badge>
-            <ProxyPoolSummaryBadges
-              counts={poolCounts}
-              onSelectFilter={(next) => {
-                setProxyFilter(next);
-                onProxyPageChange(1);
-              }}
-            />
           </div>
           {proxyRows.length > 0 && (
             <div className="relative w-44 sm:w-52">
@@ -205,7 +197,7 @@ export function OverviewRuntimePanels({
                   onProxyPageChange(1);
                 }}
                 placeholder={t("oc.overview.searchProxy")}
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-6 pr-2 py-0.5 text-[11px] text-[var(--text-1)]"
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-6 pr-2 py-0.5 text-[11px] text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </div>
           )}

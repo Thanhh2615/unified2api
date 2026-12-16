@@ -17,10 +17,13 @@ import {
   buildAvailableModelsWithThinking,
   formatClaudeAccountsCopy,
   formatClaudePlan,
+  nextClaudeQuotaResetMs,
   refreshAllWithIsolation,
 } from "../helpers";
 import type { ClaudeAccount } from "../types";
+import { formatClaudeQuotaWindow } from "../../_shared/freekit/overviewMetrics";
 import { useI18n } from "../../../i18n";
+import { useNowMs } from "../../../lib/useNowMs";
 import {
   copyText,
   formatDateTime,
@@ -30,12 +33,18 @@ import {
   formatSurvived,
   isZeroGoTime,
 } from "../../../lib/format";
-import { Badge, statusTone } from "../../../components/Badge";
+import { statusTone } from "../../../components/Badge";
 import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
 import { DataTable, type ColumnDef } from "../../../components/DataTable";
 import { Modal } from "../../../components/Modal";
 import { Pagination } from "../../../components/Pagination";
+import { SegmentedMeter } from "../../../components/SegmentedMeter";
+import { StatusTag, type StatusTone } from "../../../components/StatusIndicator";
 import { useToast } from "../../../components/Toast";
+
+function toStatusTagTone(tone: ReturnType<typeof statusTone>): StatusTone {
+  return tone === "ok" || tone === "warn" || tone === "bad" ? tone : "neutral";
+}
 
 type StatusFilter = "all" | "active" | "expired" | "error" | "unknown";
 
@@ -73,38 +82,49 @@ function parseImportProgress(data: unknown): ImportProgressEvent | null {
 function UsageCell({
   account,
   windowKey,
+  nowMs,
   locale,
   t,
 }: {
   account: ClaudeAccount;
   windowKey: "5h" | "7d";
+  nowMs: number;
   locale: string;
   t: (k: string, ...args: Array<string | number>) => string;
 }) {
   const win = account.usage?.windows?.[windowKey];
-  if (!win) {
+  const formatted = formatClaudeQuotaWindow(win, nowMs);
+  if (!win || !formatted.hasData || formatted.displayUtilization === null) {
     return <span className="text-xs text-[var(--text-3)]">—</span>;
   }
-  const pending = Date.now() >= win.resets_at * 1000;
-  const tone = pending ? "pending" : win.utilization >= 1 ? "bad" : win.utilization >= 0.8 ? "warn" : "ok";
-  const recordedTitle =
-    account.usage_updated_at && !isZeroGoTime(account.usage_updated_at)
-      ? t("claude.accounts.recordedAt", formatDateTime(account.usage_updated_at, locale))
-      : undefined;
+  const pending = formatted.isResetPending;
+  const tone = formatted.tone === "primary" ? "ok" : formatted.tone;
+  const titleParts: string[] = [];
+  if (formatted.overagePercent > 0 && formatted.rawUtilization !== null) {
+    titleParts.push(`${formatPercent(formatted.rawUtilization)} (+${formatted.overagePercent}%)`);
+  }
+  if (account.usage_updated_at && !isZeroGoTime(account.usage_updated_at)) {
+    titleParts.push(t("claude.accounts.recordedAt", formatDateTime(account.usage_updated_at, locale)));
+  }
+  const recordedTitle = titleParts.length > 0 ? titleParts.join(" · ") : undefined;
 
   return (
     <div className="min-w-[116px] space-y-1" title={recordedTitle}>
       <div className="flex items-center justify-between gap-2 text-[11px] tabular-nums">
-        <strong className="font-mono text-[var(--text-1)]">{formatPercent(win.utilization)}</strong>
+        <strong className={`font-mono ${pending ? "text-[var(--text-3)]" : "text-[var(--text-1)]"}`}>
+          {formatPercent(formatted.displayUtilization)}
+        </strong>
         <span className="text-[var(--text-3)]">
           {pending ? t("claude.accounts.pendingReset") : formatShortDate(win.resets_at, locale)}
         </span>
       </div>
-      <progress
-        className="usage-meter"
-        data-tone={tone}
+      <SegmentedMeter
+        value={formatted.barRatio}
         max={1}
-        value={Math.min(1, Math.max(0, win.utilization))}
+        segments={8}
+        tone={tone}
+        size="xs"
+        ariaLabel={windowKey}
       />
     </div>
   );
@@ -137,6 +157,7 @@ export function ClaudeAccountsPage() {
   } | null>(null);
 
   const [detailAccount, setDetailAccount] = useState<ClaudeAccount | null>(null);
+  const nowMs = useNowMs(30_000, (now) => nextClaudeQuotaResetMs(accounts, now));
   const [deleteTarget, setDeleteTarget] = useState<string | null>(null);
   const [deleteExpiredOpen, setDeleteExpiredOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -505,7 +526,7 @@ export function ClaudeAccountsPage() {
                   a.has_session ? "text-[var(--ok)]" : "text-[var(--bad)]"
                 }`}
               >
-                <KeyRound className="h-2.5 w-2.5" strokeWidth={1.75} />
+                <KeyRound className="h-2.5 w-2.5" strokeWidth={1.5} />
                 <span>
                   {a.has_session ? t("claude.accounts.sessionOk") : t("claude.accounts.sessionMissing")}
                 </span>
@@ -521,9 +542,9 @@ export function ClaudeAccountsPage() {
       render: (a) => {
         const normalized = normalizeAccountStatus(a.status);
         return (
-          <Badge tone={statusTone(normalized)}>
+          <StatusTag tone={toStatusTagTone(statusTone(normalized))}>
             {t(`claude.accounts.status.${normalized}`)}
-          </Badge>
+          </StatusTag>
         );
       },
     },
@@ -542,12 +563,12 @@ export function ClaudeAccountsPage() {
     {
       key: "u5h",
       header: t("claude.accounts.col.usage5h"),
-      render: (a) => <UsageCell account={a} windowKey="5h" locale={locale} t={t} />,
+      render: (a) => <UsageCell account={a} windowKey="5h" nowMs={nowMs} locale={locale} t={t} />,
     },
     {
       key: "u7d",
       header: t("claude.accounts.col.usage7d"),
-      render: (a) => <UsageCell account={a} windowKey="7d" locale={locale} t={t} />,
+      render: (a) => <UsageCell account={a} windowKey="7d" nowMs={nowMs} locale={locale} t={t} />,
     },
     {
       key: "created",
@@ -586,29 +607,29 @@ export function ClaudeAccountsPage() {
             type="button"
             disabled={refreshingEmail === a.email}
             onClick={() => void handleRefreshOne(a.email)}
-            className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-1)] px-2 py-1 text-xs text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium disabled:opacity-50"
             title={t("common.refresh")}
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshingEmail === a.email ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshingEmail === a.email ? "animate-spin" : ""}`} strokeWidth={1.5} />
             <span>{t("common.refresh")}</span>
           </button>
           <button
             type="button"
             onClick={() => setDetailAccount(a)}
-            className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-1)] px-2 py-1 text-xs text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+            className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium"
             title={t("claude.accounts.detail")}
           >
-            <Eye className="h-3.5 w-3.5" />
+            <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{t("claude.accounts.detail")}</span>
           </button>
           <button
             type="button"
             onClick={() => setDeleteTarget(a.email)}
-            className="rounded-[var(--r-sm)] p-1.5 text-[var(--text-3)] hover:bg-[var(--bad-bg)] hover:text-[var(--bad)]"
+            className="btn-danger inline-flex h-7 w-7 items-center justify-center"
             title={t("common.delete")}
             aria-label={t("common.delete")}
           >
-            <Trash2 className="h-3.5 w-3.5" />
+            <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
           </button>
         </div>
       ),
@@ -623,7 +644,7 @@ export function ClaudeAccountsPage() {
             {t("claude.accounts.title")}
           </h1>
 
-          <div className="flex flex-wrap items-center gap-0.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5">
+          <div className="seg-track flex flex-wrap items-center gap-0.5 p-0.5">
             {STATUS_FILTERS.map((st) => (
               <button
                 key={st}
@@ -632,10 +653,10 @@ export function ClaudeAccountsPage() {
                   setStatusFilter(st);
                   setPage(1);
                 }}
-                className={`rounded-[var(--r-sm)] px-2 py-1 text-xs font-medium tabular-nums transition-colors ${
+                className={`seg-tab px-2 py-1 text-xs tabular-nums transition-colors ${
                   statusFilter === st
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                    ? "seg-tab-active font-semibold"
+                    : "font-medium"
                 }`}
               >
                 {t(`claude.accounts.status.${st}`)} ({counts[st]})
@@ -668,7 +689,7 @@ export function ClaudeAccountsPage() {
               setPage(1);
             }}
             placeholder={t("claude.accounts.searchPlaceholder")}
-            className="w-44 xl:w-52 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)]"
+            className="h-8 w-44 xl:w-52 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
           />
 
           <div ref={copyPopoverRef} className="relative">
@@ -680,15 +701,13 @@ export function ClaudeAccountsPage() {
                 setModelsOpen(false);
                 setCopyOpen((v) => !v);
               }}
-              className={`inline-flex items-center gap-1 rounded-[var(--r-md)] border px-2.5 py-1 text-xs font-medium tabular-nums disabled:opacity-50 transition-colors ${
-                copyOpen
-                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className={`inline-flex h-8 items-center gap-1 px-2.5 text-xs font-medium tabular-nums disabled:opacity-50 ${
+                copyOpen ? "btn-soft-blue" : "btn-secondary"
               }`}
             >
-              <Copy className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+              <Copy className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
               <span>{t("claude.accounts.copyBulk", copyTargets.length)}</span>
-              <ChevronDown className="h-3 w-3 shrink-0 opacity-70" strokeWidth={1.75} />
+              <ChevronDown className="h-3 w-3 shrink-0 opacity-70" strokeWidth={1.5} />
             </button>
 
             {copyOpen && (
@@ -722,7 +741,7 @@ export function ClaudeAccountsPage() {
                   onClick={() => void handleCopyEmailsBulk()}
                   className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2 py-1.5 text-left text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)]"
                 >
-                  <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--text-3)]" />
+                  <Copy className="h-3.5 w-3.5 shrink-0 text-[var(--text-3)]" strokeWidth={1.5} />
                   <span className="truncate">
                     {t("claude.accounts.copyEmails", copyTargets.length)}
                   </span>
@@ -733,7 +752,7 @@ export function ClaudeAccountsPage() {
                   onClick={() => handleRequestSessionExport("session_keys")}
                   className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2 py-1.5 text-left text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)]"
                 >
-                  <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" strokeWidth={1.5} />
                   <span className="truncate">
                     {t("claude.accounts.copySessionKeys", copyTargets.length)}
                   </span>
@@ -744,7 +763,7 @@ export function ClaudeAccountsPage() {
                   onClick={() => handleRequestSessionExport("email_session")}
                   className="flex w-full items-center gap-2 rounded-[var(--r-sm)] px-2 py-1.5 text-left text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)]"
                 >
-                  <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" />
+                  <Lock className="h-3.5 w-3.5 shrink-0 text-[var(--accent-text)]" strokeWidth={1.5} />
                   <span className="truncate">
                     {t("claude.accounts.copyEmailSession", copyTargets.length)}
                   </span>
@@ -761,17 +780,15 @@ export function ClaudeAccountsPage() {
                 setCopyOpen(false);
                 setModelsOpen((v) => !v);
               }}
-              className={`inline-flex items-center gap-1 rounded-[var(--r-md)] border px-2.5 py-1 text-xs font-medium tabular-nums transition-colors ${
-                modelsOpen
-                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className={`inline-flex h-8 items-center gap-1 px-2.5 text-xs font-medium tabular-nums ${
+                modelsOpen ? "btn-soft-blue" : "btn-secondary"
               }`}
             >
-              <Cpu className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+              <Cpu className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
               <span>
                 {t("claude.accounts.modelsPopover")} ({availableModels.length})
               </span>
-              <ChevronDown className="h-3 w-3 shrink-0 opacity-70" strokeWidth={1.75} />
+              <ChevronDown className="h-3 w-3 shrink-0 opacity-70" strokeWidth={1.5} />
             </button>
 
             {modelsOpen && (
@@ -826,10 +843,10 @@ export function ClaudeAccountsPage() {
             type="button"
             disabled={loading}
             onClick={() => void load()}
-            className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
             title={t("claude.accounts.reloadList")}
           >
-            <RotateCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
+            <RotateCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.5} />
             <span>{t("claude.accounts.reloadList")}</span>
           </button>
 
@@ -837,9 +854,9 @@ export function ClaudeAccountsPage() {
             type="button"
             disabled={refreshingAll || accounts.length === 0}
             onClick={() => void handleRefreshAll()}
-            className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${refreshingAll ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${refreshingAll ? "animate-spin" : ""}`} strokeWidth={1.5} />
             <span>{t("claude.accounts.refreshAll")}</span>
           </button>
 
@@ -847,7 +864,7 @@ export function ClaudeAccountsPage() {
             <button
               type="button"
               onClick={() => setDeleteExpiredOpen(true)}
-              className="rounded-[var(--r-md)] border border-[var(--bad)] bg-[var(--bad-bg)] px-2.5 py-1 text-xs font-medium text-[var(--bad)]"
+              className="btn-danger inline-flex h-8 items-center px-2.5 text-xs font-medium"
             >
               {t("claude.accounts.deleteExpired")} ({counts.expired})
             </button>
@@ -860,9 +877,9 @@ export function ClaudeAccountsPage() {
               setImportLogs([]);
               setImportOpen(true);
             }}
-            className="btn-primary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium"
+            className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
           >
-            <Plus className="h-3.5 w-3.5" />
+            <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{t("claude.accounts.import")}</span>
           </button>
         </div>
@@ -890,11 +907,13 @@ export function ClaudeAccountsPage() {
               </button>
             )}
           </div>
-          <progress
-            className="usage-meter"
-            data-tone={refreshProgress.failed > 0 ? "warn" : "ok"}
-            max={Math.max(1, refreshProgress.total)}
+          <SegmentedMeter
             value={refreshProgress.completed}
+            max={Math.max(1, refreshProgress.total)}
+            segments={12}
+            tone={refreshProgress.failed > 0 ? "warn" : "ok"}
+            size="xs"
+            ariaLabel={t("claude.accounts.refreshAll")}
           />
         </div>
       )}
@@ -926,7 +945,7 @@ export function ClaudeAccountsPage() {
         </div>
       </div>
 
-      <AccountDetailModal account={detailAccount} onClose={() => setDetailAccount(null)} />
+      <AccountDetailModal account={detailAccount} nowMs={nowMs} onClose={() => setDetailAccount(null)} />
 
       <PromptModal
         open={pendingExport !== null}
@@ -973,7 +992,7 @@ export function ClaudeAccountsPage() {
             value={importText}
             onChange={(e) => setImportText(e.target.value)}
             placeholder="sk-ant-sid01-..."
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-3 font-mono text-xs text-[var(--text-1)]"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-3 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
           />
 
           {importProgress && (importProgress.total ?? 0) > 0 && (
@@ -987,10 +1006,13 @@ export function ClaudeAccountsPage() {
                   importProgress.failed ?? 0,
                 )}
               </div>
-              <progress
-                className="usage-meter"
-                max={importProgress.total || 1}
+              <SegmentedMeter
                 value={importProgress.completed ?? 0}
+                max={importProgress.total || 1}
+                segments={12}
+                tone="primary"
+                size="xs"
+                ariaLabel={t("claude.accounts.importTitle")}
               />
               {importLogs.length > 0 && (
                 <pre className="max-h-36 overflow-y-auto font-mono text-[11px] text-[var(--text-2)]">
@@ -1004,14 +1026,14 @@ export function ClaudeAccountsPage() {
             <button
               type="button"
               onClick={() => setImportOpen(false)}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] px-3 py-1.5 text-xs"
+              className="btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium"
             >
               {t("common.close")}
             </button>
             <button
               type="submit"
               disabled={importing}
-              className="btn-primary px-3.5 py-1.5 text-xs font-medium disabled:opacity-60"
+              className="btn-primary inline-flex h-8 items-center px-3.5 text-xs font-medium disabled:opacity-60"
             >
               {importing ? t("common.loading") : t("claude.accounts.importStart")}
             </button>

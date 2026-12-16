@@ -3,7 +3,6 @@ import { Check, Copy, Eye, EyeOff, Pencil, Plus, RefreshCw, Search, Shield, Tras
 import { apiRequest, fetchGatewayPublishContext, resolveGatewayOrigin, type GatewayPublishContext } from "../../lib/api";
 import { copyText, formatDateTime, formatNumber } from "../../lib/format";
 import {
-  allowsProvider,
   buildMultiProviderScopesPayload,
   emptyChatGPTScopeDraft,
   emptyClaudeScopeDraft,
@@ -13,17 +12,7 @@ import {
   extractClaudeScopeDraft,
   extractCmdCodeScopeDraft,
   extractCodeBuddyScopeDraft,
-  formatChatGPTPlan,
-  formatCodeBuddyPlan,
   matchesKeySearch,
-  summarizeChatGPTScope,
-  summarizeClaudeScope,
-  summarizeCmdCodeScope,
-  summarizeCodeBuddyScope,
-  validateChatGPTScopeDraft,
-  validateClaudeScopeDraft,
-  validateCmdCodeScopeDraft,
-  validateCodeBuddyScopeDraft,
   type ChatGPTScopeAccountOption,
   type ChatGPTScopeDraft,
   type ClaudeScopeAccountOption,
@@ -36,12 +25,15 @@ import {
 import { useI18n } from "../../i18n";
 import { DataTable, type ColumnDef } from "../../components/DataTable";
 import { Badge } from "../../components/Badge";
-import { Modal } from "../../components/Modal";
+import { HubQuickEndpointsBar } from "../../components/HubQuickEndpointsBar";
 import { ConfirmModal, PromptModal } from "../../components/ConfirmModal";
 import { useToast } from "../../components/Toast";
-import { ClaudeScopePicker } from "./ClaudeScopePicker";
-import { CmdCodeScopePicker } from "./CmdCodeScopePicker";
-import { ProviderAccountScopePicker } from "./ProviderAccountScopePicker";
+import {
+  KeyScopesModal,
+  ScopeSummaryBadges,
+  validateKeyScopesDraft,
+  type KeyScopesDraftValue,
+} from "./KeyScopesModal";
 import type { CmdCodeAccount } from "../../providers/cmdcode/types";
 import type { CodeBuddyAccount } from "../../providers/codebuddy/types";
 import type { ChatGPTAccount } from "../../providers/chatgpt/types";
@@ -51,17 +43,10 @@ import type {
   ProviderSummary,
 } from "../../types/hub";
 
-function toggleScopeList(current: string[], target: string): string[] {
-  if (target === "*") {
-    return ["*"];
-  }
-  const specifics = current.filter((s) => s !== "*");
-  if (specifics.includes(target)) {
-    const next = specifics.filter((s) => s !== target);
-    return next.length > 0 ? next : ["*"];
-  }
-  return [...specifics, target];
-}
+type ScopesModalState =
+  | { mode: "create" }
+  | { mode: "edit"; target: APIKeyView }
+  | null;
 
 export function HubApiKeysPage() {
   const { t, locale } = useI18n();
@@ -92,13 +77,11 @@ export function HubApiKeysPage() {
   const [copiedEnv, setCopiedEnv] = useState(false);
 
   const [renameTarget, setRenameTarget] = useState<APIKeyView | null>(null);
-  const [editScopesTarget, setEditScopesTarget] = useState<APIKeyView | null>(null);
-  const [editScopesDraft, setEditScopesDraft] = useState<string[]>(["*"]);
-  const [editClaudeScopeDraft, setEditClaudeScopeDraft] = useState<ClaudeScopeDraft>(emptyClaudeScopeDraft);
-  const [editCmdcodeScopeDraft, setEditCmdcodeScopeDraft] = useState<CmdCodeScopeDraft>(emptyCmdCodeScopeDraft);
-  const [editCodebuddyScopeDraft, setEditCodebuddyScopeDraft] = useState<CodeBuddyScopeDraft>(emptyCodeBuddyScopeDraft);
-  const [editChatgptScopeDraft, setEditChatgptScopeDraft] = useState<ChatGPTScopeDraft>(emptyChatGPTScopeDraft);
+  const [scopesModalState, setScopesModalState] = useState<ScopesModalState>(null);
   const [deleteTarget, setDeleteTarget] = useState<APIKeyView | null>(null);
+  const [copyTarget, setCopyTarget] = useState<APIKeyView | null>(null);
+  const [copyingKey, setCopyingKey] = useState(false);
+  const [manualCopyKey, setManualCopyKey] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -199,10 +182,14 @@ export function HubApiKeysPage() {
   }, [createdBanner, gatewayOrigin]);
 
   const trimmedCustomKey = customKey.trim();
-  const hasClaudeProvider = useMemo(() => providers.some((p) => p.id === "claude"), [providers]);
-  const hasCmdCodeProvider = useMemo(() => providers.some((p) => p.id === "cmdcode"), [providers]);
-  const hasCodeBuddyProvider = useMemo(() => providers.some((p) => p.id === "codebuddy"), [providers]);
-  const hasChatGPTProvider = useMemo(() => providers.some((p) => p.id === "chatgpt"), [providers]);
+  const availableProviderIds = useMemo(
+    () => new Set(providers.map((p) => p.id)),
+    [providers],
+  );
+  const hasClaudeProvider = availableProviderIds.has("claude");
+  const hasCmdCodeProvider = availableProviderIds.has("cmdcode");
+  const hasCodeBuddyProvider = availableProviderIds.has("codebuddy");
+  const hasChatGPTProvider = availableProviderIds.has("chatgpt");
   const cmdcodeAccountNameMap = useMemo(
     () => new Map(cmdcodeAccounts.map((acc) => [acc.id, acc.name])),
     [cmdcodeAccounts],
@@ -216,32 +203,57 @@ export function HubApiKeysPage() {
     [chatgptAccounts],
   );
 
-  const codebuddyScopeLabels = useMemo(
-    () => ({
-      title: t("hub.keys.codebuddyScope"),
-      allLabel: t("hub.keys.codebuddyScopeAll"),
-      accountsLabel: t("hub.keys.codebuddyScopeAccounts"),
-      plansLabel: t("hub.keys.codebuddyScopePlans"),
-      accountsHint: t("hub.keys.codebuddyScopeAccountsHint"),
-      plansHint: t("hub.keys.codebuddyScopePlansHint"),
-      searchPlaceholder: t("hub.keys.codebuddyScopeSearch"),
-      noAccounts: t("hub.keys.codebuddyScopeNoAccounts"),
-    }),
-    [t],
+  const buildProviderScopesForDraft = useCallback(
+    (
+      draftValue: KeyScopesDraftValue,
+      includeReset: boolean,
+      existing?: APIKeyView["provider_scopes"],
+    ) => {
+      if (
+        !hasClaudeProvider &&
+        !hasCmdCodeProvider &&
+        !hasCodeBuddyProvider &&
+        !hasChatGPTProvider
+      ) {
+        return undefined;
+      }
+      return buildMultiProviderScopesPayload(
+        draftValue.scopes,
+        {
+          ...(hasClaudeProvider ? { claude: draftValue.claude } : {}),
+          ...(hasCmdCodeProvider ? { cmdcode: draftValue.cmdcode } : {}),
+          ...(hasCodeBuddyProvider ? { codebuddy: draftValue.codebuddy } : {}),
+          ...(hasChatGPTProvider ? { chatgpt: draftValue.chatgpt } : {}),
+        },
+        includeReset,
+        existing,
+      );
+    },
+    [hasChatGPTProvider, hasClaudeProvider, hasCmdCodeProvider, hasCodeBuddyProvider],
   );
 
-  const chatgptScopeLabels = useMemo(
+  const createScopePreviewRow = useMemo<Pick<APIKeyView, "scopes" | "provider_scopes">>(
     () => ({
-      title: t("hub.keys.chatgptScope"),
-      allLabel: t("hub.keys.chatgptScopeAll"),
-      accountsLabel: t("hub.keys.chatgptScopeAccounts"),
-      plansLabel: t("hub.keys.chatgptScopePlans"),
-      accountsHint: t("hub.keys.chatgptScopeAccountsHint"),
-      plansHint: t("hub.keys.chatgptScopePlansHint"),
-      searchPlaceholder: t("hub.keys.chatgptScopeSearch"),
-      noAccounts: t("hub.keys.chatgptScopeNoAccounts"),
+      scopes,
+      provider_scopes: buildProviderScopesForDraft(
+        {
+          scopes,
+          claude: claudeScopeDraft,
+          cmdcode: cmdcodeScopeDraft,
+          codebuddy: codebuddyScopeDraft,
+          chatgpt: chatgptScopeDraft,
+        },
+        false,
+      ),
     }),
-    [t],
+    [
+      buildProviderScopesForDraft,
+      chatgptScopeDraft,
+      claudeScopeDraft,
+      cmdcodeScopeDraft,
+      codebuddyScopeDraft,
+      scopes,
+    ],
   );
 
   const handleCreate = async (e: FormEvent) => {
@@ -250,63 +262,20 @@ export function HubApiKeysPage() {
       pushToast(t("hub.keys.customHint"), "bad");
       return;
     }
-    const claudeScopeError = hasClaudeProvider
-      ? validateClaudeScopeDraft(scopes, claudeScopeDraft)
-      : null;
-    if (claudeScopeError === "accounts_required") {
-      pushToast(t("hub.keys.claudeScopeAccountsRequired"), "bad");
+    const createDraft: KeyScopesDraftValue = {
+      scopes,
+      claude: claudeScopeDraft,
+      cmdcode: cmdcodeScopeDraft,
+      codebuddy: codebuddyScopeDraft,
+      chatgpt: chatgptScopeDraft,
+    };
+    const scopeError = validateKeyScopesDraft(createDraft, availableProviderIds);
+    if (scopeError) {
+      pushToast(t(scopeError.messageKey), "bad");
+      setScopesModalState({ mode: "create" });
       return;
     }
-    if (claudeScopeError === "plans_required") {
-      pushToast(t("hub.keys.claudeScopePlansRequired"), "bad");
-      return;
-    }
-    const cmdcodeScopeError = hasCmdCodeProvider
-      ? validateCmdCodeScopeDraft(scopes, cmdcodeScopeDraft)
-      : null;
-    if (cmdcodeScopeError === "accounts_required") {
-      pushToast(t("hub.keys.cmdcodeScopeAccountsRequired"), "bad");
-      return;
-    }
-    if (cmdcodeScopeError === "plans_required") {
-      pushToast(t("hub.keys.cmdcodeScopePlansRequired"), "bad");
-      return;
-    }
-    const codebuddyScopeError = hasCodeBuddyProvider
-      ? validateCodeBuddyScopeDraft(scopes, codebuddyScopeDraft)
-      : null;
-    if (codebuddyScopeError === "accounts_required") {
-      pushToast(t("hub.keys.codebuddyScopeAccountsRequired"), "bad");
-      return;
-    }
-    if (codebuddyScopeError === "plans_required") {
-      pushToast(t("hub.keys.codebuddyScopePlansRequired"), "bad");
-      return;
-    }
-    const chatgptScopeError = hasChatGPTProvider
-      ? validateChatGPTScopeDraft(scopes, chatgptScopeDraft)
-      : null;
-    if (chatgptScopeError === "accounts_required") {
-      pushToast(t("hub.keys.chatgptScopeAccountsRequired"), "bad");
-      return;
-    }
-    if (chatgptScopeError === "plans_required") {
-      pushToast(t("hub.keys.chatgptScopePlansRequired"), "bad");
-      return;
-    }
-    const providerScopesPayload =
-      hasClaudeProvider || hasCmdCodeProvider || hasCodeBuddyProvider || hasChatGPTProvider
-        ? buildMultiProviderScopesPayload(
-            scopes,
-            {
-              ...(hasClaudeProvider ? { claude: claudeScopeDraft } : {}),
-              ...(hasCmdCodeProvider ? { cmdcode: cmdcodeScopeDraft } : {}),
-              ...(hasCodeBuddyProvider ? { codebuddy: codebuddyScopeDraft } : {}),
-              ...(hasChatGPTProvider ? { chatgpt: chatgptScopeDraft } : {}),
-            },
-            false,
-          )
-        : undefined;
+    const providerScopesPayload = buildProviderScopesForDraft(createDraft, false);
     setCreating(true);
     try {
       const res = await apiRequest<CreatedAPIKeyResponse>("/api/hub/api-keys", {
@@ -373,76 +342,33 @@ export function HubApiKeysPage() {
     }
   };
 
-  const handleSaveScopes = async () => {
-    if (!editScopesTarget) return;
-    const claudeScopeError = hasClaudeProvider
-      ? validateClaudeScopeDraft(editScopesDraft, editClaudeScopeDraft)
-      : null;
-    if (claudeScopeError === "accounts_required") {
-      pushToast(t("hub.keys.claudeScopeAccountsRequired"), "bad");
+  const handleScopesModalConfirm = async (next: KeyScopesDraftValue) => {
+    if (!scopesModalState) return;
+    if (scopesModalState.mode === "create") {
+      setScopes(next.scopes);
+      setClaudeScopeDraft(next.claude);
+      setCmdcodeScopeDraft(next.cmdcode);
+      setCodebuddyScopeDraft(next.codebuddy);
+      setChatgptScopeDraft(next.chatgpt);
+      setScopesModalState(null);
       return;
     }
-    if (claudeScopeError === "plans_required") {
-      pushToast(t("hub.keys.claudeScopePlansRequired"), "bad");
-      return;
-    }
-    const cmdcodeScopeError = hasCmdCodeProvider
-      ? validateCmdCodeScopeDraft(editScopesDraft, editCmdcodeScopeDraft)
-      : null;
-    if (cmdcodeScopeError === "accounts_required") {
-      pushToast(t("hub.keys.cmdcodeScopeAccountsRequired"), "bad");
-      return;
-    }
-    if (cmdcodeScopeError === "plans_required") {
-      pushToast(t("hub.keys.cmdcodeScopePlansRequired"), "bad");
-      return;
-    }
-    const codebuddyScopeError = hasCodeBuddyProvider
-      ? validateCodeBuddyScopeDraft(editScopesDraft, editCodebuddyScopeDraft)
-      : null;
-    if (codebuddyScopeError === "accounts_required") {
-      pushToast(t("hub.keys.codebuddyScopeAccountsRequired"), "bad");
-      return;
-    }
-    if (codebuddyScopeError === "plans_required") {
-      pushToast(t("hub.keys.codebuddyScopePlansRequired"), "bad");
-      return;
-    }
-    const chatgptScopeError = hasChatGPTProvider
-      ? validateChatGPTScopeDraft(editScopesDraft, editChatgptScopeDraft)
-      : null;
-    if (chatgptScopeError === "accounts_required") {
-      pushToast(t("hub.keys.chatgptScopeAccountsRequired"), "bad");
-      return;
-    }
-    if (chatgptScopeError === "plans_required") {
-      pushToast(t("hub.keys.chatgptScopePlansRequired"), "bad");
-      return;
-    }
-    const providerScopesPayload =
-      hasClaudeProvider || hasCmdCodeProvider || hasCodeBuddyProvider || hasChatGPTProvider
-        ? buildMultiProviderScopesPayload(
-            editScopesDraft,
-            {
-              ...(hasClaudeProvider ? { claude: editClaudeScopeDraft } : {}),
-              ...(hasCmdCodeProvider ? { cmdcode: editCmdcodeScopeDraft } : {}),
-              ...(hasCodeBuddyProvider ? { codebuddy: editCodebuddyScopeDraft } : {}),
-              ...(hasChatGPTProvider ? { chatgpt: editChatgptScopeDraft } : {}),
-            },
-            true,
-            editScopesTarget.provider_scopes,
-          )
-        : undefined;
-    setBusyId(editScopesTarget.id);
+    const target = scopesModalState.target;
+    const providerScopesPayload = buildProviderScopesForDraft(
+      next,
+      true,
+      target.provider_scopes,
+    );
+    setBusyId(target.id);
     try {
-      await apiRequest(`/api/hub/api-keys/${encodeURIComponent(editScopesTarget.id)}`, {
+      await apiRequest(`/api/hub/api-keys/${encodeURIComponent(target.id)}`, {
         method: "PATCH",
         body: JSON.stringify({
-          scopes: editScopesDraft,
+          scopes: next.scopes,
           ...(providerScopesPayload !== undefined ? { provider_scopes: providerScopesPayload } : {}),
         }),
       });
-      setEditScopesTarget(null);
+      setScopesModalState(null);
       pushToast(t("hub.keys.saved"), "ok");
       await load();
     } catch (err) {
@@ -493,6 +419,33 @@ export function HubApiKeysPage() {
     }
   };
 
+  const handleCopyRowSubmit = async (password: string) => {
+    if (!copyTarget) return;
+    setManualCopyKey("");
+    setCopyingKey(true);
+    try {
+      const res = await apiRequest<{ id: string; raw_key: string }>(
+        `/api/hub/api-keys/${encodeURIComponent(copyTarget.id)}/reveal`,
+        {
+          method: "POST",
+          body: JSON.stringify({ password }),
+        },
+      );
+      setCopyTarget(null);
+      const ok = await copyText(res.raw_key);
+      if (ok) {
+        pushToast(t("hub.keys.copiedKey"), "ok");
+      } else {
+        setManualCopyKey(res.raw_key);
+        pushToast(t("common.copyFailed"), "bad");
+      }
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setCopyingKey(false);
+    }
+  };
+
   const enabledCount = keys.filter((k) => k.enabled).length;
 
   const filteredKeys = useMemo(() => {
@@ -514,80 +467,14 @@ export function HubApiKeysPage() {
     {
       key: "scopes",
       header: t("hub.keys.scopes"),
-      render: (r) => {
-        const claudeSummary = summarizeClaudeScope(r);
-        const cmdcodeSummary = summarizeCmdCodeScope(r);
-        const codebuddySummary = summarizeCodeBuddyScope(r);
-        const chatgptSummary = summarizeChatGPTScope(r);
-        const singleCmdCodeLabel =
-          cmdcodeSummary?.mode === "accounts" && cmdcodeSummary.singleAccountId
-            ? cmdcodeAccountNameMap.get(cmdcodeSummary.singleAccountId) ||
-              cmdcodeSummary.singleAccountId
-            : "";
-        const singleCodeBuddyLabel =
-          codebuddySummary?.mode === "accounts" && codebuddySummary.singleAccountId
-            ? codebuddyAccountNameMap.get(codebuddySummary.singleAccountId) ||
-              codebuddySummary.singleAccountId
-            : "";
-        const singleChatGPTLabel =
-          chatgptSummary?.mode === "accounts" && chatgptSummary.singleAccountId
-            ? chatgptAccountNameMap.get(chatgptSummary.singleAccountId) ||
-              chatgptSummary.singleAccountId
-            : "";
-        return (
-          <div className="flex flex-wrap gap-1">
-            {r.scopes.map((s) => (
-              <Badge key={s} tone={s === "*" ? "accent" : "neutral"}>
-                {s === "*" ? t("hub.keys.scopeAll") : s}
-              </Badge>
-            ))}
-            {claudeSummary && (
-              <span title={claudeSummary.title} className="inline-flex">
-                <Badge tone="warn">
-                  {claudeSummary.mode === "accounts"
-                    ? claudeSummary.singleEmail
-                      ? `Claude: ${claudeSummary.singleEmail}`
-                      : t("hub.keys.claudeScopeBadgeAccounts", claudeSummary.count)
-                    : t("hub.keys.claudeScopeBadgePlans", claudeSummary.formattedPlans)}
-                </Badge>
-              </span>
-            )}
-            {cmdcodeSummary && (
-              <span title={cmdcodeSummary.title} className="inline-flex">
-                <Badge tone="warn">
-                  {cmdcodeSummary.mode === "accounts"
-                    ? singleCmdCodeLabel
-                      ? `CmdCode: ${singleCmdCodeLabel}`
-                      : t("hub.keys.cmdcodeScopeBadgeAccounts", cmdcodeSummary.count)
-                    : t("hub.keys.cmdcodeScopeBadgePlans", cmdcodeSummary.formattedPlans)}
-                </Badge>
-              </span>
-            )}
-            {codebuddySummary && (
-              <span title={codebuddySummary.title} className="inline-flex">
-                <Badge tone="warn">
-                  {codebuddySummary.mode === "accounts"
-                    ? singleCodeBuddyLabel
-                      ? `CodeBuddy: ${singleCodeBuddyLabel}`
-                      : t("hub.keys.codebuddyScopeBadgeAccounts", codebuddySummary.count)
-                    : t("hub.keys.codebuddyScopeBadgePlans", codebuddySummary.formattedPlans)}
-                </Badge>
-              </span>
-            )}
-            {chatgptSummary && (
-              <span title={chatgptSummary.title} className="inline-flex">
-                <Badge tone="warn">
-                  {chatgptSummary.mode === "accounts"
-                    ? singleChatGPTLabel
-                      ? `ChatGPT: ${singleChatGPTLabel}`
-                      : t("hub.keys.chatgptScopeBadgeAccounts", chatgptSummary.count)
-                    : t("hub.keys.chatgptScopeBadgePlans", chatgptSummary.formattedPlans)}
-                </Badge>
-              </span>
-            )}
-          </div>
-        );
-      },
+      render: (r) => (
+        <ScopeSummaryBadges
+          row={r}
+          cmdcodeAccountNameMap={cmdcodeAccountNameMap}
+          codebuddyAccountNameMap={codebuddyAccountNameMap}
+          chatgptAccountNameMap={chatgptAccountNameMap}
+        />
+      ),
     },
     {
       key: "status",
@@ -655,7 +542,7 @@ export function HubApiKeysPage() {
               type="button"
               disabled={isBusy}
               onClick={() => setRenameTarget(r)}
-              className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-1)] px-2 py-1 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+              className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs"
               title={t("common.rename")}
             >
               <Pencil className="h-3 w-3" strokeWidth={1.75} />
@@ -664,15 +551,18 @@ export function HubApiKeysPage() {
             <button
               type="button"
               disabled={isBusy}
-              onClick={() => {
-                setEditScopesTarget(r);
-                setEditScopesDraft(r.scopes.length > 0 ? [...r.scopes] : ["*"]);
-                setEditClaudeScopeDraft(extractClaudeScopeDraft(r.provider_scopes));
-                setEditCmdcodeScopeDraft(extractCmdCodeScopeDraft(r.provider_scopes));
-                setEditCodebuddyScopeDraft(extractCodeBuddyScopeDraft(r.provider_scopes));
-                setEditChatgptScopeDraft(extractChatGPTScopeDraft(r.provider_scopes));
-              }}
-              className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-1)] px-2 py-1 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+              onClick={() => setCopyTarget(r)}
+              className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs"
+              title={t("hub.keys.copyRowTitle")}
+            >
+              <Copy className="h-3 w-3" strokeWidth={1.75} />
+              <span>{t("hub.keys.copyRow")}</span>
+            </button>
+            <button
+              type="button"
+              disabled={isBusy}
+              onClick={() => setScopesModalState({ mode: "edit", target: r })}
+              className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs"
               title={t("hub.keys.editScopes")}
             >
               <Shield className="h-3 w-3" strokeWidth={1.75} />
@@ -682,7 +572,7 @@ export function HubApiKeysPage() {
               type="button"
               disabled={isBusy}
               onClick={() => void handleToggleEnabled(r)}
-              className="rounded-[var(--r-sm)] border border-[var(--border-1)] px-2 py-1 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+              className="btn-secondary inline-flex h-7 items-center px-2 text-xs"
             >
               {r.enabled ? t("common.disable") : t("common.enable")}
             </button>
@@ -690,7 +580,7 @@ export function HubApiKeysPage() {
               type="button"
               disabled={isBusy}
               onClick={() => setDeleteTarget(r)}
-              className="rounded-[var(--r-sm)] p-1.5 text-[var(--text-3)] hover:bg-[var(--bad-bg)] hover:text-[var(--bad)] disabled:opacity-50"
+              className="btn-danger inline-flex h-7 w-7 items-center justify-center disabled:opacity-50"
               title={t("common.delete")}
               aria-label={t("common.delete")}
             >
@@ -711,20 +601,39 @@ export function HubApiKeysPage() {
           </h1>
           <p className="text-xs text-[var(--text-2)]">{t("hub.keys.subtitle")}</p>
         </div>
-        <button
-          type="button"
-          onClick={() => void load()}
-          className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
-        >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
-          <span>{t("common.refresh")}</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          <HubQuickEndpointsBar
+            gatewayOrigin={gatewayOrigin}
+            activeTunnelUrl={activeTunnelUrl}
+            isPublicOrigin={isPublicOrigin}
+          />
+          <button
+            type="button"
+            onClick={() => void load()}
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
+          >
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
+            <span>{t("common.refresh")}</span>
+          </button>
+        </div>
       </div>
+
+      {manualCopyKey && (
+        <section role="status" className="shrink-0 rounded-[var(--r-lg)] border border-[var(--border-2)] bg-[var(--surface)] p-3 space-y-2">
+          <div className="flex items-center justify-between gap-2">
+            <p className="text-xs text-[var(--text-2)]">{t("hub.keys.manualCopyHint")}</p>
+            <button type="button" className="btn-secondary px-2 py-1 text-xs" onClick={() => setManualCopyKey("")}>
+              {t("common.dismiss")}
+            </button>
+          </div>
+          <pre className="m-0 overflow-x-auto font-mono text-xs text-[var(--text-1)]"><code>{manualCopyKey}</code></pre>
+        </section>
+      )}
 
       {createdBanner && (
         <section
           role="status"
-          className="shrink-0 panel-surface border-[var(--accent-border)] bg-[var(--accent-soft)] p-3 space-y-2"
+          className="shrink-0 rounded-[var(--r-lg)] border border-[var(--btn-blue-border)] bg-[var(--accent-soft)] p-3 space-y-2"
         >
           <div className="flex flex-wrap items-start justify-between gap-2">
             <div>
@@ -736,7 +645,7 @@ export function HubApiKeysPage() {
             <button
               type="button"
               onClick={() => setCreatedBanner(null)}
-              className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary inline-flex items-center gap-1 px-2 py-1 text-xs font-medium"
             >
               <X className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>{t("common.dismiss")}</span>
@@ -744,13 +653,13 @@ export function HubApiKeysPage() {
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
-            <div className="rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-2.5 space-y-1.5">
+            <div className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2.5 space-y-1.5">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-medium text-[var(--text-2)]">API Key</span>
                 <button
                   type="button"
                   onClick={() => void handleCopyKey()}
-                  className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-1)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                  className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium"
                 >
                   {copiedKey ? (
                     <Check className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.75} />
@@ -797,7 +706,7 @@ export function HubApiKeysPage() {
       )}
 
       <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-[324px_1fr] gap-2.5">
-        <form onSubmit={handleCreate} className="panel-surface p-3 flex flex-col gap-2.5 lg:overflow-y-auto">
+        <form onSubmit={handleCreate} className="panel-surface p-3 flex flex-col gap-2.5 lg:self-start lg:max-h-full lg:overflow-y-auto">
           <div>
             <h2 className="text-sm font-semibold text-[var(--text-1)]">{t("hub.keys.new")}</h2>
             <p className="mt-0.5 text-xs text-[var(--text-2)]">{t("hub.keys.createCaption")}</p>
@@ -810,7 +719,7 @@ export function HubApiKeysPage() {
               value={name}
               onChange={(e) => setName(e.target.value)}
               placeholder={t("hub.keys.namePlaceholder")}
-              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
           </label>
 
@@ -828,7 +737,7 @@ export function HubApiKeysPage() {
                 maxLength={256}
                 autoComplete="new-password"
                 placeholder="sk-u2a-..."
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-2.5 pr-8 py-1.5 font-mono text-xs"
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-2.5 pr-8 py-1.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
               <button
                 type="button"
@@ -847,98 +756,39 @@ export function HubApiKeysPage() {
             <p className="text-[11px] text-[var(--text-3)]">{t("hub.keys.customHint")}</p>
           </div>
 
-          <div className="space-y-1.5">
-            <span className="block text-xs font-medium text-[var(--text-2)]">{t("hub.keys.scopes")}</span>
-            <div className="space-y-1 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-2">
-              <label className="flex w-full items-center gap-2.5 rounded-[var(--r-sm)] px-2 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface)] transition-colors cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="u-checkbox"
-                  checked={scopes.includes("*")}
-                  onChange={() => setScopes(toggleScopeList(scopes, "*"))}
-                />
-                <span className="min-w-0 flex-1">
-                  {t("hub.keys.scopeAllLabel")}{" "}
-                  <span className="font-mono text-[11px] font-normal text-[var(--text-3)]">(*)</span>
-                </span>
-              </label>
-
-              {scopes.includes("*") && (
-                <p className="px-2 pb-1 text-[11px] text-[var(--text-3)]">
-                  {t("hub.keys.scopeAllActiveHint")}
-                </p>
-              )}
-
-              <div className="border-t border-[var(--border-1)] pt-1 space-y-1">
-                {providers.map((p) => {
-                  const isWildcard = scopes.includes("*");
-                  const checked = !isWildcard && scopes.includes(p.id);
-                  return (
-                    <label
-                      key={p.id}
-                      className={`flex w-full items-center gap-2.5 rounded-[var(--r-sm)] px-2 py-1.5 text-xs text-[var(--text-1)] hover:bg-[var(--surface)] transition-colors cursor-pointer ${
-                        isWildcard ? "opacity-65 hover:opacity-100" : ""
-                      }`}
-                    >
-                      <input
-                        type="checkbox"
-                        className="u-checkbox"
-                        checked={checked}
-                        onChange={() => setScopes(toggleScopeList(scopes, p.id))}
-                      />
-                      <span className="min-w-0 flex-1 truncate">
-                        {p.name}{" "}
-                        <span className="font-mono text-[11px] text-[var(--text-3)]">({p.id})</span>
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
+          <div className="space-y-2 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] p-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-medium text-[var(--text-2)]">{t("hub.keys.scopes")}</span>
+              <button
+                type="button"
+                onClick={() => setScopesModalState({ mode: "create" })}
+                className="btn-soft-blue inline-flex h-7 shrink-0 whitespace-nowrap items-center gap-1.5 px-2.5 text-xs font-medium"
+              >
+                <Shield className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                <span>{t("hub.keys.configureScopes")}</span>
+              </button>
             </div>
+
+            <ScopeSummaryBadges
+              row={createScopePreviewRow}
+              cmdcodeAccountNameMap={cmdcodeAccountNameMap}
+              codebuddyAccountNameMap={codebuddyAccountNameMap}
+              chatgptAccountNameMap={chatgptAccountNameMap}
+            />
+
+            {!createScopePreviewRow.provider_scopes && (
+              <p className="text-[11px] text-[var(--text-3)]">
+                {scopes.includes("*")
+                  ? t("hub.keys.scopeSummaryAll")
+                  : t("hub.keys.scopeSummaryProvidersOnly")}
+              </p>
+            )}
           </div>
-
-          {hasClaudeProvider && allowsProvider(scopes, "claude") && (
-            <ClaudeScopePicker
-              draft={claudeScopeDraft}
-              onChange={setClaudeScopeDraft}
-              accounts={claudeAccounts}
-            />
-          )}
-
-          {hasCmdCodeProvider && allowsProvider(scopes, "cmdcode") && (
-            <CmdCodeScopePicker
-              draft={cmdcodeScopeDraft}
-              onChange={setCmdcodeScopeDraft}
-              accounts={cmdcodeAccounts}
-            />
-          )}
-
-          {hasCodeBuddyProvider && allowsProvider(scopes, "codebuddy") && (
-            <ProviderAccountScopePicker
-              draft={codebuddyScopeDraft}
-              onChange={setCodebuddyScopeDraft}
-              accounts={codebuddyAccounts}
-              labels={codebuddyScopeLabels}
-              formatPlan={formatCodeBuddyPlan}
-              presetPlans={["intl", "cn"]}
-            />
-          )}
-
-          {hasChatGPTProvider && allowsProvider(scopes, "chatgpt") && (
-            <ProviderAccountScopePicker
-              draft={chatgptScopeDraft}
-              onChange={setChatgptScopeDraft}
-              accounts={chatgptAccounts}
-              labels={chatgptScopeLabels}
-              formatPlan={formatChatGPTPlan}
-              presetPlans={["free", "plus", "pro", "team"]}
-            />
-          )}
 
           <button
             type="submit"
             disabled={creating}
-            className="btn-primary w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 text-xs font-medium disabled:opacity-60 mt-auto"
+            className="btn-primary w-full h-8 inline-flex items-center justify-center gap-1.5 px-3 text-xs font-medium disabled:opacity-60"
           >
             <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{creating ? t("common.saving") : t("hub.keys.new")}</span>
@@ -965,7 +815,7 @@ export function HubApiKeysPage() {
                 onChange={(e) => setSearchQuery(e.target.value)}
                 placeholder={t("hub.keys.searchPlaceholder")}
                 aria-label={t("hub.keys.searchPlaceholder")}
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-8 pr-7 py-1 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)]"
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-8 pr-7 py-1 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)] outline-none focus:border-[var(--accent-border)]"
               />
               {searchQuery && (
                 <button
@@ -1003,116 +853,68 @@ export function HubApiKeysPage() {
         onCancel={() => setRenameTarget(null)}
       />
 
-      <Modal
-        open={editScopesTarget !== null}
-        onClose={() => setEditScopesTarget(null)}
-        title={t("hub.keys.editScopesTitle")}
-        subtitle={editScopesTarget ? editScopesTarget.name || editScopesTarget.masked_key : undefined}
-        maxWidth="max-w-lg"
-        footer={
-          <>
-            <button
-              type="button"
-              onClick={() => setEditScopesTarget(null)}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-[13px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
-            >
-              {t("common.cancel")}
-            </button>
-            <button
-              type="button"
-              disabled={busyId !== "" && busyId === editScopesTarget?.id}
-              onClick={() => void handleSaveScopes()}
-              className="btn-primary px-3.5 py-1.5 text-[13px] font-medium disabled:opacity-50"
-            >
-              {t("common.save")}
-            </button>
-          </>
+      <PromptModal
+        open={copyTarget !== null}
+        title={t("hub.keys.copyRowTitle")}
+        label={t("hub.keys.copyRowLabel", copyTarget?.name || copyTarget?.masked_key || "")}
+        inputType="password"
+        confirmLabel={t("hub.keys.copyRowConfirm")}
+        cancelLabel={t("common.cancel")}
+        busy={copyingKey}
+        onSubmit={(pw) => void handleCopyRowSubmit(pw)}
+        onCancel={() => setCopyTarget(null)}
+      />
+
+      <KeyScopesModal
+        open={scopesModalState !== null}
+        title={
+          scopesModalState?.mode === "edit"
+            ? t("hub.keys.editScopesTitle")
+            : t("hub.keys.configureScopesTitle")
         }
-      >
-        <div className="space-y-3 max-h-[62vh] overflow-y-auto pr-1">
-          <div className="space-y-1 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-2">
-            <label className="flex w-full items-center gap-2.5 rounded-[var(--r-sm)] px-2 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface)] transition-colors cursor-pointer">
-              <input
-                type="checkbox"
-                className="u-checkbox"
-                checked={editScopesDraft.includes("*")}
-                onChange={() => setEditScopesDraft((prev) => toggleScopeList(prev, "*"))}
-              />
-              <span className="min-w-0 flex-1">
-                {t("hub.keys.scopeAllLabel")}{" "}
-                <span className="font-mono text-[11px] font-normal text-[var(--text-3)]">(*)</span>
-              </span>
-            </label>
-            {editScopesDraft.includes("*") && (
-              <p className="px-2 pb-1 text-[11px] text-[var(--text-3)]">
-                {t("hub.keys.scopeAllActiveHint")}
-              </p>
-            )}
-            <div className="border-t border-[var(--border-1)] pt-1 space-y-1">
-              {providers.map((p) => {
-                const isWildcard = editScopesDraft.includes("*");
-                return (
-                  <label
-                    key={p.id}
-                    className={`flex w-full items-center gap-2.5 rounded-[var(--r-sm)] px-2 py-1.5 text-xs text-[var(--text-1)] hover:bg-[var(--surface)] transition-colors cursor-pointer ${
-                      isWildcard ? "opacity-65 hover:opacity-100" : ""
-                    }`}
-                  >
-                    <input
-                      type="checkbox"
-                      className="u-checkbox"
-                      checked={!isWildcard && editScopesDraft.includes(p.id)}
-                      onChange={() => setEditScopesDraft((prev) => toggleScopeList(prev, p.id))}
-                    />
-                    <span className="min-w-0 flex-1 truncate">
-                      {p.name}{" "}
-                      <span className="font-mono text-[11px] text-[var(--text-3)]">({p.id})</span>
-                    </span>
-                  </label>
-                );
-              })}
-            </div>
-          </div>
-
-          {hasClaudeProvider && allowsProvider(editScopesDraft, "claude") && (
-            <ClaudeScopePicker
-              draft={editClaudeScopeDraft}
-              onChange={setEditClaudeScopeDraft}
-              accounts={claudeAccounts}
-            />
-          )}
-
-          {hasCmdCodeProvider && allowsProvider(editScopesDraft, "cmdcode") && (
-            <CmdCodeScopePicker
-              draft={editCmdcodeScopeDraft}
-              onChange={setEditCmdcodeScopeDraft}
-              accounts={cmdcodeAccounts}
-            />
-          )}
-
-          {hasCodeBuddyProvider && allowsProvider(editScopesDraft, "codebuddy") && (
-            <ProviderAccountScopePicker
-              draft={editCodebuddyScopeDraft}
-              onChange={setEditCodebuddyScopeDraft}
-              accounts={codebuddyAccounts}
-              labels={codebuddyScopeLabels}
-              formatPlan={formatCodeBuddyPlan}
-              presetPlans={["intl", "cn"]}
-            />
-          )}
-
-          {hasChatGPTProvider && allowsProvider(editScopesDraft, "chatgpt") && (
-            <ProviderAccountScopePicker
-              draft={editChatgptScopeDraft}
-              onChange={setEditChatgptScopeDraft}
-              accounts={chatgptAccounts}
-              labels={chatgptScopeLabels}
-              formatPlan={formatChatGPTPlan}
-              presetPlans={["free", "plus", "pro", "team"]}
-            />
-          )}
-        </div>
-      </Modal>
+        subtitle={
+          scopesModalState?.mode === "edit"
+            ? scopesModalState.target.name || scopesModalState.target.masked_key
+            : name.trim() || undefined
+        }
+        confirmLabel={
+          scopesModalState?.mode === "edit"
+            ? t("common.save")
+            : t("hub.keys.applyScopes")
+        }
+        busy={
+          scopesModalState?.mode === "edit" &&
+          busyId !== "" &&
+          busyId === scopesModalState.target.id
+        }
+        initialValue={
+          scopesModalState?.mode === "edit"
+            ? {
+                scopes:
+                  scopesModalState.target.scopes.length > 0
+                    ? [...scopesModalState.target.scopes]
+                    : ["*"],
+                claude: extractClaudeScopeDraft(scopesModalState.target.provider_scopes),
+                cmdcode: extractCmdCodeScopeDraft(scopesModalState.target.provider_scopes),
+                codebuddy: extractCodeBuddyScopeDraft(scopesModalState.target.provider_scopes),
+                chatgpt: extractChatGPTScopeDraft(scopesModalState.target.provider_scopes),
+              }
+            : {
+                scopes,
+                claude: claudeScopeDraft,
+                cmdcode: cmdcodeScopeDraft,
+                codebuddy: codebuddyScopeDraft,
+                chatgpt: chatgptScopeDraft,
+              }
+        }
+        providers={providers}
+        claudeAccounts={claudeAccounts}
+        cmdcodeAccounts={cmdcodeAccounts}
+        codebuddyAccounts={codebuddyAccounts}
+        chatgptAccounts={chatgptAccounts}
+        onClose={() => setScopesModalState(null)}
+        onConfirm={handleScopesModalConfirm}
+      />
 
       <ConfirmModal
         open={deleteTarget !== null}

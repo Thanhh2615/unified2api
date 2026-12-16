@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { ArrowUpRight, Play, Plus, RefreshCw, Search, Shield } from "lucide-react";
+import { ArrowUpRight, Play, Plus, RefreshCw, Search, Shield, Terminal } from "lucide-react";
 import { Badge } from "../../../components/Badge";
 import { ChatGPTMark } from "../../../components/BrandMark";
 import { StatusTag } from "../../../components/StatusIndicator";
@@ -16,8 +16,20 @@ import type { ChatGPTAccount, ChatGPTModel, ChatGPTOverview, ChatGPTSettings } f
 
 const PLAN_FILTERS = ["all", "plus", "team", "pro", "free"] as const;
 
+export type ChatGPTMirrorSurface = "chatgpt" | "codex";
+
+export function selectChatGPTMirrorModels(
+  models: readonly ChatGPTModel[],
+  surface: ChatGPTMirrorSurface = "chatgpt",
+): ChatGPTModel[] {
+  if (surface !== "codex") return [...models];
+  const codexModels = models.filter((m) => m.id.toLowerCase().includes("codex"));
+  return codexModels.length > 0 ? codexModels : [...models];
+}
+
 export function ChatGPTMirrorPage({
   embedded = false,
+  surface = "chatgpt",
   railOpen: controlledRailOpen,
   fullscreen: controlledFullscreen,
   onToggleRail,
@@ -26,6 +38,7 @@ export function ChatGPTMirrorPage({
   onAccountsChanged,
 }: {
   embedded?: boolean;
+  surface?: ChatGPTMirrorSurface;
   railOpen?: boolean;
   fullscreen?: boolean;
   onToggleRail?: () => void;
@@ -115,9 +128,16 @@ export function ChatGPTMirrorPage({
     });
   }, [accounts, planFilter, search]);
 
+  const isCodex = surface === "codex";
+
+  const surfaceModels = useMemo(
+    () => selectChatGPTMirrorModels(models, surface),
+    [models, surface],
+  );
+
   const freeKitModels = useMemo<FreeKitModelEntry[]>(
     () =>
-      models.map((m) => ({
+      surfaceModels.map((m) => ({
         id: m.id,
         provider_id: "chatgpt",
         name: m.name || m.id,
@@ -127,7 +147,7 @@ export function ChatGPTMirrorPage({
         visible: m.exposed,
         exposed: m.exposed,
       })),
-    [models],
+    [surfaceModels],
   );
 
   const handleTest = async (acc: ChatGPTAccount) => {
@@ -192,7 +212,16 @@ export function ChatGPTMirrorPage({
     window.location.hash = embedded ? "#free/keys?provider=chatgpt" : "#chatgpt/accounts";
   };
 
-  const meta = getFreeProviderMeta("chatgpt");
+  const meta = useMemo(() => {
+    const base = getFreeProviderMeta("chatgpt");
+    if (!isCodex) return base;
+    return {
+      ...base,
+      name: "Codex",
+      shortName: "Codex",
+      portalUrl: "https://chatgpt.com/codex",
+    };
+  }, [isCodex]);
 
   return (
     <div
@@ -207,9 +236,13 @@ export function ChatGPTMirrorPage({
           <div className="shrink-0 border-b border-[var(--border-1)] bg-[var(--surface-2)] px-3 py-2 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
-                <ChatGPTMark className="h-3.5 w-3.5 shrink-0 text-[var(--text-1)]" />
+                {isCodex ? (
+                  <Terminal className="h-3.5 w-3.5 shrink-0 text-[var(--text-1)]" strokeWidth={1.5} />
+                ) : (
+                  <ChatGPTMark className="h-3.5 w-3.5 shrink-0 text-[var(--text-1)]" />
+                )}
                 <span className="text-xs font-semibold text-[var(--text-1)] truncate">
-                  {t("chatgpt.mirror.railTitle")}
+                  {isCodex ? t("chatgpt.mirror.codexRailTitle") : t("chatgpt.mirror.railTitle")}
                 </span>
                 <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
                   ({activeAccountsCount}/{accounts.length})
@@ -223,7 +256,7 @@ export function ChatGPTMirrorPage({
                   aria-label={t("chatgpt.mirror.manageAccounts")}
                   className="inline-flex h-6 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-1.5 text-[11px] font-medium text-[var(--text-2)] hover:text-[var(--text-1)]"
                 >
-                  <Plus className="h-3 w-3" strokeWidth={1.75} />
+                  <Plus className="h-3 w-3" strokeWidth={1.5} />
                   <span>{t("common.add")}</span>
                 </button>
                 <button
@@ -234,7 +267,7 @@ export function ChatGPTMirrorPage({
                   aria-label={t("common.refresh")}
                   className="inline-flex h-6 w-6 items-center justify-center rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] text-[var(--text-2)] hover:text-[var(--text-1)] disabled:opacity-50"
                 >
-                  <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                  <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} strokeWidth={1.5} />
                 </button>
               </div>
             </div>
@@ -242,27 +275,25 @@ export function ChatGPTMirrorPage({
             <div className="relative">
               <Search
                 className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-3)]"
-                strokeWidth={1.75}
+                strokeWidth={1.5}
               />
               <input
                 type="text"
                 value={search}
                 onChange={(e) => setSearch(e.target.value)}
                 placeholder={t("chatgpt.mirror.searchPlaceholder")}
-                className="h-7 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-7 pr-2 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)]"
+                className="h-7 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-7 pr-2 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)] outline-none focus:border-[var(--accent-border)]"
               />
             </div>
 
-            <div className="flex flex-wrap gap-1">
+            <div className="seg-track flex flex-wrap gap-1 rounded-[var(--r-md)] p-0.5">
               {PLAN_FILTERS.map((plan) => (
                 <button
                   key={plan}
                   type="button"
                   onClick={() => setPlanFilter(plan)}
-                  className={`rounded-[var(--r-sm)] border px-1.5 py-0.5 text-[10.5px] font-medium transition-colors ${
-                    planFilter === plan
-                      ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-                      : "border-[var(--border-1)] bg-[var(--surface)] text-[var(--text-2)] hover:text-[var(--text-1)]"
+                  className={`rounded-[var(--r-sm)] px-1.5 py-0.5 text-[10.5px] transition-colors ${
+                    planFilter === plan ? "seg-tab-active font-semibold" : "seg-tab"
                   }`}
                 >
                   {plan === "all" ? t("chatgpt.accounts.filterAll") : formatChatGPTPlanLabel(plan)}
@@ -318,7 +349,7 @@ export function ChatGPTMirrorPage({
                           aria-label={`${t("chatgpt.accounts.test")}: ${acc.email || acc.name}`}
                           className="rounded-[var(--r-sm)] border border-[var(--border-1)] p-1 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-40"
                         >
-                          <Play className="h-3 w-3" strokeWidth={1.75} />
+                          <Play className="h-3 w-3" strokeWidth={1.5} />
                         </button>
                         {acc.has_refresh_token && (
                           <button
@@ -329,7 +360,7 @@ export function ChatGPTMirrorPage({
                             aria-label={`${t("chatgpt.accounts.refresh")}: ${acc.email || acc.name}`}
                             className="rounded-[var(--r-sm)] border border-[var(--border-1)] p-1 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-40"
                           >
-                            <RefreshCw className={`h-3 w-3 ${isBusy ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                            <RefreshCw className={`h-3 w-3 ${isBusy ? "animate-spin" : ""}`} strokeWidth={1.5} />
                           </button>
                         )}
                       </div>
@@ -356,7 +387,7 @@ export function ChatGPTMirrorPage({
         providerId="chatgpt"
         selectedAccountId={selectedAccountId}
         meta={meta}
-        mark={ChatGPTMark}
+        mark={isCodex ? Terminal : ChatGPTMark}
         readyCount={selectedAccountId ? Number(accounts.some((account) => account.id === selectedAccountId && account.enabled && account.status === "active")) : usableAccountsCount}
         readyBadgeText={selectedAccountId
           ? (accounts.find((account) => account.id === selectedAccountId)?.email || selectedAccountId)
@@ -387,7 +418,7 @@ export function ChatGPTMirrorPage({
               className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-2)] hover:text-[var(--text-1)]"
             >
               <Shield className="h-3.5 w-3.5" strokeWidth={1.5} />
-              <span className="hidden xl:inline">chatgpt.com</span>
+              <span className="hidden xl:inline">{isCodex ? "chatgpt.com/codex" : "chatgpt.com"}</span>
               <ArrowUpRight className="h-3 w-3" strokeWidth={1.5} />
             </a>
           </>

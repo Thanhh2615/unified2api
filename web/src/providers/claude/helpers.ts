@@ -295,6 +295,26 @@ export function filterAndSortPoolAccounts(
   });
 }
 
+export function nextClaudeQuotaResetMs(
+  accounts: readonly ClaudeAccount[],
+  nowMs = Date.now(),
+): number | null {
+  let earliest: number | null = null;
+  for (const acc of accounts) {
+    const windows = acc.usage?.windows;
+    if (!windows) continue;
+    for (const win of [windows["5h"], windows["7d"]]) {
+      const resetsAt = win?.resets_at;
+      if (typeof resetsAt !== "number" || !Number.isFinite(resetsAt) || resetsAt <= 0) continue;
+      const resetMs = resetsAt > 1e12 ? resetsAt : resetsAt * 1000;
+      if (resetMs > nowMs && (earliest === null || resetMs < earliest)) {
+        earliest = resetMs;
+      }
+    }
+  }
+  return earliest;
+}
+
 export function hasMirrorRestartChange(
   initial: ClaudeConfigView["mirror"] | null,
   current: ClaudeConfigView["mirror"] | null,

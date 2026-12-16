@@ -1,11 +1,24 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { AlertTriangle, Link2, Plus, RefreshCw, Save, Shield, Trash2 } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowDownToLine,
+  ArrowUpFromLine,
+  Copy,
+  Link2,
+  Plus,
+  RefreshCw,
+  Save,
+  Search,
+  Shield,
+  Trash2,
+} from "lucide-react";
 import { Badge } from "../../../components/Badge";
-import { ConfirmModal } from "../../../components/ConfirmModal";
+import { ConfirmModal, PromptModal } from "../../../components/ConfirmModal";
 import { Modal } from "../../../components/Modal";
+import { Pagination } from "../../../components/Pagination";
 import { SegmentedMeter } from "../../../components/SegmentedMeter";
 import { useToast } from "../../../components/Toast";
-import { formatDurationMs, formatNumber } from "../../../lib/format";
+import { copyText, formatDurationMs, formatNumber } from "../../../lib/format";
 import { FREE_MIRROR_PROVIDER_IDS } from "../../../lib/routing";
 import { hubPoolApi } from "./api";
 import { BulkActionBar } from "./BulkActionBar";
@@ -38,6 +51,11 @@ const DEFAULT_RESILIENCE: SharedResilienceConfig = {
   single_flight_recovery: true,
 };
 
+const DEFAULT_PAGE_SIZE = 25;
+const PAGE_SIZE_OPTIONS = [20, 25, 50, 100] as const;
+
+type ProxyFilter = "all" | "healthy" | "paused" | "error";
+
 export function FreePoolPage() {
   const { t, locale } = useFreeKitI18n();
   const { pushToast } = useToast();
@@ -50,9 +68,15 @@ export function FreePoolPage() {
   const [probing, setProbing] = useState(false);
   const [savingRes, setSavingRes] = useState(false);
   const [savingProxies, setSavingProxies] = useState(false);
+  const [syncing, setSyncing] = useState<"" | "from" | "to">("");
   const [clearingKey, setClearingKey] = useState("");
   const [elapsedSec, setElapsedSec] = useState(0);
   const [nowMs, setNowMs] = useState(() => Date.now());
+
+  const [search, setSearch] = useState("");
+  const [statusFilter, setStatusFilter] = useState<ProxyFilter>("all");
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_PAGE_SIZE);
 
   const [bulkOpen, setBulkOpen] = useState(false);
   const [bulkText, setBulkText] = useState("");
@@ -64,10 +88,51 @@ export function FreePoolPage() {
   }>({ open: false, proxyIds: [] });
   const [confirmRemoveProxy, setConfirmRemoveProxy] = useState<SharedProxyProfile | null>(null);
   const [removingProxy, setRemovingProxy] = useState(false);
+  const [copyTargets, setCopyTargets] = useState<SharedProxyProfile[] | null>(null);
+  const [copyingProxies, setCopyingProxies] = useState(false);
 
   const selectedProxySet = useMemo(() => new Set(selectedProxyIds), [selectedProxyIds]);
-  const allProxiesSelected =
-    proxies.length > 0 && proxies.every((px) => selectedProxySet.has(px.id));
+
+  const proxyBucket = useCallback((px: SharedProxyProfile): Exclude<ProxyFilter, "all"> => {
+    if (px.paused) return "paused";
+    if (px.last_error) return "error";
+    return "healthy";
+  }, []);
+
+  const counts = useMemo(() => {
+    let healthy = 0;
+    let paused = 0;
+    let error = 0;
+    for (const px of proxies) {
+      const bucket = proxyBucket(px);
+      if (bucket === "healthy") healthy++;
+      else if (bucket === "paused") paused++;
+      else error++;
+    }
+    return { healthy, paused, error };
+  }, [proxies, proxyBucket]);
+
+  const filteredProxies = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return proxies.filter((px) => {
+      if (statusFilter !== "all" && proxyBucket(px) !== statusFilter) return false;
+      if (!q) return true;
+      const haystack = `${px.name} ${px.url} ${px.masked_url ?? ""} ${px.exit_ip ?? ""}`.toLowerCase();
+      return haystack.includes(q);
+    });
+  }, [proxies, search, statusFilter, proxyBucket]);
+
+  const safePage = Math.min(Math.max(1, page), Math.max(1, Math.ceil(filteredProxies.length / Math.max(1, pageSize))));
+  const pagedProxies = useMemo(() => {
+    const start = (safePage - 1) * pageSize;
+    return filteredProxies.slice(start, start + pageSize);
+  }, [filteredProxies, safePage, pageSize]);
+
+  const allFilteredSelected =
+    filteredProxies.length > 0 && filteredProxies.every((px) => selectedProxySet.has(px.id));
+
+  const allPageSelected =
+    pagedProxies.length > 0 && pagedProxies.every((px) => selectedProxySet.has(px.id));
 
   const load = useCallback(
     async (signal?: AbortSignal) => {
@@ -163,6 +228,31 @@ export function FreePoolPage() {
     }
   };
 
+  const executeRemoveSelected = async () => {
+    const removeSet = new Set(selectedProxyIds);
+    if (removeSet.size === 0) return;
+    const remaining = proxies
+      .filter((p) => !removeSet.has(p.id))
+      .map((p) => ({
+        id: p.id,
+        name: p.name,
+        url: p.url,
+        enabled: p.enabled,
+        paused: p.paused,
+      }));
+    setSavingProxies(true);
+    try {
+      const updated = await hubPoolApi.saveProxies(remaining);
+      setProxies(updated);
+      setSelectedProxyIds([]);
+      pushToast(t("freekit.common.saved"), "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setSavingProxies(false);
+    }
+  };
+
   const handleRequestRemoveProxy = (px: SharedProxyProfile) => {
     if ((px.assigned_count ?? 0) > 0) {
       setConfirmRemoveProxy(px);
@@ -177,11 +267,59 @@ export function FreePoolPage() {
     );
   };
 
-  const toggleSelectAllProxies = () => {
-    if (allProxiesSelected) {
-      setSelectedProxyIds([]);
-    } else {
-      setSelectedProxyIds(proxies.map((px) => px.id));
+  const toggleSelectPage = () => {
+    const pageIds = pagedProxies.map((px) => px.id);
+    setSelectedProxyIds((prev) => {
+      if (allPageSelected) {
+        const remove = new Set(pageIds);
+        return prev.filter((id) => !remove.has(id));
+      }
+      return Array.from(new Set([...prev, ...pageIds]));
+    });
+  };
+
+  const toggleSelectFiltered = () => {
+    const filteredIds = filteredProxies.map((px) => px.id);
+    setSelectedProxyIds((prev) => {
+      if (allFilteredSelected) {
+        const remove = new Set(filteredIds);
+        return prev.filter((id) => !remove.has(id));
+      }
+      return Array.from(new Set([...prev, ...filteredIds]));
+    });
+  };
+
+  const handleCopyProxies = async (targets: SharedProxyProfile[]) => {
+    if (targets.length === 0) {
+      pushToast(t("freekit.pool.copyEmpty"), "info");
+      return;
+    }
+    setCopyTargets(targets);
+  };
+
+  const executeCopyProxies = async (password: string) => {
+    if (!copyTargets || copyTargets.length === 0) return;
+    setCopyingProxies(true);
+    try {
+      const revealed = await hubPoolApi.revealProxies(
+        password,
+        copyTargets.map((p) => p.id),
+      );
+      const lines = revealed.map((p) => p.url.trim()).filter(Boolean);
+      setCopyTargets(null);
+      if (lines.length === 0) {
+        pushToast(t("freekit.pool.copyEmpty"), "info");
+        return;
+      }
+      const ok = await copyText(lines.join("\n"));
+      pushToast(
+        ok ? t("freekit.pool.copiedCount", lines.length) : t("common.copyFailed"),
+        ok ? "ok" : "bad",
+      );
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "bad");
+    } finally {
+      setCopyingProxies(false);
     }
   };
 
@@ -212,6 +350,32 @@ export function FreePoolPage() {
       pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
     } finally {
       setSavingProxies(false);
+    }
+  };
+
+  const handleSyncFromOpenCode = async () => {
+    setSyncing("from");
+    try {
+      const res = await hubPoolApi.syncProxiesFromOpenCode();
+      setProxies(res.proxies);
+      pushToast(t("freekit.pool.syncFromDone", res.imported, res.skipped), "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setSyncing("");
+    }
+  };
+
+  const handleSyncToOpenCode = async () => {
+    setSyncing("to");
+    try {
+      const res = await hubPoolApi.syncProxiesToOpenCode();
+      setProxies(res.proxies);
+      pushToast(t("freekit.pool.syncToDone", res.synced), "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setSyncing("");
     }
   };
 
@@ -258,6 +422,8 @@ export function FreePoolPage() {
     setResilience((prev) => ({ ...prev, [field]: Math.max(0, Math.round(n)) }));
   };
 
+  const selectedProxies = proxies.filter((px) => selectedProxySet.has(px.id));
+
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2.5 overflow-y-auto xl:overflow-hidden pb-0.5">
       <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
@@ -277,18 +443,40 @@ export function FreePoolPage() {
             onClick={() => void load()}
             aria-label={t("common.refresh")}
             title={t("common.refresh")}
-            className="inline-flex h-8 w-8 items-center justify-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 w-8 items-center justify-center disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.5} />
+          </button>
+
+          <button
+            type="button"
+            disabled={syncing !== ""}
+            onClick={() => void handleSyncFromOpenCode()}
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
+            title={t("freekit.pool.syncFromOpenCode")}
+          >
+            <ArrowDownToLine className={`h-3.5 w-3.5 ${syncing === "from" ? "animate-pulse" : ""}`} strokeWidth={1.5} />
+            <span>{syncing === "from" ? t("freekit.pool.syncing") : t("freekit.pool.syncFromOpenCode")}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={syncing !== "" || proxies.length === 0}
+            onClick={() => void handleSyncToOpenCode()}
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
+            title={t("freekit.pool.syncToOpenCode")}
+          >
+            <ArrowUpFromLine className={`h-3.5 w-3.5 ${syncing === "to" ? "animate-pulse" : ""}`} strokeWidth={1.5} />
+            <span>{syncing === "to" ? t("freekit.pool.syncing") : t("freekit.pool.syncToOpenCode")}</span>
           </button>
 
           <button
             type="button"
             disabled={probing || proxies.length === 0}
             onClick={() => void handleProbeAll()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-soft-blue inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${probing ? "animate-spin" : ""}`} strokeWidth={1.75} />
+            <RefreshCw className={`h-3.5 w-3.5 ${probing ? "animate-spin" : ""}`} strokeWidth={1.5} />
             <span>{probing ? t("freekit.pool.probing") : t("freekit.pool.probeAll")}</span>
           </button>
 
@@ -297,7 +485,7 @@ export function FreePoolPage() {
             onClick={handleOpenBulk}
             className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
           >
-            <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <Plus className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{t("freekit.pool.bulkPaste")}</span>
           </button>
         </div>
@@ -306,16 +494,16 @@ export function FreePoolPage() {
       {loadError && (
         <div
           role="alert"
-          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]"
+          className="flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]"
         >
           <span className="inline-flex items-center gap-2 min-w-0">
-            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.5} />
             <span className="truncate">{loadError}</span>
           </span>
           <button
             type="button"
             onClick={() => void load()}
-            className="inline-flex h-7 shrink-0 items-center rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex h-7 shrink-0 items-center px-2 text-xs font-medium"
           >
             {t("freekit.common.retry")}
           </button>
@@ -323,179 +511,429 @@ export function FreePoolPage() {
       )}
 
       <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch">
-        <div className="xl:col-span-7 flex flex-col gap-3 min-h-0">
-          <section className="panel-surface flex-1 min-h-0 flex flex-col overflow-hidden">
-            <div className="shrink-0 flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
-              <div className="flex items-baseline gap-2">
-                <h2 className="text-sm font-semibold text-[var(--text-1)]">
-                  {t("freekit.pool.proxiesTitle")}
-                </h2>
-                <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
-                  ({formatNumber(proxies.length, locale)})
-                </span>
-              </div>
-              <span className="text-[11px] text-[var(--text-3)]">{t("freekit.pool.proxiesSub")}</span>
+        {/* Left: Shared Proxy Pool takes full height */}
+        <section className="xl:col-span-7 panel-surface flex flex-col min-h-[360px] xl:min-h-0 overflow-hidden">
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
+            <div className="flex items-baseline gap-2">
+              <h2 className="text-sm font-semibold text-[var(--text-1)]">
+                {t("freekit.pool.proxiesTitle")}
+              </h2>
+              <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
+                ({formatNumber(proxies.length, locale)})
+              </span>
+            </div>
+            <span className="text-[11px] text-[var(--text-3)]">{t("freekit.pool.proxiesSub")}</span>
+          </div>
+
+          {/* Toolbar: search + filter tabs */}
+          <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
+            <div className="relative flex-1 min-w-[180px] max-w-xs">
+              <Search className="pointer-events-none absolute left-2 top-1.5 h-3.5 w-3.5 text-[var(--text-3)]" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => {
+                  setSearch(e.target.value);
+                  setPage(1);
+                }}
+                placeholder={t("freekit.pool.searchPlaceholder")}
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              />
             </div>
 
-            <BulkActionBar
-              selectedCount={selectedProxyIds.length}
-              onClear={() => setSelectedProxyIds([])}
+            <div className="flex flex-wrap items-center gap-1">
+              {(
+                [
+                  ["all", `${t("freekit.pool.filterAll")} (${proxies.length})`],
+                  ["healthy", `${t("freekit.pool.filterHealthy")} (${counts.healthy})`],
+                  ["paused", `${t("freekit.pool.filterPaused")} (${counts.paused})`],
+                  ["error", `${t("freekit.pool.filterError")} (${counts.error})`],
+                ] as const
+              ).map(([key, label]) => (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setStatusFilter(key);
+                    setPage(1);
+                  }}
+                  className={`rounded-[var(--r-md)] border px-2 py-1 text-[11px] font-medium transition-colors ${
+                    statusFilter === key
+                      ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
+                      : "border-[var(--border-1)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)]"
+                  }`}
+                >
+                  {label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {/* Action toolbar */}
+          <div className="shrink-0 flex flex-wrap items-center gap-1.5 border-b border-[var(--border-1)] px-3.5 py-2">
+            <button
+              type="button"
+              disabled={filteredProxies.length === 0}
+              onClick={toggleSelectFiltered}
+              className="btn-secondary inline-flex h-7 items-center px-2 text-[11px] font-medium disabled:opacity-50"
             >
-              <button
-                type="button"
-                onClick={() =>
-                  setAssignModal({
-                    open: true,
-                    proxyIds: selectedProxyIds,
-                    initialMode: selectedProxyIds.length === 1 ? "single" : "one_to_one",
-                  })
-                }
-                className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
-              >
-                <Link2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                <span>{t("freekit.pool.assignSelected")}</span>
-              </button>
-              <button
-                type="button"
-                disabled={probing}
-                onClick={() => void handleProbeAll(selectedProxyIds)}
-                className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
-              >
-                <RefreshCw className={`h-3 w-3 ${probing ? "animate-spin" : ""}`} strokeWidth={1.75} />
-                <span>{t("freekit.pool.probeOne")}</span>
-              </button>
-            </BulkActionBar>
+              {allFilteredSelected ? t("freekit.pool.clearSelection") : t("freekit.bulk.selectAll")}
+            </button>
 
-            <div className="flex-1 min-h-0 overflow-auto">
-              <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-[var(--border-1)] bg-[var(--surface-2)] text-[11px] font-medium text-[var(--text-3)]">
-                    <th className="w-9 pl-3.5 pr-1 py-2">
-                      <input
-                        type="checkbox"
-                        className="u-checkbox"
-                        aria-label={t("freekit.bulk.selectAll")}
-                        disabled={proxies.length === 0}
-                        checked={allProxiesSelected}
-                        onChange={toggleSelectAllProxies}
-                      />
-                    </th>
-                    <th className="px-2.5 py-2">{t("freekit.pool.colHost")}</th>
-                    <th className="px-2.5 py-2">{t("freekit.pool.colType")}</th>
-                    <th className="px-2.5 py-2 text-right">{t("freekit.pool.colAssigned")}</th>
-                    <th className="px-2.5 py-2 text-right">{t("freekit.pool.colLatency")}</th>
-                    <th className="px-2.5 py-2">{t("freekit.pool.colExitIp")}</th>
-                    <th className="px-2.5 py-2">{t("freekit.pool.colStatus")}</th>
-                    <th className="px-3.5 py-2 text-right">{t("freekit.pool.colActions")}</th>
+            <button
+              type="button"
+              disabled={selectedProxies.length === 0}
+              onClick={() => void handleCopyProxies(selectedProxies)}
+              className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
+            >
+              <Copy className="h-3 w-3" strokeWidth={1.75} />
+              <span>{t("freekit.pool.copySelected", selectedProxies.length)}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={filteredProxies.length === 0}
+              onClick={() => void handleCopyProxies(filteredProxies)}
+              className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
+            >
+              <Copy className="h-3 w-3" strokeWidth={1.75} />
+              <span>{t("freekit.pool.copyAll")}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={selectedProxies.length === 0 || savingProxies}
+              onClick={() => void executeRemoveSelected()}
+              className="btn-danger inline-flex h-7 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
+            >
+              <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+              <span>{t("freekit.pool.deleteSelected", selectedProxies.length)}</span>
+            </button>
+          </div>
+
+          <BulkActionBar
+            selectedCount={selectedProxyIds.length}
+            onClear={() => setSelectedProxyIds([])}
+          >
+            <button
+              type="button"
+              onClick={() =>
+                setAssignModal({
+                  open: true,
+                  proxyIds: selectedProxyIds,
+                  initialMode: selectedProxyIds.length === 1 ? "single" : "one_to_one",
+                })
+              }
+              className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
+            >
+              <Link2 className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>{t("freekit.pool.assignSelected")}</span>
+            </button>
+            <button
+              type="button"
+              disabled={probing}
+              onClick={() => void handleProbeAll(selectedProxyIds)}
+              className="btn-soft-blue inline-flex h-7 items-center gap-1 px-2 text-xs font-medium disabled:opacity-50"
+            >
+              <RefreshCw className={`h-3 w-3 ${probing ? "animate-spin" : ""}`} strokeWidth={1.5} />
+              <span>{t("freekit.pool.probeOne")}</span>
+            </button>
+          </BulkActionBar>
+
+          <div className="flex-1 min-h-0 overflow-auto">
+            <table className="w-full border-collapse text-left text-xs">
+              <thead className="sticky top-0 z-10">
+                <tr className="border-b border-[var(--border-1)] bg-[var(--surface-2)] text-[11px] font-medium text-[var(--text-3)]">
+                  <th className="w-9 pl-3.5 pr-1 py-2">
+                    <input
+                      type="checkbox"
+                      className="u-checkbox"
+                      aria-label={t("freekit.pool.selectPage")}
+                      disabled={pagedProxies.length === 0}
+                      checked={allPageSelected}
+                      onChange={toggleSelectPage}
+                    />
+                  </th>
+                  <th className="px-2.5 py-2">{t("freekit.pool.colHost")}</th>
+                  <th className="px-2.5 py-2">{t("freekit.pool.colType")}</th>
+                  <th className="px-2.5 py-2 text-right">{t("freekit.pool.colAssigned")}</th>
+                  <th className="px-2.5 py-2 text-right">{t("freekit.pool.colLatency")}</th>
+                  <th className="px-2.5 py-2">{t("freekit.pool.colExitIp")}</th>
+                  <th className="px-2.5 py-2">{t("freekit.pool.colStatus")}</th>
+                  <th className="px-3.5 py-2 text-right">{t("freekit.pool.colActions")}</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[var(--border-1)]">
+                {pagedProxies.length === 0 ? (
+                  <tr>
+                    <td colSpan={8} className="px-4 py-6 text-center text-xs text-[var(--text-3)]">
+                      {loading
+                        ? t("common.loading")
+                        : proxies.length === 0
+                          ? t("freekit.pool.proxiesEmpty")
+                          : t("freekit.pool.noMatch")}
+                    </td>
                   </tr>
-                </thead>
-                <tbody className="divide-y divide-[var(--border-1)]">
-                  {proxies.length === 0 ? (
-                    <tr>
-                      <td colSpan={8} className="px-4 py-6 text-center text-xs text-[var(--text-3)]">
-                        {loading ? t("common.loading") : t("freekit.pool.proxiesEmpty")}
-                      </td>
-                    </tr>
-                  ) : (
-                    proxies.map((px) => {
-                      const pxStatus = px.paused ? "degraded" : px.last_error ? "error" : px.enabled ? "ok" : "disabled";
-                      const pxType = px.type || (px.url.startsWith("socks5") ? "socks5" : "http");
-                      const checked = selectedProxySet.has(px.id);
-                      const assignedCount = px.assigned_count ?? 0;
-                      const breakdown = formatAssignedBreakdown(px);
-                      return (
-                        <tr
-                          key={px.id}
-                          className={checked ? "bg-[var(--accent-soft)]/50" : "hover:bg-[var(--surface-2)]"}
+                ) : (
+                  pagedProxies.map((px) => {
+                    const pxStatus = px.paused ? "degraded" : px.last_error ? "error" : px.enabled ? "ok" : "disabled";
+                    const pxType = px.type || (px.url.startsWith("socks5") ? "socks5" : "http");
+                    const checked = selectedProxySet.has(px.id);
+                    const assignedCount = px.assigned_count ?? 0;
+                    const breakdown = formatAssignedBreakdown(px);
+                    return (
+                      <tr
+                        key={px.id}
+                        className={checked ? "bg-[var(--accent-soft)]/50" : "hover:bg-[var(--surface-2)]"}
+                      >
+                        <td className="w-9 pl-3.5 pr-1 py-2">
+                          <input
+                            type="checkbox"
+                            className="u-checkbox"
+                            aria-label={px.name || px.masked_url || px.url}
+                            checked={checked}
+                            onChange={() => toggleSelectProxy(px.id)}
+                          />
+                        </td>
+                        <td className="px-2.5 py-2 font-mono text-xs text-[var(--text-1)] break-all">
+                          {px.masked_url ?? px.url}
+                        </td>
+                        <td className="px-2.5 py-2">
+                          <Badge tone={pxType === "rotating" ? "accent" : "neutral"}>{pxType}</Badge>
+                        </td>
+                        <td
+                          className="px-2.5 py-2 text-right font-mono tabular-nums"
+                          title={breakdown || undefined}
                         >
-                          <td className="w-9 pl-3.5 pr-1 py-2">
-                            <input
-                              type="checkbox"
-                              className="u-checkbox"
-                              aria-label={px.name || px.masked_url || px.url}
-                              checked={checked}
-                              onChange={() => toggleSelectProxy(px.id)}
-                            />
-                          </td>
-                          <td className="px-2.5 py-2 font-mono text-xs text-[var(--text-1)]">
-                            {px.masked_url ?? px.url}
-                          </td>
-                          <td className="px-2.5 py-2">
-                            <Badge tone={pxType === "rotating" ? "accent" : "neutral"}>{pxType}</Badge>
-                          </td>
-                          <td
-                            className="px-2.5 py-2 text-right font-mono tabular-nums"
-                            title={breakdown || undefined}
-                          >
-                            <div className="inline-flex flex-col items-end">
-                              <Badge tone={assignedCount > 0 ? "accent" : "neutral"}>
-                                {formatNumber(assignedCount, locale)}
-                              </Badge>
-                              {breakdown && (
-                                <span className="mt-0.5 text-[10px] text-[var(--text-3)] max-w-[130px] truncate">
-                                  {breakdown}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="px-2.5 py-2 text-right font-mono tabular-nums text-[var(--text-2)]">
-                            {px.latency_ms && px.latency_ms > 0 ? formatDurationMs(px.latency_ms) : "—"}
-                          </td>
-                          <td className="px-2.5 py-2 font-mono text-xs text-[var(--text-3)]">
-                            {px.exit_ip || "—"}
-                          </td>
-                          <td className="px-2.5 py-2">
-                            <Badge tone={freekitStatusTone(pxStatus)}>{t(`status.${pxStatus}`)}</Badge>
-                          </td>
-                          <td className="px-3.5 py-2 text-right whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  setAssignModal({
-                                    open: true,
-                                    proxyIds: [px.id],
-                                    initialMode: "single",
-                                  })
-                                }
-                                className="inline-flex h-7 items-center rounded-[var(--r-md)] px-2 text-xs text-[var(--accent-text)] hover:bg-[var(--surface)]"
-                              >
-                                {t("freekit.pool.assignOne")}
-                              </button>
-                              <button
-                                type="button"
-                                disabled={probing}
-                                onClick={() => void handleProbeAll([px.id])}
-                                className="inline-flex h-7 items-center rounded-[var(--r-md)] px-2 text-xs text-[var(--text-2)] hover:bg-[var(--surface)] hover:text-[var(--text-1)] disabled:opacity-50"
-                              >
-                                {t("freekit.pool.probeOne")}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleRequestRemoveProxy(px)}
-                                className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--r-md)] text-[var(--text-3)] hover:bg-[var(--bad-bg)] hover:text-[var(--bad)]"
-                                title={t("freekit.pool.removeOne")}
-                                aria-label={t("freekit.pool.removeOne")}
-                              >
-                                <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
-                              </button>
-                            </div>
-                          </td>
-                        </tr>
-                      );
-                    })
-                  )}
-                </tbody>
-              </table>
+                          <div className="inline-flex flex-col items-end">
+                            <Badge tone={assignedCount > 0 ? "accent" : "neutral"}>
+                              {formatNumber(assignedCount, locale)}
+                            </Badge>
+                            {breakdown && (
+                              <span className="mt-0.5 text-[10px] text-[var(--text-3)] max-w-[130px] truncate">
+                                {breakdown}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-2.5 py-2 text-right font-mono tabular-nums text-[var(--text-2)]">
+                          {px.latency_ms && px.latency_ms > 0 ? formatDurationMs(px.latency_ms) : "—"}
+                        </td>
+                        <td className="px-2.5 py-2 font-mono text-xs text-[var(--text-3)]">
+                          {px.exit_ip || "—"}
+                        </td>
+                        <td className="px-2.5 py-2">
+                          <Badge tone={freekitStatusTone(pxStatus)}>{t(`status.${pxStatus}`)}</Badge>
+                        </td>
+                        <td className="px-3.5 py-2 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setAssignModal({
+                                  open: true,
+                                  proxyIds: [px.id],
+                                  initialMode: "single",
+                                })
+                              }
+                              className="btn-soft-blue inline-flex h-7 items-center px-2 text-xs font-medium"
+                            >
+                              {t("freekit.pool.assignOne")}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={probing}
+                              onClick={() => void handleProbeAll([px.id])}
+                              className="btn-secondary inline-flex h-7 items-center px-2 text-xs font-medium disabled:opacity-50"
+                            >
+                              {t("freekit.pool.probeOne")}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => handleRequestRemoveProxy(px)}
+                              className="btn-danger inline-flex h-7 w-7 items-center justify-center"
+                              title={t("freekit.pool.removeOne")}
+                              aria-label={t("freekit.pool.removeOne")}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })
+                )}
+              </tbody>
+            </table>
+          </div>
+
+          <div className="shrink-0 border-t border-[var(--border-1)] px-3.5 py-2">
+            <Pagination
+              page={safePage}
+              total={filteredProxies.length}
+              pageSize={pageSize}
+              onPageChange={setPage}
+              pageSizeOptions={PAGE_SIZE_OPTIONS}
+              onPageSizeChange={(size) => {
+                setPageSize(size);
+                setPage(1);
+              }}
+              prevLabel={t("freekit.pool.prev")}
+              nextLabel={t("freekit.pool.next")}
+              perPageLabel={t("freekit.pool.perPage")}
+            />
+          </div>
+
+          <div className="shrink-0 flex items-start gap-2 border-t border-[var(--border-1)] bg-[var(--surface-2)] px-3.5 py-2 text-[11px] text-[var(--text-2)]">
+            <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warn)]" strokeWidth={1.75} />
+            <span>{t("freekit.pool.proxiesWarning")}</span>
+          </div>
+        </section>
+
+        {/* Right column: Resilience (top) + Global Cooldowns (bottom-right) */}
+        <div className="xl:col-span-5 flex flex-col gap-3 min-h-0">
+          <form
+            onSubmit={(e) => void handleSaveResilience(e)}
+            className="panel-surface shrink-0 flex flex-col min-h-0 overflow-hidden"
+          >
+            <div className="shrink-0 flex items-center justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
+              <h2 className="text-sm font-semibold text-[var(--text-1)]">
+                {t("freekit.pool.resilienceTitle")}
+              </h2>
+              <button
+                type="submit"
+                disabled={savingRes}
+                className="btn-primary inline-flex h-7 items-center gap-1 px-2.5 text-xs font-medium disabled:opacity-50"
+              >
+                <Save className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>{savingRes ? t("freekit.common.saving") : t("freekit.common.save")}</span>
+              </button>
             </div>
 
-            <div className="shrink-0 flex items-start gap-2 border-t border-[var(--border-1)] bg-[var(--surface-2)] px-3.5 py-2 text-[11px] text-[var(--text-2)]">
-              <Shield className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[var(--warn)]" strokeWidth={1.75} />
-              <span>{t("freekit.pool.proxiesWarning")}</span>
-            </div>
-          </section>
+            <div className="p-3.5 flex flex-col gap-3.5">
+              <div className="grid grid-cols-2 gap-2.5">
+                <label className="block space-y-1">
+                  <span className="block text-xs text-[var(--text-2)]">
+                    {t("freekit.pool.baseCooldown")}
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={resilience.base_cooldown_sec}
+                    onChange={(e) => updateResNumber("base_cooldown_sec", e.target.value)}
+                    className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
+                  />
+                </label>
 
-          {/* Global Cooldowns Table stacked tightly in the left operational column */}
+                <label className="block space-y-1">
+                  <span className="block text-xs text-[var(--text-2)]">
+                    {t("freekit.pool.maxBackoff")}
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    max={10}
+                    value={resilience.max_backoff_steps}
+                    onChange={(e) => updateResNumber("max_backoff_steps", e.target.value)}
+                    className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="block text-xs text-[var(--text-2)]">
+                    {t("freekit.pool.retryAfterCap")}
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={resilience.retry_after_max_sec}
+                    onChange={(e) => updateResNumber("retry_after_max_sec", e.target.value)}
+                    className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="block text-xs text-[var(--text-2)]">
+                    {t("freekit.pool.authThreshold")}
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={resilience.auth_failure_threshold}
+                    onChange={(e) => updateResNumber("auth_failure_threshold", e.target.value)}
+                    className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="block text-xs text-[var(--text-2)]">
+                    {t("freekit.pool.cbThreshold")}
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={resilience.cb_failure_threshold}
+                    onChange={(e) => updateResNumber("cb_failure_threshold", e.target.value)}
+                    className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
+                  />
+                </label>
+
+                <label className="block space-y-1">
+                  <span className="block text-xs text-[var(--text-2)]">
+                    {t("freekit.pool.cbReset")}
+                  </span>
+                  <input
+                    type="number"
+                    min={1}
+                    value={resilience.cb_reset_sec}
+                    onChange={(e) => updateResNumber("cb_reset_sec", e.target.value)}
+                    className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
+                  />
+                </label>
+
+                <label className="block space-y-1 col-span-2">
+                  <span className="block text-xs text-[var(--text-2)]">
+                    {t("freekit.pool.recoveryProbe")}
+                  </span>
+                  <input
+                    type="number"
+                    min={5}
+                    value={resilience.recovery_probe_sec}
+                    onChange={(e) => updateResNumber("recovery_probe_sec", e.target.value)}
+                    className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
+                  />
+                </label>
+              </div>
+
+              <div className="space-y-2 border-t border-[var(--border-1)] pt-2.5">
+                <label className="flex items-center gap-2 text-xs text-[var(--text-2)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="u-checkbox"
+                    checked={resilience.auto_pause_proxy !== false}
+                    onChange={(e) =>
+                      setResilience((prev) => ({ ...prev, auto_pause_proxy: e.target.checked }))
+                    }
+                  />
+                  <span>{t("freekit.pool.autoPauseProxy")}</span>
+                </label>
+
+                <label className="flex items-center gap-2 text-xs text-[var(--text-2)] cursor-pointer">
+                  <input
+                    type="checkbox"
+                    className="u-checkbox"
+                    checked={resilience.single_flight_recovery !== false}
+                    onChange={(e) =>
+                      setResilience((prev) => ({ ...prev, single_flight_recovery: e.target.checked }))
+                    }
+                  />
+                  <span>{t("freekit.pool.singleFlight")}</span>
+                </label>
+              </div>
+            </div>
+          </form>
+
+          {/* Global Cooldowns panel placed bottom-right to give Proxy table full vertical space */}
           <section className="panel-surface flex-1 min-h-0 flex flex-col overflow-hidden">
             <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
               <div className="flex flex-wrap items-baseline gap-2">
@@ -511,7 +949,7 @@ export function FreePoolPage() {
                 type="button"
                 disabled={cooldowns.length === 0 || clearingKey !== ""}
                 onClick={() => void handleClearCooldown()}
-                className="inline-flex h-7 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                className="btn-danger inline-flex h-7 items-center px-2.5 text-xs font-medium disabled:opacity-50"
               >
                 {t("freekit.pool.clearAll")}
               </button>
@@ -519,14 +957,14 @@ export function FreePoolPage() {
 
             <div className="flex-1 min-h-0 overflow-auto">
               <table className="w-full border-collapse text-left text-xs">
-                <thead>
-                  <tr className="border-b border-[var(--border-1)] bg-[var(--surface-2)] text-[11px] font-medium text-[var(--text-3)]">
-                    <th className="px-3.5 py-2">{t("freekit.pool.colCdProvider")}</th>
-                    <th className="px-3.5 py-2">{t("freekit.pool.colCdGroup")}</th>
-                    <th className="px-3.5 py-2">{t("freekit.pool.colCdScope")}</th>
-                    <th className="px-3.5 py-2">{t("freekit.pool.colCdRemaining")}</th>
-                    <th className="px-3.5 py-2 text-right">{t("freekit.pool.colCdReset")}</th>
-                    <th className="px-3.5 py-2 text-right">{t("freekit.pool.colActions")}</th>
+                <thead className="sticky top-0 z-10">
+                  <tr className="border-b border-[var(--border-2)] bg-[var(--surface-2)] text-[11px] font-medium text-[var(--text-2)]">
+                    <th className="px-3 py-2">{t("freekit.pool.colCdProvider")}</th>
+                    <th className="px-3 py-2">{t("freekit.pool.colCdGroup")}</th>
+                    <th className="px-3 py-2">{t("freekit.pool.colCdScope")}</th>
+                    <th className="px-3 py-2">{t("freekit.pool.colCdRemaining")}</th>
+                    <th className="px-3 py-2 text-right">{t("freekit.pool.colCdReset")}</th>
+                    <th className="px-3 py-2 text-right">{t("freekit.pool.colActions")}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-1)]">
@@ -551,9 +989,9 @@ export function FreePoolPage() {
                       const tone = hasRatio ? (pct >= 95 ? "bad" : pct >= 70 ? "warn" : "primary") : "warn";
                       return (
                         <tr key={cd.id ?? `${cd.provider_id}-${idx}`} className="hover:bg-[var(--surface-2)]">
-                          <td className="px-3.5 py-2">
+                          <td className="px-3 py-2">
                             <div className="flex items-center gap-2">
-                              <Mark className="h-3.5 w-3.5 shrink-0 text-[var(--text-2)]" strokeWidth={1.75} />
+                              <Mark className="h-3.5 w-3.5 shrink-0 text-[var(--text-2)]" strokeWidth={1.5} />
                               <div>
                                 <div className="font-medium text-[var(--text-1)]">
                                   {cd.provider_name || meta.name}
@@ -564,18 +1002,18 @@ export function FreePoolPage() {
                               </div>
                             </div>
                           </td>
-                          <td className="px-3.5 py-2 font-mono text-xs text-[var(--text-1)]">
+                          <td className="px-3 py-2 font-mono text-xs text-[var(--text-1)]">
                             {cd.quota_group || cd.key_name || cd.key_id || "—"}
                             {cd.model && (
                               <div className="text-[11px] text-[var(--text-3)]">{cd.model}</div>
                             )}
                           </td>
-                          <td className="px-3.5 py-2">
+                          <td className="px-3 py-2">
                             <Badge tone="neutral">{cd.scope}</Badge>
                           </td>
-                          <td className="px-3.5 py-2 min-w-[160px]">
+                          <td className="px-3 py-2 min-w-[130px]">
                             <div className="flex items-center gap-2">
-                              <div className="w-16 shrink-0">
+                              <div className="w-14 shrink-0">
                                 <SegmentedMeter value={pct} max={100} segments={8} tone={tone} size="xs" />
                               </div>
                               <span className="font-mono text-[11px] text-[var(--text-2)] tabular-nums shrink-0">
@@ -586,15 +1024,15 @@ export function FreePoolPage() {
                               </span>
                             </div>
                           </td>
-                          <td className="px-3.5 py-2 text-right font-mono tabular-nums text-[var(--text-1)]">
+                          <td className="px-3 py-2 text-right font-mono tabular-nums text-[var(--text-1)]">
                             {remainingDisplay}
                           </td>
-                          <td className="px-3.5 py-2 text-right whitespace-nowrap">
+                          <td className="px-3 py-2 text-right whitespace-nowrap">
                             <button
                               type="button"
                               disabled={clearingKey !== ""}
                               onClick={() => void handleClearCooldown(cd)}
-                              className="inline-flex h-7 items-center rounded-[var(--r-md)] px-2 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface)] hover:text-[var(--text-1)] disabled:opacity-50"
+                              className="btn-secondary inline-flex h-7 items-center px-2 text-xs font-medium disabled:opacity-50"
                             >
                               {t("freekit.pool.clearOne")}
                             </button>
@@ -608,147 +1046,6 @@ export function FreePoolPage() {
             </div>
           </section>
         </div>
-
-        <form
-          onSubmit={(e) => void handleSaveResilience(e)}
-          className="panel-surface xl:col-span-5 flex flex-col min-h-0 overflow-hidden"
-        >
-          <div className="shrink-0 flex items-center justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
-            <h2 className="text-sm font-semibold text-[var(--text-1)]">
-              {t("freekit.pool.resilienceTitle")}
-            </h2>
-            <button
-              type="submit"
-              disabled={savingRes}
-              className="btn-primary inline-flex h-7 items-center gap-1 px-2.5 text-xs font-medium disabled:opacity-50"
-            >
-              <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>{savingRes ? t("freekit.common.saving") : t("freekit.common.save")}</span>
-            </button>
-          </div>
-
-          <div className="flex-1 min-h-0 overflow-y-auto p-3.5 flex flex-col gap-3.5">
-            <div className="grid grid-cols-2 gap-2.5">
-              <label className="block space-y-1">
-                <span className="block text-xs text-[var(--text-2)]">
-                  {t("freekit.pool.baseCooldown")}
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  value={resilience.base_cooldown_sec}
-                  onChange={(e) => updateResNumber("base_cooldown_sec", e.target.value)}
-                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="block text-xs text-[var(--text-2)]">
-                  {t("freekit.pool.maxBackoff")}
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  max={10}
-                  value={resilience.max_backoff_steps}
-                  onChange={(e) => updateResNumber("max_backoff_steps", e.target.value)}
-                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="block text-xs text-[var(--text-2)]">
-                  {t("freekit.pool.retryAfterCap")}
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  value={resilience.retry_after_max_sec}
-                  onChange={(e) => updateResNumber("retry_after_max_sec", e.target.value)}
-                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="block text-xs text-[var(--text-2)]">
-                  {t("freekit.pool.authThreshold")}
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  value={resilience.auth_failure_threshold}
-                  onChange={(e) => updateResNumber("auth_failure_threshold", e.target.value)}
-                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="block text-xs text-[var(--text-2)]">
-                  {t("freekit.pool.cbThreshold")}
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  value={resilience.cb_failure_threshold}
-                  onChange={(e) => updateResNumber("cb_failure_threshold", e.target.value)}
-                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
-                />
-              </label>
-
-              <label className="block space-y-1">
-                <span className="block text-xs text-[var(--text-2)]">
-                  {t("freekit.pool.cbReset")}
-                </span>
-                <input
-                  type="number"
-                  min={1}
-                  value={resilience.cb_reset_sec}
-                  onChange={(e) => updateResNumber("cb_reset_sec", e.target.value)}
-                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
-                />
-              </label>
-
-              <label className="block space-y-1 col-span-2">
-                <span className="block text-xs text-[var(--text-2)]">
-                  {t("freekit.pool.recoveryProbe")}
-                </span>
-                <input
-                  type="number"
-                  min={5}
-                  value={resilience.recovery_probe_sec}
-                  onChange={(e) => updateResNumber("recovery_probe_sec", e.target.value)}
-                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
-                />
-              </label>
-            </div>
-
-            <div className="space-y-2 border-t border-[var(--border-1)] pt-2.5">
-              <label className="flex items-center gap-2 text-xs text-[var(--text-2)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="u-checkbox"
-                  checked={resilience.auto_pause_proxy !== false}
-                  onChange={(e) =>
-                    setResilience((prev) => ({ ...prev, auto_pause_proxy: e.target.checked }))
-                  }
-                />
-                <span>{t("freekit.pool.autoPauseProxy")}</span>
-              </label>
-
-              <label className="flex items-center gap-2 text-xs text-[var(--text-2)] cursor-pointer">
-                <input
-                  type="checkbox"
-                  className="u-checkbox"
-                  checked={resilience.single_flight_recovery !== false}
-                  onChange={(e) =>
-                    setResilience((prev) => ({ ...prev, single_flight_recovery: e.target.checked }))
-                  }
-                />
-                <span>{t("freekit.pool.singleFlight")}</span>
-              </label>
-            </div>
-          </div>
-        </form>
       </div>
 
       <Modal
@@ -765,7 +1062,7 @@ export function FreePoolPage() {
               type="button"
               disabled={savingProxies}
               onClick={() => setBulkOpen(false)}
-              className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium"
             >
               {t("common.cancel")}
             </button>
@@ -829,6 +1126,20 @@ export function FreePoolPage() {
           }
         }}
         onCancel={() => setConfirmRemoveProxy(null)}
+      />
+
+      <PromptModal
+        open={copyTargets !== null}
+        title={t("freekit.pool.copyPromptTitle")}
+        label={t("freekit.pool.copyPromptLabel", copyTargets?.length ?? 0)}
+        inputType="password"
+        confirmLabel={t("freekit.pool.copyPromptConfirm")}
+        cancelLabel={t("common.cancel")}
+        busy={copyingProxies}
+        onSubmit={(pw) => void executeCopyProxies(pw)}
+        onCancel={() => {
+          if (!copyingProxies) setCopyTargets(null);
+        }}
       />
     </div>
   );

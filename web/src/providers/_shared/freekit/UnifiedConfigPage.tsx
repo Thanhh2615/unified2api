@@ -191,9 +191,9 @@ export function UnifiedConfigPage({
                 onClick={reloadConfig}
                 aria-label={t("common.refresh")}
                 title={t("common.refresh")}
-                className="inline-flex h-7 w-7 items-center justify-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+                className="btn-secondary inline-flex h-7 w-7 items-center justify-center disabled:opacity-50"
               >
-                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.5} />
               </button>
             )}
 
@@ -203,9 +203,9 @@ export function UnifiedConfigPage({
                 onClick={() =>
                   navigateFreeRoute("free", "mirror", { provider: activeProvider }, onNavigate)
                 }
-                className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                className="btn-soft-blue inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
               >
-                <Globe className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <Globe className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{t("freekit.config.openMirror")}</span>
               </button>
             ) : (
@@ -214,9 +214,9 @@ export function UnifiedConfigPage({
                 onClick={() =>
                   navigateFreeRoute("hub", "playground", { provider: activeProvider }, onNavigate)
                 }
-                className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                className="btn-soft-blue inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
               >
-                <Play className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <Play className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{t("freekit.config.openPlayground")}</span>
               </button>
             )}
@@ -228,7 +228,7 @@ export function UnifiedConfigPage({
                 onClick={() => void handleSave()}
                 className="btn-primary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
               >
-                <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <Save className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{saving ? t("freekit.common.saving") : t("freekit.common.save")}</span>
               </button>
             )}
@@ -262,7 +262,7 @@ export function UnifiedConfigPage({
           <button
             type="button"
             onClick={reloadConfig}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
           >
             {t("freekit.common.retry")}
           </button>
@@ -272,20 +272,20 @@ export function UnifiedConfigPage({
           {t("common.loading")}
         </div>
       ) : (
-        <div className="flex-1 min-h-0 overflow-y-auto xl:overflow-hidden">
-          <div className="grid grid-cols-1 xl:grid-cols-12 gap-3 items-stretch xl:h-full">
+        <div className="flex-1 min-h-0 overflow-y-auto pr-0.5">
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5 items-start">
             <form
               onSubmit={(e) => void handleSave(e)}
-              className="panel-surface xl:col-span-7 flex flex-col min-h-0 overflow-hidden"
+              className="panel-surface p-3.5 space-y-3"
             >
-              <div className="shrink-0 flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border-1)] pb-2">
                 <h2 className="text-sm font-semibold text-[var(--text-1)]">
                   {t("freekit.config.channelTitle", meta.name)}
                 </h2>
                 <span className="text-[11px] text-[var(--text-3)]">{t("freekit.config.channelSub")}</span>
               </div>
 
-              <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3">
+              <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="inline-flex items-center gap-2 text-xs font-medium text-[var(--text-1)] cursor-pointer">
                     <input
@@ -311,25 +311,25 @@ export function UnifiedConfigPage({
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                   <label className="block space-y-1 sm:col-span-2">
-                    <span className="block text-xs text-[var(--text-2)]">
+                    <span className="block text-xs font-medium text-[var(--text-2)]">
                       {t("freekit.config.baseUrl")}
                     </span>
                     <input
                       type="text"
                       value={config.base_url}
                       onChange={(e) => setConfig({ ...config, base_url: e.target.value })}
-                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                     />
                   </label>
 
                   <label className="block space-y-1">
-                    <span className="block text-xs text-[var(--text-2)]">
+                    <span className="block text-xs font-medium text-[var(--text-2)]">
                       {t("freekit.config.strategy")}
                     </span>
                     <select
                       value={config.strategy}
                       onChange={(e) => setConfig({ ...config, strategy: e.target.value })}
-                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                     >
                       {STRATEGIES.map((s) => (
                         <option key={s} value={s}>
@@ -340,13 +340,13 @@ export function UnifiedConfigPage({
                   </label>
 
                   <label className="block space-y-1">
-                    <span className="block text-xs text-[var(--text-2)]">
+                    <span className="block text-xs font-medium text-[var(--text-2)]">
                       {t("freekit.config.proxyMode")}
                     </span>
                     <select
                       value={config.proxy_mode}
                       onChange={(e) => setConfig({ ...config, proxy_mode: e.target.value })}
-                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                     >
                       {PROXY_MODES.map((m) => (
                         <option key={m} value={m}>
@@ -359,7 +359,7 @@ export function UnifiedConfigPage({
 
                 <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                   <label className="block space-y-1">
-                    <span className="flex items-center justify-between gap-1 text-xs text-[var(--text-2)]">
+                    <span className="flex items-center justify-between gap-1 text-xs font-medium text-[var(--text-2)]">
                       <span className="truncate">{t("freekit.config.defaultRpm")}</span>
                       <span className="font-mono text-[10.5px] text-[var(--text-3)] shrink-0">rpm</span>
                     </span>
@@ -370,12 +370,12 @@ export function UnifiedConfigPage({
                       onChange={(e) =>
                         setConfig({ ...config, default_rpm: Number(e.target.value) || 1 })
                       }
-                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
+                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
                     />
                   </label>
 
                   <label className="block space-y-1">
-                    <span className="flex items-center justify-between gap-1 text-xs text-[var(--text-2)]">
+                    <span className="flex items-center justify-between gap-1 text-xs font-medium text-[var(--text-2)]">
                       <span className="truncate">{t("freekit.config.maxConc")}</span>
                       <span className="font-mono text-[10.5px] text-[var(--text-3)] shrink-0">slots</span>
                     </span>
@@ -386,12 +386,12 @@ export function UnifiedConfigPage({
                       onChange={(e) =>
                         setConfig({ ...config, max_concurrency: Number(e.target.value) || 1 })
                       }
-                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
+                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
                     />
                   </label>
 
                   <label className="block space-y-1">
-                    <span className="flex items-center justify-between gap-1 text-xs text-[var(--text-2)]">
+                    <span className="flex items-center justify-between gap-1 text-xs font-medium text-[var(--text-2)]">
                       <span className="truncate">{t("freekit.config.maxBodyBytes")}</span>
                       <span className="font-mono text-[10.5px] text-[var(--text-3)] tabular-nums shrink-0">
                         {formatBytes(config.max_body_bytes ?? 8 * 1024 * 1024)}
@@ -407,7 +407,7 @@ export function UnifiedConfigPage({
                           max_body_bytes: Number(e.target.value) || 8 * 1024 * 1024,
                         })
                       }
-                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
+                      className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
                     />
                   </label>
                 </div>
@@ -415,7 +415,7 @@ export function UnifiedConfigPage({
                 {activeProvider === "openrouter" && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                     <label className="block space-y-1">
-                      <span className="block text-xs text-[var(--text-2)]">
+                      <span className="block text-xs font-medium text-[var(--text-2)]">
                         {t("freekit.config.referer")}
                       </span>
                       <input
@@ -423,11 +423,11 @@ export function UnifiedConfigPage({
                         value={config.referer ?? ""}
                         onChange={(e) => setConfig({ ...config, referer: e.target.value })}
                         placeholder="https://unified2api.local"
-                        className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                        className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                       />
                     </label>
                     <label className="block space-y-1">
-                      <span className="block text-xs text-[var(--text-2)]">
+                      <span className="block text-xs font-medium text-[var(--text-2)]">
                         {t("freekit.config.siteTitle")}
                       </span>
                       <input
@@ -435,7 +435,7 @@ export function UnifiedConfigPage({
                         value={config.title ?? ""}
                         onChange={(e) => setConfig({ ...config, title: e.target.value })}
                         placeholder="unified2api"
-                        className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+                        className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                       />
                     </label>
                   </div>
@@ -447,9 +447,9 @@ export function UnifiedConfigPage({
                       <span className="inline-flex items-center gap-1.5">
                         <ChevronRight
                           className="h-3.5 w-3.5 text-[var(--text-3)] transition-transform group-open:rotate-90"
-                          strokeWidth={1.75}
+                          strokeWidth={1.5}
                         />
-                        <Shield className="h-3.5 w-3.5 text-[var(--text-3)]" strokeWidth={1.75} />
+                        <Shield className="h-3.5 w-3.5 text-[var(--text-3)]" strokeWidth={1.5} />
                         <span>{t("freekit.config.quirksTitle")}</span>
                       </span>
                       <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
@@ -469,15 +469,15 @@ export function UnifiedConfigPage({
               </div>
             </form>
 
-            <section className="panel-surface xl:col-span-5 flex flex-col min-h-0 overflow-hidden">
-              <div className="shrink-0 flex items-baseline justify-between gap-2 border-b border-[var(--border-1)] px-3.5 py-2">
+            <section className="panel-surface p-3.5 space-y-3">
+              <div className="flex flex-wrap items-baseline justify-between gap-2 border-b border-[var(--border-1)] pb-2">
                 <h2 className="text-sm font-semibold text-[var(--text-1)]">
                   {t("freekit.config.routesTitle")}
                 </h2>
                 <span className="text-[11px] text-[var(--text-3)]">{t("freekit.config.routesSub")}</span>
               </div>
 
-              <div className="flex-1 min-h-0 overflow-y-auto p-3.5 flex flex-col justify-between gap-3">
+              <div className="flex flex-col gap-3">
                 <div className="space-y-1.5">
                   {meta.routes.map((rt) => (
                     <div
@@ -488,12 +488,12 @@ export function UnifiedConfigPage({
                       <button
                         type="button"
                         onClick={() => void handleCopyRoute(rt)}
-                        className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[var(--r-sm)] px-2 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface)] hover:text-[var(--text-1)]"
+                        className="btn-secondary inline-flex h-6 shrink-0 items-center gap-1 px-2 text-xs font-medium"
                       >
                         {copiedRoute === rt ? (
-                          <Check className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.75} />
+                          <Check className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.5} />
                         ) : (
-                          <Copy className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          <Copy className="h-3.5 w-3.5" strokeWidth={1.5} />
                         )}
                         <span>
                           {copiedRoute === rt ? t("freekit.common.copied") : t("freekit.common.copy")}
@@ -508,18 +508,18 @@ export function UnifiedConfigPage({
                     href={meta.getKeyUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                    className="btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
                   >
-                    <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
                     <span>{t("freekit.common.getApiKey")}</span>
                   </a>
                   <a
                     href={meta.docsUrl}
                     target="_blank"
                     rel="noopener noreferrer"
-                    className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                    className="btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium"
                   >
-                    <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
+                    <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
                     <span>{t("freekit.common.docs")}</span>
                   </a>
                 </div>

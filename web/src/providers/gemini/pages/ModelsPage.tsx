@@ -122,7 +122,7 @@ export function ModelsPage() {
           type="button"
           onClick={() => void load()}
           disabled={loading}
-          className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+          className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium disabled:opacity-50"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
           <span>{t("gemini.common.refresh")}</span>
@@ -154,8 +154,8 @@ export function ModelsPage() {
                     .join(" · ")}
                   className={`inline-flex items-center gap-1.5 rounded-[var(--r-sm)] border px-2.5 py-1 font-mono text-xs transition-colors ${
                     selectedModel === m.id
-                      ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)] font-medium"
-                      : "border-[var(--border-1)] bg-[var(--surface-2)] text-[var(--text-1)] hover:border-[var(--border-2)]"
+                      ? "border-[var(--btn-blue-border)] bg-[var(--btn-blue-bg)] text-[var(--btn-blue-text)] font-medium"
+                      : "border-[var(--border-2)] bg-[var(--surface-2)] text-[var(--text-1)] hover:border-[var(--border-strong)]"
                   } ${m.available === false ? "opacity-60" : ""}`}
                 >
                   <span>{m.id}</span>
@@ -193,8 +193,8 @@ export function ModelsPage() {
                     .join(" · ")}
                   className={`inline-flex items-center gap-1.5 rounded-[var(--r-sm)] border px-2.5 py-1 font-mono text-xs transition-colors ${
                     selectedModel === m.id
-                      ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)] font-medium"
-                      : "border-[var(--border-1)] bg-[var(--surface-2)] text-[var(--text-1)] hover:border-[var(--border-2)]"
+                      ? "border-[var(--btn-blue-border)] bg-[var(--btn-blue-bg)] text-[var(--btn-blue-text)] font-medium"
+                      : "border-[var(--border-2)] bg-[var(--surface-2)] text-[var(--text-1)] hover:border-[var(--border-strong)]"
                   } ${m.available === false ? "opacity-60" : ""}`}
                 >
                   <span>{m.id}</span>

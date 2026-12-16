@@ -174,7 +174,7 @@ export function DiagnosticsPlaygroundTab({
                   onProtocolChange(v);
                 }
               }}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-1)]"
+              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               <option value="chat">Chat Completions (/v1/chat/completions)</option>
               <option value="responses">Responses (/v1/responses)</option>
@@ -204,7 +204,7 @@ export function DiagnosticsPlaygroundTab({
             <select
               value={selectedKey}
               onChange={(e) => onSelectedKeyChange(e.target.value)}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-1)]"
+              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               <option value="auto">{t("oc.diag.play.keyAuto")}</option>
               {(["zen", "go"] as const).map((tier) => {
@@ -241,7 +241,7 @@ export function DiagnosticsPlaygroundTab({
             <select
               value={selectedRelay}
               onChange={(e) => onSelectedRelayChange(e.target.value)}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-1)]"
+              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               <option value="auto">{t("oc.diag.play.relayAuto")}</option>
               {(debugData?.relays ?? []).map((name, idx) => (
@@ -264,7 +264,7 @@ export function DiagnosticsPlaygroundTab({
             <button
               type="button"
               onClick={onResetTemplate}
-              className="inline-flex items-center gap-1 rounded-[var(--r-sm)] px-2 py-0.5 text-xs text-[var(--text-2)] hover:bg-[var(--surface-2)] transition-colors"
+              className="btn-secondary inline-flex items-center gap-1 px-2 py-0.5 text-xs"
             >
               <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
               <span>{t("oc.diag.play.reset")}</span>
@@ -273,7 +273,7 @@ export function DiagnosticsPlaygroundTab({
           <textarea
             value={bodyText}
             onChange={(e) => onBodyTextChange(e.target.value)}
-            className="flex-1 min-h-[140px] w-full resize-none rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2.5 font-mono text-xs text-[var(--text-1)]"
+            className="flex-1 min-h-[140px] w-full resize-none rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
         </div>
 
@@ -516,7 +516,7 @@ export function DiagnosticsRouteTab({
               value={routeSearch}
               onChange={(e) => onRouteSearchChange(e.target.value)}
               placeholder={t("oc.diag.route.search")}
-              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)]"
+              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
           </div>
         </div>

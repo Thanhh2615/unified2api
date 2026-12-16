@@ -1,33 +1,78 @@
-import { useCallback, useMemo, useState } from "react";
+import {
+  useCallback,
+  useContext,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type PointerEvent as ReactPointerEvent,
+} from "react";
 import {
   Activity,
   AlertTriangle,
   ArrowRight,
   Boxes,
-  Check,
-  Copy,
+  GripVertical,
   KeyRound,
   RefreshCw,
   Server,
 } from "lucide-react";
 import { resolveGatewayOrigin } from "../../lib/api";
 import {
-  copyText,
   formatBytes,
   formatNumber,
   formatUptime,
   formatVersionBadge,
 } from "../../lib/format";
 import { isFreeMirrorProviderId } from "../../lib/routing";
+import { moveGroupOrder, normalizeGroupOrder } from "../../lib/sidebarGroups";
 import { useI18n } from "../../i18n";
 import { MetricCard } from "../../components/MetricCard";
 import { Badge, statusTone } from "../../components/Badge";
+import { HubQuickEndpointsBar } from "../../components/HubQuickEndpointsBar";
 import { StatusBar } from "../../components/StatusIndicator";
-import { useToast } from "../../components/Toast";
+import {
+  OverviewCardDragContext,
+  getOverviewCardSurfaceClass,
+} from "../../components/ProviderOverviewCard";
 import { findProviderModule } from "../../providers/registry";
 import { normalizeFreeProviderTab } from "../../providers/_shared/freekit/helpers";
 import type { HubOverviewResponse, ProviderSummary } from "../../types/hub";
-import { deriveHubAttentionItems, type HubAttentionItem } from "./overviewHelpers";
+import {
+  computeGridSlotOffsets,
+  computeGridTargetIndex,
+  deriveHubAttentionItems,
+  isProviderLive,
+  persistOverviewProviderOrder,
+  readOverviewProviderOrder,
+  type GridCardRect,
+  type GridDragOffset,
+  type HubAttentionItem,
+} from "./overviewHelpers";
+
+const CARD_DRAG_THRESHOLD_PX = 4;
+
+interface ActiveGridDragView {
+  readonly sourceId: string;
+  readonly sourceIndex: number;
+  readonly targetIndex: number;
+  readonly offsetX: number;
+  readonly offsetY: number;
+  readonly offsets: readonly GridDragOffset[];
+  readonly targetGuide: {
+    readonly left: number;
+    readonly top: number;
+    readonly width: number;
+    readonly height: number;
+  } | null;
+}
+
+interface GridSettleView {
+  readonly id: string;
+  readonly offsetX: number;
+  readonly offsetY: number;
+  readonly animate: boolean;
+}
 
 function readNumberField(summary: Record<string, unknown> | undefined, key: string): number | null {
   if (!summary) return null;
@@ -64,6 +109,7 @@ function FallbackProviderCard({
   onOpen?: () => void;
 }) {
   const { t } = useI18n();
+  const dragCtx = useContext(OverviewCardDragContext);
   const proxiesHealthy = readNumberField(provider.summary, "proxies_healthy");
   const proxiesTotal = readNumberField(provider.summary, "proxies_total");
   const accountsActive = readNumberField(provider.summary, "accounts_active");
@@ -73,9 +119,12 @@ function FallbackProviderCard({
   const anonOn = readBoolField(provider.summary, "anonymous");
   const mirrorOn = readBoolField(provider.summary, "mirror_enabled") || Boolean(provider.mirror_enabled);
   const tone = statusTone(provider.status);
+  const live = isProviderLive(provider);
 
   return (
-    <div className="panel-surface p-3 flex flex-col justify-between gap-2.5">
+    <article
+      className={`${getOverviewCardSurfaceClass(live, Boolean(dragCtx?.isDragging))} p-3 flex h-full flex-col justify-between gap-2.5 transition-[border-color,box-shadow,opacity,background-color]`}
+    >
       <div className="flex items-start justify-between gap-2">
         <div className="flex items-start gap-2 min-w-0">
           <StatusBar
@@ -108,16 +157,31 @@ function FallbackProviderCard({
               )}
               {anonOn && <Badge tone="ok">{t("hub.overview.anonymousOn")}</Badge>}
               {provider.has_mirror && mirrorOn && (
-                <Badge tone="ink">
+                <Badge tone="accent">
                   {t("hub.overview.mirrorOn")} {provider.mirror_listen ? `(${provider.mirror_listen})` : ""}
                 </Badge>
               )}
             </div>
           </div>
         </div>
-        <Badge tone={tone} className="font-mono">
-          {t(`status.${provider.status}`)}
-        </Badge>
+        <div className="flex shrink-0 items-center gap-1">
+          <Badge tone={tone} className="font-mono">
+            {t(`status.${provider.status}`)}
+          </Badge>
+          {dragCtx?.enabled && (
+            <button
+              type="button"
+              data-provider-drag-handle={provider.id}
+              onPointerDown={dragCtx.onPointerDown}
+              onKeyDown={dragCtx.onKeyDown}
+              aria-label={t("hub.overview.reorderCard", provider.name)}
+              title={t("hub.overview.reorderCardHint")}
+              className="inline-flex h-5 w-5 shrink-0 touch-none items-center justify-center rounded-[var(--r-sm)] text-[var(--text-3)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] cursor-grab active:cursor-grabbing"
+            >
+              <GripVertical className="h-3.5 w-3.5" strokeWidth={1.75} />
+            </button>
+          )}
+        </div>
       </div>
 
       <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-1)] pt-2">
@@ -142,7 +206,7 @@ function FallbackProviderCard({
           </button>
         )}
       </div>
-    </div>
+    </article>
   );
 }
 
@@ -160,8 +224,15 @@ export function HubOverviewPage({
   onRefresh: () => void;
 }) {
   const { t, locale } = useI18n();
-  const { pushToast } = useToast();
-  const [copiedKey, setCopiedKey] = useState("");
+  const [providerOrder, setProviderOrder] = useState<string[]>(readOverviewProviderOrder);
+  const [dragView, setDragView] = useState<ActiveGridDragView | null>(null);
+  const [settleView, setSettleView] = useState<GridSettleView | null>(null);
+
+  const gridRef = useRef<HTMLElement | null>(null);
+  const cardElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const cleanupDragRef = useRef<(() => void) | null>(null);
+  const settleFrameRef = useRef<number | null>(null);
+  const settleTimerRef = useRef<number | null>(null);
 
   const activeTunnelUrl = data?.listeners.active_tunnel_url?.trim() ?? "";
   const publicGatewayUrl = data?.listeners.public_gateway_url?.trim() ?? "";
@@ -170,29 +241,6 @@ export function HubOverviewPage({
     data?.listeners.gateway_listen ?? ":8080",
     publicGatewayUrl,
     activeTunnelUrl,
-  );
-
-  const quickEndpoints = useMemo(
-    () => [
-      { id: "v1", label: "Unified /v1", value: `${gatewayOrigin}/v1` },
-      { id: "anthropic", label: "Anthropic", value: gatewayOrigin },
-      { id: "healthz", label: "/healthz", value: `${gatewayOrigin}/healthz` },
-    ],
-    [gatewayOrigin],
-  );
-
-  const handleCopy = useCallback(
-    async (key: string, text: string) => {
-      const ok = await copyText(text);
-      if (ok) {
-        setCopiedKey(key);
-        pushToast(t("common.copied"), "ok");
-        window.setTimeout(() => setCopiedKey((prev) => (prev === key ? "" : prev)), 1500);
-      } else {
-        pushToast(t("common.copyFailed"), "bad");
-      }
-    },
-    [pushToast, t],
   );
 
   const rollup = useMemo(() => {
@@ -228,6 +276,295 @@ export function HubOverviewPage({
       pct,
     };
   }, [data?.providers]);
+
+  const orderedProviders = useMemo(() => {
+    const providers = data?.providers ?? [];
+    if (providers.length <= 1) return providers;
+    const availableIds = providers.map((p) => p.id);
+    const normalized = normalizeGroupOrder(providerOrder, availableIds);
+    const byId = new Map(providers.map((p) => [p.id, p]));
+    return normalized.flatMap((id) => {
+      const item = byId.get(id);
+      return item ? [item] : [];
+    });
+  }, [data?.providers, providerOrder]);
+
+  const orderedProviderIds = useMemo(
+    () => orderedProviders.map((p) => p.id),
+    [orderedProviders],
+  );
+
+  const clearSettleTimers = useCallback(() => {
+    if (settleFrameRef.current !== null) {
+      window.cancelAnimationFrame(settleFrameRef.current);
+      settleFrameRef.current = null;
+    }
+    if (settleTimerRef.current !== null) {
+      window.clearTimeout(settleTimerRef.current);
+      settleTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      cleanupDragRef.current?.();
+      clearSettleTimers();
+    };
+  }, [clearSettleTimers]);
+
+  const startSettleAnimation = useCallback(
+    (id: string, offsetX: number, offsetY: number) => {
+      clearSettleTimers();
+      const reducedMotion =
+        typeof window !== "undefined" &&
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (reducedMotion || (Math.abs(offsetX) <= 0.5 && Math.abs(offsetY) <= 0.5)) {
+        setSettleView(null);
+        return;
+      }
+
+      setSettleView({ id, offsetX, offsetY, animate: false });
+      settleFrameRef.current = window.requestAnimationFrame(() => {
+        settleFrameRef.current = window.requestAnimationFrame(() => {
+          settleFrameRef.current = null;
+          setSettleView({ id, offsetX: 0, offsetY: 0, animate: true });
+          settleTimerRef.current = window.setTimeout(() => {
+            settleTimerRef.current = null;
+            setSettleView(null);
+          }, 180);
+        });
+      });
+    },
+    [clearSettleTimers],
+  );
+
+  const handleReorderProvider = useCallback(
+    (sourceId: string, targetId: string) => {
+      setProviderOrder((prev) => {
+        const next = moveGroupOrder(prev, orderedProviderIds, sourceId, targetId);
+        persistOverviewProviderOrder(next);
+        return next;
+      });
+    },
+    [orderedProviderIds],
+  );
+
+  const moveProviderByOffset = useCallback(
+    (providerId: string, offset: -1 | 1) => {
+      const index = orderedProviderIds.indexOf(providerId);
+      const targetId = orderedProviderIds[index + offset];
+      if (!targetId) return;
+      handleReorderProvider(providerId, targetId);
+      window.requestAnimationFrame(() => {
+        const cardEl = cardElsRef.current.get(providerId);
+        const handleBtn = cardEl?.querySelector<HTMLButtonElement>(
+          `[data-provider-drag-handle="${providerId}"]`,
+        );
+        handleBtn?.focus();
+      });
+    },
+    [handleReorderProvider, orderedProviderIds],
+  );
+
+  const handleCardGripPointerDown = useCallback(
+    (event: ReactPointerEvent<HTMLButtonElement>, providerId: string) => {
+      if (event.button !== 0 || orderedProviderIds.length <= 1) return;
+      cleanupDragRef.current?.();
+      clearSettleTimers();
+      setSettleView(null);
+
+      const startX = event.clientX;
+      const startY = event.clientY;
+      const pointerId = event.pointerId;
+      const prevCursor = document.body.style.cursor;
+      const prevUserSelect = document.body.style.userSelect;
+
+      let session: {
+        sourceId: string;
+        sourceIndex: number;
+        targetIndex: number;
+        offsetX: number;
+        offsetY: number;
+        startPointerX: number;
+        startPointerY: number;
+        startScrollLeft: number;
+        startScrollTop: number;
+        gridOriginLeft: number;
+        gridOriginTop: number;
+        rects: GridCardRect[];
+        minOffsetX: number;
+        maxOffsetX: number;
+        minOffsetY: number;
+        maxOffsetY: number;
+      } | null = null;
+
+      const cleanup = () => {
+        window.removeEventListener("pointermove", onPointerMove);
+        window.removeEventListener("pointerup", onPointerEnd);
+        window.removeEventListener("pointercancel", onPointerEnd);
+        window.removeEventListener("blur", onWindowBlur);
+        window.removeEventListener("keydown", onWindowKeyDown);
+        document.body.style.cursor = prevCursor;
+        document.body.style.userSelect = prevUserSelect;
+        cleanupDragRef.current = null;
+      };
+
+      const activateSession = (): typeof session => {
+        const rects: GridCardRect[] = [];
+        for (const id of orderedProviderIds) {
+          const el = cardElsRef.current.get(id);
+          if (!el) return null;
+          const box = el.getBoundingClientRect();
+          rects.push({
+            id,
+            left: box.left,
+            top: box.top,
+            width: box.width,
+            height: box.height,
+          });
+        }
+
+        const sourceIndex = rects.findIndex((item) => item.id === providerId);
+        const sourceRect = rects[sourceIndex];
+        if (sourceIndex < 0 || !sourceRect || rects.length < 2) return null;
+
+        let minLeft = Number.POSITIVE_INFINITY;
+        let maxRight = Number.NEGATIVE_INFINITY;
+        let minTop = Number.POSITIVE_INFINITY;
+        let maxBottom = Number.NEGATIVE_INFINITY;
+        for (const rect of rects) {
+          if (rect.left < minLeft) minLeft = rect.left;
+          if (rect.left + rect.width > maxRight) maxRight = rect.left + rect.width;
+          if (rect.top < minTop) minTop = rect.top;
+          if (rect.top + rect.height > maxBottom) maxBottom = rect.top + rect.height;
+        }
+
+        const gridBox = gridRef.current?.getBoundingClientRect();
+        document.body.style.cursor = "grabbing";
+        document.body.style.userSelect = "none";
+
+        return {
+          sourceId: providerId,
+          sourceIndex,
+          targetIndex: sourceIndex,
+          offsetX: 0,
+          offsetY: 0,
+          startPointerX: startX,
+          startPointerY: startY,
+          startScrollLeft: gridRef.current?.scrollLeft ?? 0,
+          startScrollTop: gridRef.current?.scrollTop ?? 0,
+          gridOriginLeft: gridBox?.left ?? minLeft,
+          gridOriginTop: gridBox?.top ?? minTop,
+          rects,
+          minOffsetX: minLeft - sourceRect.left - 8,
+          maxOffsetX: maxRight - (sourceRect.left + sourceRect.width) + 8,
+          minOffsetY: minTop - sourceRect.top - 8,
+          maxOffsetY: maxBottom - (sourceRect.top + sourceRect.height) + 8,
+        };
+      };
+
+      const onPointerMove = (moveEvent: PointerEvent) => {
+        if (moveEvent.pointerId !== pointerId) return;
+        if (!session) {
+          if (Math.hypot(moveEvent.clientX - startX, moveEvent.clientY - startY) < CARD_DRAG_THRESHOLD_PX) {
+            return;
+          }
+          session = activateSession();
+          if (!session) {
+            cleanup();
+            return;
+          }
+        }
+
+        const scrollDeltaX = (gridRef.current?.scrollLeft ?? 0) - session.startScrollLeft;
+        const scrollDeltaY = (gridRef.current?.scrollTop ?? 0) - session.startScrollTop;
+        const rawOffsetX = moveEvent.clientX - session.startPointerX + scrollDeltaX;
+        const rawOffsetY = moveEvent.clientY - session.startPointerY + scrollDeltaY;
+        const offsetX = Math.max(session.minOffsetX, Math.min(session.maxOffsetX, rawOffsetX));
+        const offsetY = Math.max(session.minOffsetY, Math.min(session.maxOffsetY, rawOffsetY));
+
+        const sourceRect = session.rects[session.sourceIndex];
+        if (!sourceRect) return;
+
+        const dragCenterX = sourceRect.left + sourceRect.width * 0.5 + offsetX;
+        const dragCenterY = sourceRect.top + sourceRect.height * 0.5 + offsetY;
+        const nextTarget = computeGridTargetIndex(
+          session.rects,
+          dragCenterX,
+          dragCenterY,
+          session.targetIndex,
+        );
+
+        session.targetIndex = nextTarget;
+        session.offsetX = offsetX;
+        session.offsetY = offsetY;
+
+        const layout = computeGridSlotOffsets(session.rects, session.sourceIndex, nextTarget);
+        const targetSlotRect = session.rects[nextTarget];
+        setDragView({
+          sourceId: session.sourceId,
+          sourceIndex: session.sourceIndex,
+          targetIndex: nextTarget,
+          offsetX,
+          offsetY,
+          offsets: layout.offsets,
+          targetGuide: targetSlotRect
+            ? {
+                left: targetSlotRect.left - session.gridOriginLeft + session.startScrollLeft,
+                top: targetSlotRect.top - session.gridOriginTop + session.startScrollTop,
+                width: targetSlotRect.width,
+                height: targetSlotRect.height,
+              }
+            : null,
+        });
+      };
+
+      const finishDrag = (commit: boolean) => {
+        cleanup();
+        if (!session) return;
+
+        const { sourceId, sourceIndex, targetIndex, offsetX, offsetY, rects } = session;
+        const sourceRect = rects[sourceIndex];
+        const targetRect = rects[targetIndex];
+        setDragView(null);
+
+        if (!sourceRect) return;
+        if (commit && targetIndex !== sourceIndex && targetRect) {
+          const residualX = sourceRect.left + offsetX - targetRect.left;
+          const residualY = sourceRect.top + offsetY - targetRect.top;
+          handleReorderProvider(sourceId, targetRect.id);
+          startSettleAnimation(sourceId, residualX, residualY);
+          return;
+        }
+
+        startSettleAnimation(sourceId, offsetX, offsetY);
+      };
+
+      const onPointerEnd = (endEvent: PointerEvent) => {
+        if (endEvent.pointerId !== pointerId) return;
+        finishDrag(endEvent.type === "pointerup");
+      };
+
+      const onWindowBlur = () => {
+        finishDrag(false);
+      };
+
+      const onWindowKeyDown = (keyEvent: KeyboardEvent) => {
+        if (keyEvent.key === "Escape") {
+          finishDrag(false);
+        }
+      };
+
+      cleanupDragRef.current = cleanup;
+      window.addEventListener("pointermove", onPointerMove);
+      window.addEventListener("pointerup", onPointerEnd);
+      window.addEventListener("pointercancel", onPointerEnd);
+      window.addEventListener("blur", onWindowBlur);
+      window.addEventListener("keydown", onWindowKeyDown);
+    },
+    [clearSettleTimers, handleReorderProvider, orderedProviderIds, startSettleAnimation],
+  );
 
   const handleProviderNavigate = useCallback(
     (providerId: string, rawTab: string) => {
@@ -282,39 +619,16 @@ export function HubOverviewPage({
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
-          <div className="hidden md:flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] px-1.5 py-1">
-            <span className="px-1.5 text-[11px] font-medium text-[var(--text-3)]">
-              {t("hub.overview.quickEndpoints")}
-            </span>
-            {isPublicOrigin && (
-              <Badge tone="ok" className="text-[10px] py-0 font-mono">
-                <span title={gatewayOrigin}>
-                  {activeTunnelUrl !== "" ? t("hub.publish.tunnelBadge") : t("hub.publish.publicBadge")}
-                </span>
-              </Badge>
-            )}
-            {quickEndpoints.map((ep) => (
-              <button
-                key={ep.id}
-                type="button"
-                onClick={() => void handleCopy(`ep-${ep.id}`, ep.value)}
-                title={ep.value}
-                className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface-2)] px-2 py-0.5 font-mono text-[11px] text-[var(--text-1)] hover:border-[var(--border-2)] transition-colors"
-              >
-                <span>{ep.label}</span>
-                {copiedKey === `ep-${ep.id}` ? (
-                  <Check className="h-3 w-3 text-[var(--ok)]" strokeWidth={1.75} />
-                ) : (
-                  <Copy className="h-3 w-3 opacity-65" strokeWidth={1.75} />
-                )}
-              </button>
-            ))}
-          </div>
+          <HubQuickEndpointsBar
+            gatewayOrigin={gatewayOrigin}
+            activeTunnelUrl={activeTunnelUrl}
+            isPublicOrigin={isPublicOrigin}
+          />
 
           <button
             type="button"
             onClick={onRefresh}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{t("common.refresh")}</span>
@@ -433,25 +747,99 @@ export function HubOverviewPage({
       </div>
 
       {/* Balanced 4x2 provider telemetry grid sized cleanly without stretching cards */}
-      <section className="flex-1 min-h-0 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 items-stretch content-start lg:overflow-y-auto pr-0.5">
-        {(data?.providers ?? []).map((p) => {
+      <section
+        ref={gridRef}
+        className="relative flex-1 min-h-0 grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2 items-stretch content-start lg:overflow-y-auto pr-0.5"
+      >
+        {dragView?.targetGuide && (
+          <div
+            aria-hidden="true"
+            style={{
+              left: dragView.targetGuide.left,
+              top: dragView.targetGuide.top,
+              width: dragView.targetGuide.width,
+              height: dragView.targetGuide.height,
+            }}
+            className="pointer-events-none absolute z-0 rounded-[var(--r-lg)] border border-dashed border-[var(--accent)] bg-[var(--accent-soft)] transition-[left,top,width,height] duration-150"
+          />
+        )}
+        {orderedProviders.map((p, index) => {
           const mod = findProviderModule(p.id);
-          if (mod?.OverviewCard) {
-            const CustomCard = mod.OverviewCard;
-            return (
-              <CustomCard
-                key={p.id}
-                status={p}
-                onNavigate={(tab) => handleProviderNavigate(p.id, tab)}
-              />
-            );
+          const isDraggingThis = dragView?.sourceId === p.id;
+          const isAnyDragging = dragView !== null;
+          const isSettlingThis = !isAnyDragging && settleView?.id === p.id;
+
+          let transform = "";
+          let transition = "";
+          if (isDraggingThis && dragView) {
+            transform = `translate3d(${dragView.offsetX}px, ${dragView.offsetY}px, 0)`;
+            transition = "none";
+          } else if (isAnyDragging && dragView) {
+            const slotOffset = dragView.offsets[index];
+            const dx = slotOffset ? slotOffset.dx : 0;
+            const dy = slotOffset ? slotOffset.dy : 0;
+            transform = `translate3d(${dx}px, ${dy}px, 0)`;
+            transition = "transform 180ms cubic-bezier(0.2, 0, 0, 1)";
+          } else if (isSettlingThis && settleView) {
+            transform = `translate3d(${settleView.offsetX}px, ${settleView.offsetY}px, 0)`;
+            transition = settleView.animate ? "transform 160ms cubic-bezier(0.2, 0, 0, 1)" : "none";
           }
-          return (
+
+          const cardNode = mod?.OverviewCard ? (
+            (() => {
+              const CustomCard = mod.OverviewCard;
+              return (
+                <CustomCard
+                  status={p}
+                  onNavigate={(tab) => handleProviderNavigate(p.id, tab)}
+                />
+              );
+            })()
+          ) : (
             <FallbackProviderCard
-              key={p.id}
               provider={p}
               onOpen={mod ? () => handleProviderNavigate(p.id, mod.defaultTab) : undefined}
             />
+          );
+
+          return (
+            <div
+              key={p.id}
+              ref={(el) => {
+                if (el) cardElsRef.current.set(p.id, el);
+                else cardElsRef.current.delete(p.id);
+              }}
+              data-provider-card={p.id}
+              style={transform || transition ? { transform, transition } : undefined}
+              className={`relative h-full motion-reduce:transition-none ${
+                isDraggingThis
+                  ? "z-20"
+                  : isAnyDragging
+                    ? "z-10 pointer-events-none"
+                    : isSettlingThis
+                      ? "z-20"
+                      : ""
+              }`}
+            >
+              <OverviewCardDragContext.Provider
+                value={{
+                  enabled: orderedProviders.length > 1,
+                  isDragging: isDraggingThis,
+                  onPointerDown: (e) => handleCardGripPointerDown(e, p.id),
+                  onKeyDown: (e) => {
+                    if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+                      e.preventDefault();
+                      moveProviderByOffset(p.id, -1);
+                    } else if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+                      e.preventDefault();
+                      moveProviderByOffset(p.id, 1);
+                    }
+                  },
+                }}
+              >
+                {cardNode}
+              </OverviewCardDragContext.Provider>
+            </div>
           );
         })}
       </section>
@@ -516,7 +904,7 @@ export function HubOverviewPage({
                     key={`${item.providerId}-${item.reasonKey}`}
                     type="button"
                     onClick={() => onNavigate(item.target.section, item.target.tab, item.target.query)}
-                    className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] px-2 py-1 text-xs hover:border-[var(--border-2)] transition-colors"
+                    className="btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs"
                   >
                     <StatusBar tone={item.severity} size="xs" />
                     <span className="font-medium text-[var(--text-1)]">{item.providerName}</span>

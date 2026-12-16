@@ -254,10 +254,8 @@ export function CmdCodeOverviewPage() {
             type="button"
             aria-pressed={livePoll}
             onClick={() => setLivePoll((prev) => !prev)}
-            className={`inline-flex items-center gap-1.5 rounded-[var(--r-md)] border px-2.5 py-1 text-xs font-medium transition-colors ${
-              livePoll
-                ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:text-[var(--text-1)]"
+            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium ${
+              livePoll ? "btn-soft-emerald" : "btn-secondary"
             }`}
           >
             {livePoll ? (
@@ -272,7 +270,7 @@ export function CmdCodeOverviewPage() {
             type="button"
             disabled={loading}
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-60"
+            className="btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium disabled:opacity-60"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{t("common.refresh")}</span>

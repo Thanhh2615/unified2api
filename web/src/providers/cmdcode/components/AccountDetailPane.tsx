@@ -290,7 +290,7 @@ export function AccountDetailPane({
             type="button"
             disabled={refreshingQuota}
             onClick={onRefreshQuota}
-            className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex items-center gap-1 px-2 py-1 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshingQuota ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{t("cc.accounts.action.refreshQuota")}</span>
@@ -300,7 +300,7 @@ export function AccountDetailPane({
             type="button"
             disabled={testing}
             onClick={onTest}
-            className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-soft-blue inline-flex items-center gap-1 px-2 py-1 text-xs font-medium disabled:opacity-50"
           >
             <Wifi className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{testing ? t("cc.accounts.action.testing") : t("cc.accounts.action.test")}</span>
@@ -310,7 +310,7 @@ export function AccountDetailPane({
             type="button"
             disabled={toggling}
             onClick={onToggleEnabled}
-            className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex items-center gap-1 px-2 py-1 text-xs font-medium disabled:opacity-50"
           >
             <Power className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{account.enabled ? t("common.disable") : t("common.enable")}</span>
@@ -319,7 +319,7 @@ export function AccountDetailPane({
           <button
             type="button"
             onClick={onEdit}
-            className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex items-center gap-1 px-2 py-1 text-xs font-medium"
           >
             <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{t("common.edit")}</span>
@@ -328,7 +328,7 @@ export function AccountDetailPane({
           <button
             type="button"
             onClick={onRevealKey}
-            className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex items-center gap-1 px-2 py-1 text-xs font-medium"
           >
             <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{t("cc.accounts.action.reveal")}</span>
@@ -337,7 +337,7 @@ export function AccountDetailPane({
           <button
             type="button"
             onClick={onDelete}
-            className="rounded-[var(--r-sm)] border border-[var(--border-1)] p-1.5 text-[var(--text-3)] hover:border-[var(--bad)] hover:bg-[var(--bad-bg)] hover:text-[var(--bad)]"
+            className="btn-danger p-1.5"
             title={t("cc.accounts.action.delete")}
             aria-label={t("cc.accounts.action.delete")}
           >

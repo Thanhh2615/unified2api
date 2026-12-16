@@ -301,7 +301,7 @@ export function CmdCodeModelsPage() {
             type="button"
             disabled={refreshing || loading}
             onClick={() => void handleRefreshCatalog()}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-soft-blue inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{t("cc.models.refreshCatalog")}</span>
@@ -324,7 +324,7 @@ export function CmdCodeModelsPage() {
                   onChange={(e) => setSearch(e.target.value)}
                   placeholder={t("cc.models.searchPlaceholder")}
                   aria-label={t("cc.models.searchPlaceholder")}
-                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-8 pr-7 py-1 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)]"
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-8 pr-7 py-1 text-xs text-[var(--text-1)] placeholder:text-[var(--text-3)] outline-none focus:border-[var(--accent-border)]"
                 />
                 {search && (
                   <button
@@ -338,7 +338,7 @@ export function CmdCodeModelsPage() {
                 )}
               </div>
 
-              <div className="inline-flex items-center gap-0.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-0.5">
+              <div className="seg-track inline-flex items-center gap-0.5 rounded-[var(--r-md)] p-0.5">
                 {STATUS_OPTIONS.map((st) => {
                   const cnt = st === "all" ? models.length : st === "exposed" ? exposedCount : hiddenCount;
                   return (
@@ -346,10 +346,8 @@ export function CmdCodeModelsPage() {
                       key={st}
                       type="button"
                       onClick={() => setStatusFilter(st)}
-                      className={`rounded-[var(--r-sm)] px-2 py-0.5 text-xs font-medium tabular-nums transition-colors ${
-                        statusFilter === st
-                          ? "bg-[var(--surface)] text-[var(--accent-text)] shadow-xs"
-                          : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                      className={`rounded-[var(--r-sm)] px-2 py-0.5 text-xs tabular-nums transition-colors ${
+                        statusFilter === st ? "seg-tab-active font-semibold" : "seg-tab"
                       }`}
                     >
                       {t(`cc.models.filter.${st}`)} ({formatNumber(cnt, locale)})
@@ -366,7 +364,7 @@ export function CmdCodeModelsPage() {
                 onClick={() =>
                   updateExposureForIds(new Set(filteredModels.map((m) => m.id)), true, true)
                 }
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-45"
+                className="btn-secondary px-2.5 py-1 text-xs font-medium disabled:opacity-45"
               >
                 {isFiltered
                   ? t("cc.models.exposeFiltered", formatNumber(filteredModels.length, locale))
@@ -378,7 +376,7 @@ export function CmdCodeModelsPage() {
                 onClick={() =>
                   updateExposureForIds(new Set(filteredModels.map((m) => m.id)), false, true)
                 }
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-45"
+                className="btn-secondary px-2.5 py-1 text-xs font-medium disabled:opacity-45"
               >
                 {isFiltered
                   ? t("cc.models.hideFiltered", formatNumber(filteredModels.length, locale))

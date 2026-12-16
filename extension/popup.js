@@ -5,7 +5,7 @@ const patterns = globalThis.U2AKeyPatterns;
 // Must match PROTOCOL_VERSION in background.js. Chrome keeps the old service worker
 // registered while popup.html/popup.js are re-read from disk, so the popup verifies the
 // handshake on load and reports an explicit reload instruction instead of failing silently.
-const EXPECTED_PROTOCOL_VERSION = 3;
+const EXPECTED_PROTOCOL_VERSION = 4;
 const STALE_WORKER_MESSAGE =
   "Nền tiện ích đang chạy bản cũ. Mở edge://extensions hoặc chrome://extensions, bấm \"Tải lại\" cho Unified2API Bridge, rồi mở lại popup.";
 
@@ -24,7 +24,7 @@ const pairBtn = document.getElementById("pair-btn");
 const openWebuiBtn = document.getElementById("open-webui-btn");
 
 const connectedView = document.getElementById("connected-view");
-const tabEyebrow = document.getElementById("tab-eyebrow");
+const tabStatusBar = document.getElementById("tab-status-bar");
 const tabTitle = document.getElementById("tab-title");
 const tabProviderBadge = document.getElementById("tab-provider-badge");
 const tabHint = document.getElementById("tab-hint");
@@ -32,7 +32,10 @@ const scanTabBtn = document.getElementById("scan-tab-btn");
 const clipboardBtn = document.getElementById("clipboard-btn");
 const syncClaudeBtn = document.getElementById("sync-claude-btn");
 const syncGeminiBtn = document.getElementById("sync-gemini-btn");
+const syncChatGPTBtn = document.getElementById("sync-chatgpt-btn");
+const syncCodeBuddyBtn = document.getElementById("sync-codebuddy-btn");
 const openRouterOAuthBtn = document.getElementById("openrouter-oauth-btn");
+const codeBuddyOAuthBtn = document.getElementById("codebuddy-oauth-btn");
 const candidatesBox = document.getElementById("candidates-box");
 
 const cfAccountBox = document.getElementById("cf-account-box");
@@ -44,9 +47,12 @@ const quickSendForm = document.getElementById("quick-send-form");
 const quickKeyInput = document.getElementById("quick-key-input");
 const quickSendBtn = document.getElementById("quick-send-btn");
 
+const claudeBar = document.getElementById("claude-bar");
 const claudeStatusBadge = document.getElementById("claude-status-badge");
 const claudeMeta = document.getElementById("claude-meta");
 const syncClaudeMiniBtn = document.getElementById("sync-claude-mini-btn");
+
+const geminiBar = document.getElementById("gemini-bar");
 const geminiStatusBadge = document.getElementById("gemini-status-badge");
 const geminiOsidBadge = document.getElementById("gemini-osid-badge");
 const gemini1psidtsBadge = document.getElementById("gemini-1psidts-badge");
@@ -55,6 +61,18 @@ const geminiAuthuserSelect = document.getElementById("gemini-authuser-select");
 const geminiLabelInput = document.getElementById("gemini-label-input");
 const geminiOsidWarning = document.getElementById("gemini-osid-warning");
 const syncGeminiMiniBtn = document.getElementById("sync-gemini-mini-btn");
+
+const chatgptBar = document.getElementById("chatgpt-bar");
+const chatgptStatusBadge = document.getElementById("chatgpt-status-badge");
+const chatgptMeta = document.getElementById("chatgpt-meta");
+const syncChatGPTMiniBtn = document.getElementById("sync-chatgpt-mini-btn");
+
+const codebuddyBar = document.getElementById("codebuddy-bar");
+const codebuddyStatusBadge = document.getElementById("codebuddy-status-badge");
+const codebuddyRegionBadge = document.getElementById("codebuddy-region-badge");
+const codebuddyMeta = document.getElementById("codebuddy-meta");
+const syncCodeBuddyMiniBtn = document.getElementById("sync-codebuddy-mini-btn");
+
 const openWebuiConnectedBtn = document.getElementById("open-webui-connected-btn");
 const recentListEl = document.getElementById("recent-list");
 const connectedUrlEl = document.getElementById("connected-url");
@@ -113,38 +131,50 @@ async function sendBg(payload) {
   }
 }
 
+function setStatusRow(barEl, badgeEl, tone, badgeText) {
+  if (barEl) {
+    barEl.setAttribute("data-tone", tone || "neutral");
+  }
+  if (badgeEl) {
+    badgeEl.textContent = badgeText;
+    badgeEl.className = tone && tone !== "neutral" ? `status-tag ${tone}` : "status-tag";
+  }
+}
+
 function renderActiveTabCard() {
   const portal = activeTabInfo.portal;
   openRouterOAuthBtn.classList.add("hidden");
+  if (codeBuddyOAuthBtn) codeBuddyOAuthBtn.classList.add("hidden");
+  syncClaudeBtn.classList.add("hidden");
+  syncGeminiBtn.classList.add("hidden");
+  syncChatGPTBtn.classList.add("hidden");
+  syncCodeBuddyBtn.classList.add("hidden");
 
   if (!portal) {
-    tabEyebrow.textContent = "Nhập nhanh từ mọi trang";
-    tabTitle.textContent = "Dán key từ Clipboard hoặc nhập bên dưới";
+    tabStatusBar.setAttribute("data-tone", "neutral");
+    tabTitle.textContent = "Dán key từ Clipboard hoặc nhập nhanh";
     tabProviderBadge.classList.add("hidden");
     tabHint.textContent =
-      "Mở một cổng hỗ trợ (Gemini, Claude.ai, OpenRouter, Cloudflare, NVIDIA NIM, CmdCode) để bật nút đồng bộ hoặc quét tab.";
+      "Mở một cổng hỗ trợ (Gemini, Claude.ai, ChatGPT, CodeBuddy, OpenRouter, Cloudflare, NVIDIA NIM, CmdCode) để bật đồng bộ hoặc quét tab.";
     scanTabBtn.classList.add("hidden");
-    syncClaudeBtn.classList.add("hidden");
-    syncGeminiBtn.classList.add("hidden");
     clipboardBtn.classList.remove("hidden");
     clipboardBtn.className = "btn btn-primary grow";
     return;
   }
 
-  tabEyebrow.textContent = "Đang mở cổng hỗ trợ";
+  tabStatusBar.setAttribute("data-tone", "accent");
   tabTitle.textContent = portal.label;
   tabProviderBadge.textContent =
     portal.provider === "cloudflare" && portal.accountId
       ? `Account ${portal.accountId.slice(0, 8)}…`
       : portal.provider;
-  tabProviderBadge.className = "pill accent";
+  tabProviderBadge.className = "status-tag accent";
   tabProviderBadge.classList.remove("hidden");
   tabHint.textContent = portal.hint;
 
   if (portal.provider === "claude") {
     scanTabBtn.classList.add("hidden");
     clipboardBtn.classList.add("hidden");
-    syncGeminiBtn.classList.add("hidden");
     syncClaudeBtn.classList.remove("hidden");
     return;
   }
@@ -152,7 +182,6 @@ function renderActiveTabCard() {
   if (portal.provider === "gemini") {
     scanTabBtn.classList.add("hidden");
     clipboardBtn.classList.add("hidden");
-    syncClaudeBtn.classList.add("hidden");
     syncGeminiBtn.classList.remove("hidden");
     const detectedSlot = patterns.extractGeminiAuthuserFromUrl(activeTabInfo.url);
     if (detectedSlot !== null && geminiAuthuserSelect) {
@@ -161,9 +190,27 @@ function renderActiveTabCard() {
     return;
   }
 
-  syncClaudeBtn.classList.add("hidden");
-  syncGeminiBtn.classList.add("hidden");
+  if (portal.provider === "chatgpt") {
+    scanTabBtn.classList.add("hidden");
+    clipboardBtn.classList.remove("hidden");
+    clipboardBtn.className = "btn btn-secondary grow";
+    syncChatGPTBtn.classList.remove("hidden");
+    return;
+  }
+
+  if (portal.provider === "codebuddy") {
+    syncCodeBuddyBtn.classList.remove("hidden");
+    scanTabBtn.classList.remove("hidden");
+    scanTabBtn.className = "btn btn-secondary grow";
+    clipboardBtn.classList.add("hidden");
+    if (codeBuddyOAuthBtn) {
+      codeBuddyOAuthBtn.classList.remove("hidden");
+    }
+    return;
+  }
+
   scanTabBtn.classList.remove("hidden");
+  scanTabBtn.className = "btn btn-primary grow";
   clipboardBtn.classList.remove("hidden");
   clipboardBtn.className = "btn btn-secondary grow";
   if (portal.supportsOAuth) {
@@ -201,52 +248,46 @@ function renderState(state) {
     applyTheme(state.theme);
   }
 
+  // Claude status
   if (state && state.claudeStatus === "synced") {
-    claudeStatusBadge.textContent = "Đã đồng bộ";
-    claudeStatusBadge.className = "pill ok";
+    setStatusRow(claudeBar, claudeStatusBadge, "ok", "Đã đồng bộ");
     const timePart = state.lastClaudeSyncAt ? ` · ${formatTime(state.lastClaudeSyncAt)}` : "";
     claudeMeta.textContent = `${state.claudeLabel || "Tài khoản Claude"}${timePart}`;
   } else if (state && state.claudeStatus === "needs_login") {
-    claudeStatusBadge.textContent = "Cần đăng nhập";
-    claudeStatusBadge.className = "pill warn";
+    setStatusRow(claudeBar, claudeStatusBadge, "warn", "Cần đăng nhập");
     claudeMeta.textContent = "Mở claude.ai và đăng nhập để tự đồng bộ";
   } else {
-    claudeStatusBadge.textContent = "Tự động";
-    claudeStatusBadge.className = "pill";
+    setStatusRow(claudeBar, claudeStatusBadge, "neutral", "Tự động");
     claudeMeta.textContent = "Tự theo dõi cookie khi đăng nhập claude.ai";
   }
 
+  // Gemini status
   if (geminiStatusBadge) {
     if (state && state.geminiStatus === "synced") {
-      geminiStatusBadge.textContent = "Đã đồng bộ";
-      geminiStatusBadge.className = "pill ok";
+      setStatusRow(geminiBar, geminiStatusBadge, "ok", "Đã đồng bộ");
       const timePart = state.lastGeminiSyncAt ? ` · ${formatTime(state.lastGeminiSyncAt)}` : "";
       geminiMeta.textContent = `${state.geminiLabel || `gemini-u${state.geminiAuthuser ?? 0}`} (/u/${state.geminiAuthuser ?? 0}/)${timePart}`;
     } else if (state && state.geminiStatus === "missing_osid") {
-      geminiStatusBadge.textContent = "Thiếu OSID";
-      geminiStatusBadge.className = "pill warn";
+      setStatusRow(geminiBar, geminiStatusBadge, "warn", "Thiếu OSID");
       const timePart = state.lastGeminiSyncAt ? ` · ${formatTime(state.lastGeminiSyncAt)}` : "";
       geminiMeta.textContent = `${state.geminiLabel || `gemini-u${state.geminiAuthuser ?? 0}`} (/u/${state.geminiAuthuser ?? 0}/)${timePart}`;
     } else if (state && state.geminiStatus === "needs_login") {
-      geminiStatusBadge.textContent = "Cần đăng nhập";
-      geminiStatusBadge.className = "pill warn";
+      setStatusRow(geminiBar, geminiStatusBadge, "warn", "Cần đăng nhập");
       geminiMeta.textContent = "Mở gemini.google.com và đăng nhập để tự đồng bộ";
     } else if (state && state.geminiStatus === "failed") {
-      geminiStatusBadge.textContent = "Lỗi";
-      geminiStatusBadge.className = "pill bad";
+      setStatusRow(geminiBar, geminiStatusBadge, "bad", "Lỗi");
       geminiMeta.textContent = "Đồng bộ cookie Gemini thất bại";
     } else {
-      geminiStatusBadge.textContent = "Tự động";
-      geminiStatusBadge.className = "pill";
+      setStatusRow(geminiBar, geminiStatusBadge, "neutral", "Tự động");
       geminiMeta.textContent = "Tự theo dõi cookie gemini.google.com";
     }
 
     if (geminiOsidBadge) {
-      geminiOsidBadge.className = state && state.geminiHasOSID ? "pill ok" : "pill warn";
+      geminiOsidBadge.className = state && state.geminiHasOSID ? "status-tag ok" : "status-tag warn";
       geminiOsidBadge.textContent = state && state.geminiHasOSID ? "OSID OK" : "Thiếu OSID";
     }
     if (gemini1psidtsBadge) {
-      gemini1psidtsBadge.className = state && state.geminiHas1PSIDTS ? "pill ok" : "pill";
+      gemini1psidtsBadge.className = state && state.geminiHas1PSIDTS ? "status-tag ok" : "status-tag";
       gemini1psidtsBadge.textContent = state && state.geminiHas1PSIDTS ? "1PSIDTS OK" : "Thiếu 1PSIDTS";
     }
     if (geminiOsidWarning) {
@@ -277,6 +318,51 @@ function renderState(state) {
     }
   }
 
+  // ChatGPT status
+  if (chatgptStatusBadge) {
+    if (state && state.chatgptStatus === "synced") {
+      setStatusRow(chatgptBar, chatgptStatusBadge, "ok", "Đã đồng bộ");
+      const timePart = state.lastChatGPTSyncAt ? ` · ${formatTime(state.lastChatGPTSyncAt)}` : "";
+      chatgptMeta.textContent = `${state.chatgptLabel || "Tài khoản ChatGPT"}${timePart}`;
+    } else if (state && state.chatgptStatus === "needs_login") {
+      setStatusRow(chatgptBar, chatgptStatusBadge, "warn", "Cần đăng nhập");
+      chatgptMeta.textContent = "Mở chatgpt.com đang đăng nhập rồi bấm Đồng bộ";
+    } else if (state && state.chatgptStatus === "failed") {
+      setStatusRow(chatgptBar, chatgptStatusBadge, "bad", "Lỗi");
+      chatgptMeta.textContent = "Đồng bộ phiên ChatGPT thất bại";
+    } else {
+      setStatusRow(chatgptBar, chatgptStatusBadge, "neutral", "Tự động");
+      chatgptMeta.textContent = "Tự theo dõi phiên chatgpt.com";
+    }
+  }
+
+  // CodeBuddy status
+  if (codebuddyStatusBadge) {
+    if (state && state.codebuddyStatus === "synced") {
+      setStatusRow(codebuddyBar, codebuddyStatusBadge, "ok", "Đã đồng bộ");
+      const timePart = state.lastCodeBuddySyncAt ? ` · ${formatTime(state.lastCodeBuddySyncAt)}` : "";
+      codebuddyMeta.textContent = `${state.codebuddyLabel || "Tài khoản CodeBuddy"}${timePart}`;
+    } else if (state && state.codebuddyStatus === "needs_login") {
+      setStatusRow(codebuddyBar, codebuddyStatusBadge, "warn", "Cần đăng nhập");
+      codebuddyMeta.textContent = "Mở codebuddy.ai / workbuddy.ai / codebuddy.cn rồi bấm Đồng bộ";
+    } else if (state && state.codebuddyStatus === "failed") {
+      setStatusRow(codebuddyBar, codebuddyStatusBadge, "bad", "Lỗi");
+      codebuddyMeta.textContent = "Đồng bộ phiên CodeBuddy thất bại";
+    } else {
+      setStatusRow(codebuddyBar, codebuddyStatusBadge, "neutral", "Tự động");
+      codebuddyMeta.textContent = "Theo dõi codebuddy.ai / workbuddy.ai / codebuddy.cn";
+    }
+    if (codebuddyRegionBadge) {
+      if (state && state.codebuddyRegion) {
+        codebuddyRegionBadge.textContent = String(state.codebuddyRegion).toUpperCase();
+        codebuddyRegionBadge.className = "status-tag accent";
+        codebuddyRegionBadge.classList.remove("hidden");
+      } else {
+        codebuddyRegionBadge.classList.add("hidden");
+      }
+    }
+  }
+
   if (state && state.lastError && !alertBox.textContent) {
     showAlert(state.lastError, conn === "offline" ? "warn" : "bad");
   }
@@ -300,24 +386,36 @@ function renderState(state) {
       label.className = "truncate";
       label.textContent = `${item.provider} · ${item.label || item.maskedKey || ""}`.trim();
 
+      const right = document.createElement("div");
+      right.className = "recent-right";
+
       const badge = document.createElement("span");
-      if (item.status === "exists") {
-        badge.className = "pill";
-        badge.textContent = "Đã có";
+      if (item.status === "exists" || item.status === "unchanged") {
+        badge.className = "status-tag";
+        badge.textContent = item.status === "exists" ? "Đã có" : "Không đổi";
       } else if (item.verified === false) {
-        badge.className = "pill warn";
+        badge.className = "status-tag warn";
         badge.textContent = "Lỗi xác thực";
       } else if (item.verified === true) {
-        badge.className = "pill ok";
+        badge.className = "status-tag ok";
         badge.textContent = "OK";
       } else {
-        badge.className = "pill ok";
+        badge.className = "status-tag ok";
         badge.textContent = "Đã lưu";
       }
 
+      const ts = formatTime(item.syncedAt);
+      if (ts) {
+        const timeEl = document.createElement("span");
+        timeEl.className = "meta-text mono";
+        timeEl.textContent = ts;
+        right.appendChild(timeEl);
+      }
+
       left.appendChild(label);
+      right.appendChild(badge);
       li.appendChild(left);
-      li.appendChild(badge);
+      li.appendChild(right);
       recentListEl.appendChild(li);
     }
   }
@@ -349,7 +447,7 @@ function renderCandidates(list) {
 
     if (cand.accountId) {
       const acc = document.createElement("span");
-      acc.className = "pill";
+      acc.className = "status-tag";
       acc.textContent = cand.accountId.slice(0, 8) + "…";
       top.appendChild(acc);
     }
@@ -405,13 +503,49 @@ function hideCloudflareAccountPrompt() {
   cfAccountBox.classList.add("hidden");
 }
 
+async function detectEmailOnActiveTab() {
+  if (!activeTabInfo.tabId) return "";
+  try {
+    const results = await chrome.scripting.executeScript({
+      target: { tabId: activeTabInfo.tabId },
+      func: () => {
+        const hints = [];
+        try {
+          const nodes = document.querySelectorAll('[aria-label*="@"], [data-email*="@"], [title*="@"]');
+          const cap = Math.min(nodes.length || 0, 30);
+          for (let i = 0; i < cap; i++) {
+            const el = nodes[i];
+            for (const attr of ["data-email", "aria-label", "title"]) {
+              const v = el.getAttribute(attr);
+              if (typeof v === "string" && v.includes("@") && v.length <= 256) hints.push(v);
+            }
+          }
+          if (document.body && typeof document.body.innerText === "string") {
+            hints.push(document.body.innerText.slice(0, 16384));
+          }
+        } catch {}
+        return hints.join("\n");
+      },
+    });
+    const text = results && results[0] && typeof results[0].result === "string" ? results[0].result : "";
+    return patterns.extractPreferredEmail ? patterns.extractPreferredEmail(text) : "";
+  } catch {
+    return "";
+  }
+}
+
 async function submitCandidate(cand) {
   showAlert("");
+  let resolvedName = cand.name ? String(cand.name).trim() : "";
+  if (!resolvedName && activeTabInfo.portal && activeTabInfo.portal.provider === cand.provider) {
+    resolvedName = await detectEmailOnActiveTab();
+  }
   const res = await sendBg({
     type: "SYNC_CREDENTIAL",
     provider: cand.provider || "auto",
     kind: cand.kind || (cand.provider === "claude" ? "cookie" : "api_key"),
     value: cand.value,
+    name: resolvedName,
     accountId: cand.accountId || "",
     autoEnable: true,
     verify: true,
@@ -440,7 +574,7 @@ async function submitCandidate(cand) {
     showAlert(`Khóa ${res.provider} (${res.masked_key || ""}) đã có sẵn trong Unified2API.${destNote}`, "ok");
   } else if (res.verified === false) {
     showAlert(
-      `Đã lưu khóa ${res.provider}, nhưng xác thực upstream thất bại: ${res.verify_error || "kiểm tra lại quyền key"}. Nhà cung cấp chưa được tự bật.${destNote}`,
+      `Đã lưu ${res.provider}, nhưng xác thực upstream thất bại: ${res.verify_error || "kiểm tra lại thông tin xác thực"}. Nhà cung cấp chưa được tự bật.${destNote}`,
       "warn",
     );
   } else {
@@ -459,7 +593,7 @@ function extractTextsFromPage() {
   const push = (val) => {
     if (typeof val !== "string") return;
     const t = val.trim();
-    if (t.length >= 20 && t.length <= 8192) chunks.push(t);
+    if (t.length >= 16 && t.length <= 8192) chunks.push(t);
   };
 
   try {
@@ -526,11 +660,13 @@ async function scanActiveTab() {
         combined.push(...frame.result);
       }
     }
-    const found = patterns.extractAllKeysFromText(combined.join("\n"), {
+    const joinedText = combined.join("\n");
+    const detectedEmail = patterns.extractPreferredEmail ? patterns.extractPreferredEmail(joinedText) : "";
+    const found = patterns.extractAllKeysFromText(joinedText, {
       pageUrl: activeTabInfo.url,
       contextProvider: activeTabInfo.portal ? activeTabInfo.portal.provider : "",
       accountId: activeTabInfo.portal ? activeTabInfo.portal.accountId : "",
-    });
+    }).map((item) => (detectedEmail && !item.name ? { ...item, name: detectedEmail } : item));
     if (found.length === 0) {
       renderCandidates([]);
       showAlert(
@@ -586,7 +722,7 @@ async function readClipboardAndExtract() {
         return;
       }
       renderCandidates([]);
-      showAlert("Không nhận diện được định dạng API key hợp lệ trong Clipboard.", "warn");
+      showAlert("Không nhận diện được định dạng API key / token hợp lệ trong Clipboard.", "warn");
       return;
     }
     renderCandidates(found);
@@ -662,6 +798,11 @@ openWebuiConnectedBtn.addEventListener("click", () => openWebUI("#free/keys", fa
 openRouterOAuthBtn.addEventListener("click", () =>
   openWebUI("#free/keys?provider=openrouter&oauth=1", false),
 );
+if (codeBuddyOAuthBtn) {
+  codeBuddyOAuthBtn.addEventListener("click", () =>
+    openWebUI("#free/keys?provider=codebuddy&oauth=1", false),
+  );
+}
 
 scanTabBtn.addEventListener("click", () => void scanActiveTab());
 clipboardBtn.addEventListener("click", () => void readClipboardAndExtract());
@@ -733,6 +874,76 @@ if (geminiLabelInput) {
   geminiLabelInput.addEventListener("blur", () => void saveGeminiPrefs());
 }
 
+const handleChatGPTSyncClick = async (btn) => {
+  showAlert("");
+  btn.disabled = true;
+  try {
+    const tabId =
+      activeTabInfo.portal && activeTabInfo.portal.provider === "chatgpt"
+        ? activeTabInfo.tabId
+        : null;
+    const res = await sendBg({ type: "SYNC_CHATGPT_NOW", tabId });
+    if (res && res.ok) {
+      const label = res.label ? ` (${res.label})` : "";
+      if (res.verified === false) {
+        showAlert(
+          `Đã lưu phiên ChatGPT${label}, nhưng xác thực upstream thất bại: ${res.verify_error || "kiểm tra Cloudflare/proxy"}.`,
+          "warn",
+        );
+      } else {
+        showAlert(`Đã đồng bộ phiên ChatGPT${label}.`, "ok");
+      }
+    } else {
+      showAlert((res && res.message) || "Chưa tìm thấy phiên chatgpt.com đang đăng nhập.", "warn");
+    }
+    await refreshState(false);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+if (syncChatGPTBtn) {
+  syncChatGPTBtn.addEventListener("click", () => void handleChatGPTSyncClick(syncChatGPTBtn));
+}
+if (syncChatGPTMiniBtn) {
+  syncChatGPTMiniBtn.addEventListener("click", () => void handleChatGPTSyncClick(syncChatGPTMiniBtn));
+}
+
+const handleCodeBuddySyncClick = async (btn) => {
+  showAlert("");
+  btn.disabled = true;
+  try {
+    const tabId =
+      activeTabInfo.portal && activeTabInfo.portal.provider === "codebuddy"
+        ? activeTabInfo.tabId
+        : null;
+    const res = await sendBg({ type: "SYNC_CODEBUDDY_NOW", tabId });
+    if (res && res.ok) {
+      const label = res.label ? ` (${res.label})` : "";
+      if (res.verified === false) {
+        showAlert(
+          `Đã lưu CodeBuddy${label}, nhưng xác thực upstream thất bại: ${res.verify_error || "kiểm tra lại token"}.`,
+          "warn",
+        );
+      } else {
+        showAlert(`Đã đồng bộ CodeBuddy${label}.`, "ok");
+      }
+    } else {
+      showAlert((res && res.message) || "Chưa tìm thấy phiên CodeBuddy đang đăng nhập.", "warn");
+    }
+    await refreshState(false);
+  } finally {
+    btn.disabled = false;
+  }
+};
+
+if (syncCodeBuddyBtn) {
+  syncCodeBuddyBtn.addEventListener("click", () => void handleCodeBuddySyncClick(syncCodeBuddyBtn));
+}
+if (syncCodeBuddyMiniBtn) {
+  syncCodeBuddyMiniBtn.addEventListener("click", () => void handleCodeBuddySyncClick(syncCodeBuddyMiniBtn));
+}
+
 quickSendForm.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const raw = quickKeyInput.value.trim();
@@ -748,17 +959,25 @@ quickSendForm.addEventListener("submit", async (ev) => {
       (detected && detected.provider) ||
       (activeTabInfo.portal ? activeTabInfo.portal.provider : "auto");
     const kind =
-      (detected && detected.kind) || (provider === "claude" ? "cookie" : "api_key");
+      (detected && detected.kind) ||
+      (provider === "claude"
+        ? "cookie"
+        : provider === "chatgpt" || provider === "codebuddy"
+          ? raw.startsWith("ck_")
+            ? "api_key"
+            : "oauth"
+          : "api_key");
     const accountId =
       (detected && detected.accountId) ||
       (activeTabInfo.portal && activeTabInfo.portal.accountId) ||
       "";
+    const value = detected ? detected.value : raw;
     await submitCandidate({
       provider,
       providerLabel: patterns.PROVIDER_LABELS[provider] || provider,
       kind,
-      value: detected ? detected.value : raw,
-      masked: patterns.maskKey(detected ? detected.value : raw),
+      value,
+      masked: (detected && detected.masked) || patterns.maskKey(value),
       accountId,
     });
   } finally {

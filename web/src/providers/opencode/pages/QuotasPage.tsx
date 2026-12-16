@@ -6,6 +6,8 @@ import { localizeAvailabilityChannel, localizeAvailabilityReason } from "../help
 import { OAuthPanel } from "../components/OAuthPanel";
 import { useI18n } from "../../../i18n";
 import { Badge } from "../../../components/Badge";
+import { SegmentedMeter } from "../../../components/SegmentedMeter";
+import { StatusTag } from "../../../components/StatusIndicator";
 import { useToast } from "../../../components/Toast";
 import { copyText, formatDateTime, isZeroGoTime } from "../../../lib/format";
 
@@ -218,7 +220,7 @@ export function OpenCodeQuotasPage() {
               aria-label={t("oc.quotas.selectAccount")}
               value={selectedAccountId}
               onChange={(e) => setSelectedAccountId(e.target.value)}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs text-[var(--text-1)]"
+              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               {(quotas?.accounts?.length ?? 0) === 0 ? (
                 <option value="">{t("oc.quotas.noKey")}</option>
@@ -234,7 +236,7 @@ export function OpenCodeQuotasPage() {
               type="button"
               disabled={quotasLoading}
               onClick={() => void loadQuotas()}
-              className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50 transition-colors"
+              className="btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${quotasLoading ? "animate-spin" : ""}`}
@@ -258,7 +260,7 @@ export function OpenCodeQuotasPage() {
               type="button"
               disabled={availLoading}
               onClick={() => void loadAvailability()}
-              className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50 transition-colors"
+              className="btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${availLoading ? "animate-spin" : ""}`}
@@ -323,28 +325,32 @@ export function OpenCodeQuotasPage() {
                         {t(`oc.quotas.window.${winKey}`)}
                       </h3>
                       <div className="flex items-center gap-1.5">
-                        {win && (
+                        {win ? (
                           <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
                             {t("oc.quotas.used")}: {used}%
                           </span>
+                        ) : (
+                          <StatusTag tone="neutral">{t("oc.common.unknown")}</StatusTag>
                         )}
                         {isRateLimited && (
-                          <Badge tone="bad">{t("oc.quotas.rateLimited")}</Badge>
+                          <StatusTag tone="bad">{t("oc.quotas.rateLimited")}</StatusTag>
                         )}
                       </div>
                     </div>
 
                     <div className="flex items-baseline justify-between gap-2">
                       <span
-                        className={`text-lg font-semibold tabular-nums leading-tight ${
-                          tone === "bad"
-                            ? "text-[var(--bad)]"
-                            : tone === "warn"
-                              ? "text-[var(--warn)]"
-                              : "text-[var(--text-1)]"
+                        className={`text-lg font-mono tabular-nums leading-tight ${
+                          !win
+                            ? "font-medium text-[var(--text-3)]"
+                            : tone === "bad"
+                              ? "font-semibold text-[var(--bad)]"
+                              : tone === "warn"
+                                ? "font-semibold text-[var(--warn)]"
+                                : "font-semibold text-[var(--text-1)]"
                         }`}
                       >
-                        {win ? `≈ ${remaining}%` : t("oc.common.unknown")}
+                        {win ? `≈ ${remaining}%` : "—"}
                       </span>
                       <span className="text-[11px] text-[var(--text-3)] tabular-nums truncate">
                         {win
@@ -355,12 +361,13 @@ export function OpenCodeQuotasPage() {
                       </span>
                     </div>
 
-                    <progress
-                      className="usage-meter"
-                      max={100}
+                    <SegmentedMeter
                       value={win ? remaining : 0}
-                      data-tone={tone}
-                      aria-label={t(`oc.quotas.window.${winKey}`)}
+                      max={100}
+                      segments={10}
+                      tone={tone ?? "pending"}
+                      size="sm"
+                      ariaLabel={t(`oc.quotas.window.${winKey}`)}
                     />
 
                     {win && (
@@ -410,7 +417,7 @@ export function OpenCodeQuotasPage() {
                   onChange={(e) => setModelSearch(e.target.value)}
                   aria-label={t("oc.quotas.catalogSearch")}
                   placeholder={t("oc.quotas.catalogSearch")}
-                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)]"
+                  className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                 />
               </div>
             </div>
@@ -456,11 +463,13 @@ export function OpenCodeQuotasPage() {
                           return (
                             <td
                               key={w}
-                              className="px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-2)] whitespace-nowrap"
+                              className={`px-2.5 py-1.5 text-right font-mono tabular-nums whitespace-nowrap ${
+                                win ? "text-[var(--text-2)]" : "text-[var(--text-3)]"
+                              }`}
                             >
                               {win
                                 ? `≈ ${win.remaining_percent}%${isStale ? t("oc.quotas.historySuffix") : ""}`
-                                : t("oc.common.unknown")}
+                                : "—"}
                             </td>
                           );
                         })}
@@ -468,7 +477,7 @@ export function OpenCodeQuotasPage() {
                           <button
                             type="button"
                             onClick={() => void handleCopyModel(m.id)}
-                            className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--text-1)] hover:bg-[var(--surface-2)] transition-colors"
+                            className="btn-secondary inline-flex items-center gap-1 px-2 py-0.5 text-[11px]"
                           >
                             {copiedModel === m.id ? (
                               <Check className="h-3 w-3 text-[var(--ok)]" strokeWidth={1.75} />
@@ -517,7 +526,7 @@ export function OpenCodeQuotasPage() {
                 onChange={(e) => setFreeSearch(e.target.value)}
                 aria-label={t("oc.quotas.searchFree")}
                 placeholder={t("oc.quotas.searchFree")}
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)]"
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </div>
           </div>
@@ -599,7 +608,7 @@ export function OpenCodeQuotasPage() {
                                   opencodeApi.restoreModel(item.model),
                                 )
                               }
-                              className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-40 transition-colors"
+                              className="btn-secondary px-2 py-0.5 text-[11px] disabled:opacity-40"
                             >
                               {t("oc.quotas.restore")}
                             </button>
@@ -611,7 +620,7 @@ export function OpenCodeQuotasPage() {
                                   opencodeApi.setManualModel(item.model, !item.manual),
                                 )
                               }
-                              className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-0.5 text-[11px] text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-40 transition-colors"
+                              className="btn-secondary px-2 py-0.5 text-[11px] disabled:opacity-40"
                             >
                               {item.manual ? t("oc.quotas.manualOff") : t("oc.quotas.manualOn")}
                             </button>

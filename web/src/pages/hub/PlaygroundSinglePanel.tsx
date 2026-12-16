@@ -77,6 +77,9 @@ export function PlaygroundSinglePanel({
   provider,
   onProviderChange,
   providers,
+  selectedProviderDisabled,
+  enablingProvider,
+  onEnableProvider,
   endpoint,
   onEndpointChange,
   model,
@@ -110,6 +113,9 @@ export function PlaygroundSinglePanel({
   provider: string;
   onProviderChange: (next: string) => void;
   providers: readonly ProviderSummary[];
+  selectedProviderDisabled?: boolean;
+  enablingProvider?: boolean;
+  onEnableProvider?: () => void;
   endpoint: PlaygroundEndpoint;
   onEndpointChange: (next: PlaygroundEndpoint) => void;
   model: string;
@@ -169,12 +175,12 @@ export function PlaygroundSinglePanel({
             <select
               value={provider}
               onChange={(e) => onProviderChange(e.target.value)}
-              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               <option value="auto">{t("hub.play.providerAuto")}</option>
               {providers.map((p) => (
                 <option key={p.id} value={p.id}>
-                  {p.name} ({p.id})
+                  {p.name} ({p.id}){!p.enabled ? ` · ${t("status.disabled")}` : ""}
                 </option>
               ))}
             </select>
@@ -187,7 +193,7 @@ export function PlaygroundSinglePanel({
               onChange={(e) => {
                 if (isPlaygroundEndpoint(e.target.value)) onEndpointChange(e.target.value);
               }}
-              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               <option value="chat">/v1/chat/completions</option>
               <option value="responses">/v1/responses</option>
@@ -195,6 +201,23 @@ export function PlaygroundSinglePanel({
             </select>
           </label>
         </div>
+
+        {selectedProviderDisabled && onEnableProvider && (
+          <div
+            role="status"
+            className="flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--warn)]/40 bg-[var(--warn-bg)] px-2.5 py-2 text-[11px] text-[var(--warn)]"
+          >
+            <span className="min-w-0">{t("hub.play.providerDisabledHint")}</span>
+            <button
+              type="button"
+              disabled={enablingProvider}
+              onClick={onEnableProvider}
+              className="btn-secondary shrink-0 px-2 py-1 text-[11px] font-medium disabled:opacity-50"
+            >
+              {t("hub.play.enableProvider")}
+            </button>
+          </div>
+        )}
 
         <div className="space-y-1">
           <span className="block text-xs font-medium text-[var(--text-2)]">{t("hub.play.model")}</span>
@@ -215,7 +238,7 @@ export function PlaygroundSinglePanel({
             rows={2}
             value={systemPrompt}
             onChange={(e) => onSystemPromptChange(e.target.value)}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
         </label>
 
@@ -226,7 +249,7 @@ export function PlaygroundSinglePanel({
             rows={5}
             value={prompt}
             onChange={(e) => onPromptChange(e.target.value)}
-            className="flex-1 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs resize-y"
+            className="flex-1 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)] resize-y"
           />
         </label>
 
@@ -241,7 +264,7 @@ export function PlaygroundSinglePanel({
               value={temperatureText}
               placeholder={t("hub.play.temperaturePlaceholder")}
               onChange={(e) => onTemperatureChange(e.target.value)}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs tabular-nums"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
             />
           </label>
 
@@ -253,7 +276,7 @@ export function PlaygroundSinglePanel({
               max={32768}
               value={maxTokens}
               onChange={(e) => onMaxTokensChange(Number(e.target.value) || 1024)}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs tabular-nums"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
             />
           </label>
 
@@ -272,7 +295,7 @@ export function PlaygroundSinglePanel({
           <button
             type="button"
             onClick={() => onCopyValue("single-curl", singleCurl)}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
           >
             {copiedId === "single-curl" ? (
               <Check className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.75} />
@@ -287,7 +310,7 @@ export function PlaygroundSinglePanel({
               <button
                 type="button"
                 onClick={onStopSingle}
-                className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--bad)] bg-[var(--bad-bg)] px-3 py-1.5 text-xs font-medium text-[var(--bad)]"
+                className="btn-danger inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
               >
                 <Square className="h-3.5 w-3.5" strokeWidth={1.75} />
                 <span>{t("common.stop")}</span>
@@ -311,10 +334,8 @@ export function PlaygroundSinglePanel({
           <button
             type="button"
             onClick={onToggleShowRaw}
-            className={`shrink-0 rounded-[var(--r-sm)] border px-2.5 py-1 text-xs font-medium transition-colors ${
-              showRaw
-                ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                : "border-[var(--border-1)] text-[var(--text-2)] hover:text-[var(--text-1)]"
+            className={`shrink-0 px-2.5 py-1 text-xs font-medium ${
+              showRaw ? "btn-soft-blue" : "btn-secondary"
             }`}
           >
             {showRaw ? t("hub.play.renderedView") : t("hub.play.rawJson")}

@@ -4,6 +4,7 @@ import {
   ExternalLink,
   Eye,
   Globe,
+  Play,
   RefreshCw,
   RotateCw,
   Save,
@@ -50,6 +51,9 @@ export interface UnifiedKeyItem {
   group: string;
   status: string;
   usageText: string;
+  usageCritical?: boolean;
+  proxyLabel?: string;
+  resetLabel?: string;
   cooldownUntil?: string;
   cooldownSec?: number;
   freeKey?: FreeKitKeyView;
@@ -234,6 +238,8 @@ export function KeyDetailPane({
     const acc = item.claudeAccount;
     const win5h = acc.usage?.windows?.["5h"];
     const win7d = acc.usage?.windows?.["7d"];
+    const q5h = formatClaudeQuotaWindow(win5h, nowMs);
+    const q7d = formatClaudeQuotaWindow(win7d, nowMs);
     return (
       <section className="panel-surface flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="shrink-0 flex items-center justify-between gap-2 border-b border-[var(--border-1)] px-4 py-3">
@@ -248,13 +254,13 @@ export function KeyDetailPane({
             <Badge tone={freekitStatusTone(acc.status || "unknown")}>
               {t(`claude.accounts.status.${acc.status || "unknown"}`)}
             </Badge>
-            {(formatClaudeQuotaWindow(win5h).isCapped || formatClaudeQuotaWindow(win7d).isCapped) && (
+            {(q5h.isCapped || q7d.isCapped) && (
               <Badge tone="bad">{t("freekit.status.capped")}</Badge>
             )}
           </div>
         </div>
 
-        <div className="flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3">
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-3">
           <div className="flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] px-3 py-1.5 text-xs">
             <div className="flex min-w-0 items-center gap-2">
               <span className="shrink-0 text-[11px] font-medium text-[var(--text-3)]">
@@ -280,16 +286,23 @@ export function KeyDetailPane({
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
             {[
-              { key: "5h", win: win5h },
-              { key: "7d", win: win7d },
-            ].map(({ key, win }) => {
-              const formatted = formatClaudeQuotaWindow(win);
+              { key: "5h", win: win5h, formatted: q5h },
+              { key: "7d", win: win7d, formatted: q7d },
+            ].map(({ key, win, formatted }) => {
               const pctToneClass =
                 formatted.tone === "bad"
                   ? "text-[var(--bad)]"
                   : formatted.tone === "warn"
                     ? "text-[var(--warn)]"
-                    : "text-[var(--text-1)]";
+                    : formatted.tone === "pending"
+                      ? "text-[var(--text-3)]"
+                      : "text-[var(--text-1)]";
+              const pctTitle =
+                formatted.overagePercent > 0 && formatted.rawUtilization !== null
+                  ? `${formatPercent(formatted.rawUtilization)} (+${formatted.overagePercent}%)`
+                  : formatted.isResetPending && formatted.rawUtilization !== null
+                    ? formatPercent(formatted.rawUtilization)
+                    : undefined;
               return (
                 <div
                   key={key}
@@ -297,9 +310,12 @@ export function KeyDetailPane({
                 >
                   <div className="flex items-baseline justify-between gap-2 tabular-nums">
                     <span className="text-[11px] font-medium text-[var(--text-3)]">{key}</span>
-                    <span className={`font-mono text-xs font-semibold ${pctToneClass}`}>
-                      {formatted.rawUtilization !== null
-                        ? formatPercent(formatted.rawUtilization)
+                    <span
+                      className={`font-mono text-xs font-semibold ${pctToneClass}`}
+                      title={pctTitle}
+                    >
+                      {formatted.displayUtilization !== null
+                        ? formatPercent(formatted.displayUtilization)
                         : "—"}
                     </span>
                   </div>
@@ -326,12 +342,12 @@ export function KeyDetailPane({
             <select
               value={claudeProxyId}
               onChange={(e) => setClaudeProxyId(e.target.value)}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               <option value="">{t("freekit.keys.claudeProxyDefault")}</option>
               {proxies.map((px) => (
                 <option key={px.id} value={px.id}>
-                  {px.name} ({px.masked_url ?? px.url})
+                  {px.name} ({formatProxyDisplay(px.masked_url ?? px.url)})
                 </option>
               ))}
             </select>
@@ -340,10 +356,10 @@ export function KeyDetailPane({
           <p className="text-xs text-[var(--text-3)]">{t("freekit.keys.claudeActionsNote")}</p>
 
           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-1)] pt-3">
-            {onSaveClaudeProxy && claudeProxyId !== (acc.proxy_id ?? "") && (
+            {onSaveClaudeProxy && (
               <button
                 type="button"
-                disabled={busyAction !== ""}
+                disabled={claudeProxyId === (acc.proxy_id ?? "") || busyAction !== ""}
                 onClick={() => void onSaveClaudeProxy(acc.email, claudeProxyId)}
                 className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
               >
@@ -355,7 +371,7 @@ export function KeyDetailPane({
               type="button"
               disabled={busyAction !== ""}
               onClick={() => void onRefreshClaude(acc.email)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+              className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${busyAction === "refresh" ? "animate-spin" : ""}`}
@@ -366,7 +382,7 @@ export function KeyDetailPane({
             <button
               type="button"
               onClick={() => onJumpMirror("claude", acc.email)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-soft-blue inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
             >
               <Globe className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{t("freekit.overview.jumpMirror")}</span>
@@ -375,7 +391,7 @@ export function KeyDetailPane({
               href={meta.portalUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
             >
               <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{portalHost}</span>
@@ -384,7 +400,7 @@ export function KeyDetailPane({
               type="button"
               disabled={busyAction !== ""}
               onClick={() => onDeleteKey(item)}
-              className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--bad)]/30 bg-[var(--bad-bg)] px-3 text-xs font-medium text-[var(--bad)] disabled:opacity-50"
+              className="btn-danger ml-auto inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
             >
               <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{t("freekit.keys.detail.delete")}</span>
@@ -439,7 +455,7 @@ export function KeyDetailPane({
       <section className="panel-surface flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="shrink-0 flex items-center justify-between gap-2 border-b border-[var(--border-1)] px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
-            <Mark className="h-4 w-4 shrink-0 text-[var(--text-2)]" strokeWidth={1.75} />
+            <Mark className="h-4 w-4 shrink-0 text-[var(--text-2)]" strokeWidth={1.5} />
             <h2 className="truncate text-sm font-medium text-[var(--text-1)] font-mono">
               {acc.name || acc.email || acc.id}
             </h2>
@@ -491,7 +507,7 @@ export function KeyDetailPane({
                 type="text"
                 value={cbName}
                 onChange={(e) => setCbName(e.target.value)}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </label>
             <label className="space-y-1">
@@ -499,7 +515,7 @@ export function KeyDetailPane({
               <select
                 value={cbRegion}
                 onChange={(e) => setCbRegion(e.target.value === "cn" ? "cn" : "intl")}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               >
                 <option value="intl">INTL</option>
                 <option value="cn">CN</option>
@@ -519,12 +535,12 @@ export function KeyDetailPane({
                     setCbProxy("");
                   }
                 }}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               >
                 <option value="">{t("freekit.keys.codebuddyProxyDefault")}</option>
                 {proxies.map((px) => (
                   <option key={px.id} value={px.id}>
-                    {px.name} ({px.type})
+                    {px.name} ({formatProxyDisplay(px.masked_url ?? px.url)})
                   </option>
                 ))}
               </select>
@@ -538,7 +554,7 @@ export function KeyDetailPane({
                 setCbProxy(e.target.value);
               }}
               placeholder={cbProxyPoolId ? t("codebuddy.accounts.proxySharedHint") : t("freekit.keys.codebuddyProxyDefault")}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] disabled:opacity-60"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)] disabled:opacity-60"
             />
           </div>
 
@@ -569,7 +585,7 @@ export function KeyDetailPane({
           )}
 
           {acc.last_error && (
-            <div className="rounded-[var(--r-md)] border border-[var(--bad)]/30 bg-[var(--bad-bg)] px-2.5 py-2 font-mono text-[11px] text-[var(--bad)] break-all">
+            <div className="rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-2.5 py-2 font-mono text-[11px] text-[var(--bad)] break-all">
               {acc.last_error}
             </div>
           )}
@@ -582,7 +598,7 @@ export function KeyDetailPane({
                 onClick={handleSaveCodeBuddyClick}
                 className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
               >
-                <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <Save className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{t("freekit.common.save")}</span>
               </button>
             )}
@@ -590,9 +606,9 @@ export function KeyDetailPane({
               type="button"
               disabled={busyAction !== ""}
               onClick={() => void onTestKey(item)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+              className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
             >
-              <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{t("freekit.keys.detail.test")}</span>
             </button>
             {onCheckinCodeBuddy && (
@@ -600,7 +616,7 @@ export function KeyDetailPane({
                 type="button"
                 disabled={busyAction !== ""}
                 onClick={() => void onCheckinCodeBuddy(acc.id)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
               >
                 <span>{t("freekit.keys.codebuddyCheckin")}</span>
               </button>
@@ -610,9 +626,9 @@ export function KeyDetailPane({
                 type="button"
                 disabled={busyAction !== ""}
                 onClick={() => void onRefreshQuotaCodeBuddy(acc.id)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
               >
-                <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{t("freekit.keys.codebuddyRefreshQuota")}</span>
               </button>
             )}
@@ -621,35 +637,35 @@ export function KeyDetailPane({
                 type="button"
                 disabled={busyAction !== ""}
                 onClick={() => void onRefreshCodeBuddy(acc.id)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
               >
-                <RotateCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <RotateCw className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{t("codebuddy.accounts.actionRefresh")}</span>
               </button>
             )}
             <button
               type="button"
               onClick={() => onRevealSecret(item)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
             >
-              <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{t("freekit.keys.detail.reveal")}</span>
             </button>
             <button
               type="button"
               onClick={() => onJumpMirror("codebuddy", acc.email || acc.name)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-soft-blue inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
             >
-              <Globe className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>{t("codebuddy.nav.mirror")}</span>
+              <Play className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>{t("freekit.overview.jumpPlayground")}</span>
             </button>
             {onJumpWorkspace && (
               <button
                 type="button"
                 onClick={() => onJumpWorkspace("codebuddy", "accounts")}
-                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
               >
-                <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{t("freekit.keys.codebuddyOpenWorkspace")}</span>
               </button>
             )}
@@ -657,9 +673,9 @@ export function KeyDetailPane({
               type="button"
               disabled={busyAction !== ""}
               onClick={() => onDeleteKey(item)}
-              className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--bad)]/30 bg-[var(--bad-bg)] px-3 text-xs font-medium text-[var(--bad)] disabled:opacity-50"
+              className="btn-danger ml-auto inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
             >
-              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{t("freekit.keys.detail.delete")}</span>
             </button>
           </div>
@@ -708,7 +724,7 @@ export function KeyDetailPane({
       <section className="panel-surface flex-1 min-h-0 flex flex-col overflow-hidden">
         <div className="shrink-0 flex items-center justify-between gap-2 border-b border-[var(--border-1)] px-4 py-3">
           <div className="flex min-w-0 items-center gap-2">
-            <Mark className="h-4 w-4 shrink-0 text-[var(--text-2)]" strokeWidth={1.75} />
+            <Mark className="h-4 w-4 shrink-0 text-[var(--text-2)]" strokeWidth={1.5} />
             <h2 className="truncate text-sm font-medium text-[var(--text-1)] font-mono">
               {acc.email || acc.name || acc.id}
             </h2>
@@ -746,7 +762,7 @@ export function KeyDetailPane({
                 type="text"
                 value={cgName}
                 onChange={(e) => setCgName(e.target.value)}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </label>
 
@@ -762,12 +778,12 @@ export function KeyDetailPane({
                       setCgProxy("");
                     }
                   }}
-                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                 >
                   <option value="">{t("freekit.keys.chatgptProxyDefault")}</option>
                   {proxies.map((px) => (
                     <option key={px.id} value={px.id}>
-                      {px.name} ({px.type})
+                      {px.name} ({formatProxyDisplay(px.masked_url ?? px.url)})
                     </option>
                   ))}
                 </select>
@@ -781,7 +797,7 @@ export function KeyDetailPane({
                   setCgProxy(e.target.value);
                 }}
                 placeholder={cgProxyPoolId ? t("chatgpt.accounts.proxySharedHint") : t("freekit.keys.chatgptProxyDefault")}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] disabled:opacity-60"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)] disabled:opacity-60"
               />
             </div>
           </div>
@@ -813,7 +829,7 @@ export function KeyDetailPane({
           )}
 
           {acc.last_error && (
-            <div className="rounded-[var(--r-md)] border border-[var(--bad)]/30 bg-[var(--bad-bg)] px-2.5 py-2 font-mono text-[11px] text-[var(--bad)] break-all">
+            <div className="rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-2.5 py-2 font-mono text-[11px] text-[var(--bad)] break-all">
               {acc.last_error}
             </div>
           )}
@@ -826,7 +842,7 @@ export function KeyDetailPane({
                 onClick={handleSaveChatGPTClick}
                 className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
               >
-                <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <Save className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{t("freekit.common.save")}</span>
               </button>
             )}
@@ -834,9 +850,9 @@ export function KeyDetailPane({
               type="button"
               disabled={busyAction !== ""}
               onClick={() => void onTestKey(item)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+              className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
             >
-              <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{t("freekit.keys.detail.test")}</span>
             </button>
             {acc.has_refresh_token && onRefreshChatGPT && (
@@ -844,35 +860,35 @@ export function KeyDetailPane({
                 type="button"
                 disabled={busyAction !== ""}
                 onClick={() => void onRefreshChatGPT(acc.id)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
               >
-                <RotateCw className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <RotateCw className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{t("chatgpt.accounts.refresh")}</span>
               </button>
             )}
             <button
               type="button"
               onClick={() => onRevealSecret(item)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
             >
-              <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <Eye className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{t("freekit.keys.detail.reveal")}</span>
             </button>
             <button
               type="button"
               onClick={() => onJumpMirror("chatgpt", acc.email || acc.name)}
-              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-soft-blue inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
             >
-              <Globe className="h-3.5 w-3.5" strokeWidth={1.75} />
-              <span>{t("chatgpt.nav.mirror")}</span>
+              <Play className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>{t("freekit.overview.jumpPlayground")}</span>
             </button>
             {onJumpWorkspace && (
               <button
                 type="button"
                 onClick={() => onJumpWorkspace("chatgpt", "accounts")}
-                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
               >
-                <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
+                <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{t("freekit.keys.chatgptOpenWorkspace")}</span>
               </button>
             )}
@@ -880,9 +896,9 @@ export function KeyDetailPane({
               type="button"
               disabled={busyAction !== ""}
               onClick={() => onDeleteKey(item)}
-              className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--bad)]/30 bg-[var(--bad-bg)] px-3 text-xs font-medium text-[var(--bad)] disabled:opacity-50"
+              className="btn-danger ml-auto inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
             >
-              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{t("freekit.keys.detail.delete")}</span>
             </button>
           </div>
@@ -950,7 +966,7 @@ export function KeyDetailPane({
           </dl>
 
           {acc.last_error ? (
-            <p className="break-words rounded-[var(--r-md)] border border-[var(--bad)]/30 bg-[var(--bad-bg)] px-3 py-2 text-[var(--bad)]">
+            <p className="break-words rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-3 py-2 text-[var(--bad)]">
               {acc.last_error}
             </p>
           ) : null}
@@ -962,7 +978,7 @@ export function KeyDetailPane({
                 type="text"
                 value={geminiLabel}
                 onChange={(e) => setGeminiLabel(e.target.value)}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </label>
 
@@ -971,7 +987,7 @@ export function KeyDetailPane({
               <select
                 value={geminiAuthuser}
                 onChange={(e) => setGeminiAuthuser(Number(e.target.value))}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               >
                 {GEMINI_AUTHUSER_SLOTS.map((slot) => (
                   <option key={slot} value={slot}>
@@ -986,12 +1002,12 @@ export function KeyDetailPane({
               <select
                 value={geminiProxyId}
                 onChange={(e) => setGeminiProxyId(Number(e.target.value))}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               >
                 <option value={0}>{t("freekit.keys.detail.proxyDirect")}</option>
                 {geminiProxies.map((px) => (
                   <option key={px.id} value={px.id}>
-                    {px.name} ({px.url})
+                    {px.name} ({formatProxyDisplay(px.url)})
                   </option>
                 ))}
               </select>
@@ -1003,7 +1019,7 @@ export function KeyDetailPane({
                 type="text"
                 value={geminiNote}
                 onChange={(e) => setGeminiNote(e.target.value)}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </label>
           </div>
@@ -1021,10 +1037,10 @@ export function KeyDetailPane({
           <p className="text-[var(--text-3)]">{t("freekit.keys.quotaNote.gemini")}</p>
 
           <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-1)] pt-3">
-            {geminiDirty && onSaveGemini && (
+            {onSaveGemini && (
               <button
                 type="button"
-                disabled={busyAction !== ""}
+                disabled={!geminiDirty || busyAction !== ""}
                 onClick={handleSaveGeminiClick}
                 className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
               >
@@ -1035,16 +1051,16 @@ export function KeyDetailPane({
             <button
               type="button"
               onClick={() => onJumpMirror("gemini")}
-              className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
+              className="btn-soft-blue inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
             >
-              <Globe className="h-3.5 w-3.5" strokeWidth={1.5} />
-              <span>{t("freekit.overview.jumpMirror")}</span>
+              <Play className="h-3.5 w-3.5" strokeWidth={1.5} />
+              <span>{t("freekit.overview.jumpPlayground")}</span>
             </button>
             <a
               href={meta.portalUrl}
               target="_blank"
               rel="noopener noreferrer"
-              className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
             >
               <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{portalHost}</span>
@@ -1054,7 +1070,7 @@ export function KeyDetailPane({
                 type="button"
                 disabled={busyAction !== ""}
                 onClick={() => void onCheckGemini(acc)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
               >
                 <CheckCircle2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{busyAction === "gemini-check" ? t("freekit.keys.detail.testing") : t("freekit.keys.detail.test")}</span>
@@ -1065,7 +1081,7 @@ export function KeyDetailPane({
                 type="button"
                 disabled={busyAction !== ""}
                 onClick={() => void onRotateGemini(acc)}
-                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
               >
                 <RotateCw
                   className={`h-3.5 w-3.5 ${busyAction === "gemini-rotate" ? "animate-spin" : ""}`}
@@ -1078,7 +1094,7 @@ export function KeyDetailPane({
               <button
                 type="button"
                 onClick={() => onJumpLogs("gemini")}
-                className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
               >
                 <ScrollText className="h-3.5 w-3.5" strokeWidth={1.5} />
                 <span>{t("gemini.nav.logs")}</span>
@@ -1088,7 +1104,7 @@ export function KeyDetailPane({
               type="button"
               disabled={busyAction !== ""}
               onClick={() => onDeleteKey(item)}
-              className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--bad)]/30 bg-[var(--bad-bg)] px-3 text-xs font-medium text-[var(--bad)] disabled:opacity-50"
+              className="btn-danger ml-auto inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
             >
               <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{t("freekit.keys.detail.delete")}</span>
@@ -1164,8 +1180,8 @@ export function KeyDetailPane({
             role="status"
             className={`rounded-[var(--r-md)] border px-3 py-2 text-xs ${
               lastTestResult.ok
-                ? "border-[var(--ok)]/40 bg-[var(--ok-bg)] text-[var(--ok)]"
-                : "border-[var(--bad)]/40 bg-[var(--bad-bg)] text-[var(--bad)]"
+                ? "border-[var(--ok-border)] bg-[var(--ok-bg)] text-[var(--ok)]"
+                : "border-[var(--bad-border)] bg-[var(--bad-bg)] text-[var(--bad)]"
             }`}
           >
             {lastTestResult.ok
@@ -1182,7 +1198,7 @@ export function KeyDetailPane({
         )}
 
         {fk.last_error && (
-          <div className="rounded-[var(--r-md)] border border-[var(--bad)]/30 bg-[var(--bad-bg)] px-3 py-2 font-mono text-xs text-[var(--bad)] break-words">
+          <div className="rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-3 py-2 font-mono text-xs text-[var(--bad)] break-words">
             {fk.last_error}
           </div>
         )}
@@ -1207,7 +1223,7 @@ export function KeyDetailPane({
               value={quotaGroup}
               onChange={(e) => setQuotaGroup(e.target.value)}
               placeholder="default"
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
           </label>
 
@@ -1231,7 +1247,7 @@ export function KeyDetailPane({
                   type="text"
                   value={accountId}
                   onChange={(e) => setAccountId(e.target.value)}
-                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                 />
               </div>
 
@@ -1242,7 +1258,7 @@ export function KeyDetailPane({
                 <select
                   value={authType}
                   onChange={(e) => setAuthType(e.target.value)}
-                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+                  className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                 >
                   <option value="bearer">{t("freekit.cf.authBearer")}</option>
                   <option value="global">{t("freekit.cf.authGlobal")}</option>
@@ -1258,7 +1274,7 @@ export function KeyDetailPane({
                     type="email"
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
-                    className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                    className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                   />
                 </label>
               )}
@@ -1270,12 +1286,12 @@ export function KeyDetailPane({
             <select
               value={proxyId}
               onChange={(e) => setProxyId(e.target.value)}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             >
               <option value="">{t("freekit.keys.detail.proxyDirect")}</option>
               {proxies.map((px) => (
                 <option key={px.id} value={px.id}>
-                  {px.name} ({px.masked_url ?? px.url})
+                  {px.name} ({formatProxyDisplay(px.masked_url ?? px.url)})
                 </option>
               ))}
             </select>
@@ -1289,7 +1305,7 @@ export function KeyDetailPane({
               max={100}
               value={weight}
               onChange={(e) => setWeight(e.target.value)}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
             />
           </label>
 
@@ -1299,7 +1315,7 @@ export function KeyDetailPane({
               type="text"
               value={note}
               onChange={(e) => setNote(e.target.value)}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 text-xs text-[var(--text-1)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
           </label>
         </div>
@@ -1315,22 +1331,20 @@ export function KeyDetailPane({
         </label>
 
         <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-1)] pt-3">
-          {hasChanges && (
-            <button
-              type="button"
-              disabled={busyAction !== ""}
-              onClick={handleSave}
-              className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
-            >
-              <Save className="h-3.5 w-3.5" strokeWidth={1.5} />
-              <span>{busyAction === "save" ? t("freekit.common.saving") : t("freekit.common.save")}</span>
-            </button>
-          )}
+          <button
+            type="button"
+            disabled={!hasChanges || busyAction !== ""}
+            onClick={handleSave}
+            className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
+          >
+            <Save className="h-3.5 w-3.5" strokeWidth={1.5} />
+            <span>{busyAction === "save" ? t("freekit.common.saving") : t("freekit.common.save")}</span>
+          </button>
           <button
             type="button"
             disabled={busyAction !== ""}
             onClick={() => void onTestKey(item)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
           >
             <Wifi className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{busyAction === "test" ? t("freekit.keys.detail.testing") : t("freekit.keys.detail.test")}</span>
@@ -1339,23 +1353,23 @@ export function KeyDetailPane({
             type="button"
             disabled={busyAction !== ""}
             onClick={() => void onClearCooldown(item)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
           >
             <span>{t("freekit.keys.detail.clearCooldown")}</span>
           </button>
           <button
             type="button"
             onClick={() => onJumpMirror(item.providerId)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] px-3 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+            className="btn-soft-blue inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
           >
-            <Globe className="h-3.5 w-3.5" strokeWidth={1.5} />
-            <span>{t("freekit.overview.jumpMirror")}</span>
+            <Play className="h-3.5 w-3.5" strokeWidth={1.5} />
+            <span>{t("freekit.overview.jumpPlayground")}</span>
           </button>
           <a
             href={meta.portalUrl}
             target="_blank"
             rel="noopener noreferrer"
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
           >
             <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{portalHost}</span>
@@ -1364,7 +1378,7 @@ export function KeyDetailPane({
             type="button"
             disabled={busyAction !== ""}
             onClick={() => onDeleteKey(item)}
-            className="ml-auto inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--bad)]/30 bg-[var(--bad-bg)] px-3 text-xs font-medium text-[var(--bad)] disabled:opacity-50"
+            className="btn-danger ml-auto inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
           >
             <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{t("freekit.keys.detail.delete")}</span>

@@ -17,10 +17,10 @@ type MarkFrameProps = BrandMarkProps & {
 function MarkFrame({ className, viewBox, children }: MarkFrameProps) {
   return (
     <svg
-      className={className}
+      className={className ? `block ${className}` : "block"}
       viewBox={viewBox}
+      preserveAspectRatio="xMidYMid meet"
       fill="currentColor"
-      shapeRendering="geometricPrecision"
       aria-hidden="true"
       focusable="false"
     >
@@ -32,7 +32,7 @@ function MarkFrame({ className, viewBox, children }: MarkFrameProps) {
 /** OpenCode mark: nested squares, sourced from the official OpenCode logomark. */
 export function OpenCodeMark({ className }: BrandMarkProps) {
   return (
-    <MarkFrame className={className} viewBox="0 0 24 24">
+    <MarkFrame className={className} viewBox="-2 -2 28 28">
       <path d="M22 24H2V0h20zM17 4.8H7v14.4h10z" />
     </MarkFrame>
   );
@@ -53,7 +53,7 @@ export function ClaudeMark({ className }: BrandMarkProps) {
  */
 export function CommandCodeMark({ className }: BrandMarkProps) {
   return (
-    <MarkFrame className={className} viewBox="0 0 137 137">
+    <MarkFrame className={className} viewBox="0 0 136.128 136.128">
       <path
         fillRule="evenodd"
         clipRule="evenodd"
@@ -72,51 +72,78 @@ export function GeminiMark({ className }: BrandMarkProps) {
   );
 }
 
-/** OpenRouter mark: branching route paths with dual output arrowheads. */
+/** OpenRouter mark: official branching route silhouette with dual output arrowheads. */
 export function OpenRouterMark({ className }: BrandMarkProps) {
   return (
     <MarkFrame className={className} viewBox="0 0 24 24">
-      <path d="M3 10.75h5.25l3.85-5.75h5.65V3.25L21 6l-3.25 2.75V7h-4.65l-3.2 4.75H3v-1Zm0 2.5h6.9L13.1 18h4.65v-1.75L21 19l-3.25 2.75V20h-5.65l-3.85-5.75H3v-1Z" />
+      <path d="M16.778 1.844v1.919q-.569-.026-1.138-.032q-.708-.008-1.415.037c-1.93.126-4.023.728-6.149 2.237c-2.911 2.066-2.731 1.95-4.14 2.75c-.396.223-1.342.574-2.185.798c-.841.225-1.753.333-1.751.333v4.229s.768.108 1.61.333c.842.224 1.789.575 2.185.799c1.41.798 1.228.683 4.14 2.75c2.126 1.509 4.22 2.11 6.148 2.236c.88.058 1.716.041 2.555.005v1.918l7.222-4.168l-7.222-4.17v2.176c-.86.038-1.611.065-2.278.021c-1.364-.09-2.417-.357-3.979-1.465c-2.244-1.593-2.866-2.027-3.68-2.508c.889-.518 1.449-.906 3.822-2.59c1.56-1.109 2.614-1.377 3.978-1.466c.667-.044 1.418-.017 2.278.02v2.176L24 6.014Z" />
     </MarkFrame>
   );
 }
 
-/** Cloudflare mark: solid monochrome cloud silhouette. */
+/** Cloudflare mark: official dual-cloud silhouette. */
 export function CloudflareMark({ className }: BrandMarkProps) {
   return (
     <MarkFrame className={className} viewBox="0 0 24 24">
-      <path d="M6.5 18.5h11.1a3.9 3.9 0 0 0 .56-7.76A5.6 5.6 0 0 0 7.18 8.92a4.5 4.5 0 0 0-.68 9.58Z" />
+      <path d="M16.509 16.845c.147-.507.09-.971-.155-1.316c-.225-.316-.605-.499-1.062-.52l-8.66-.113a.16.16 0 0 1-.133-.07a.2.2 0 0 1-.02-.156a.24.24 0 0 1 .203-.156l8.736-.113c1.035-.049 2.16-.886 2.554-1.913l.499-1.302a.27.27 0 0 0 .014-.168a5.689 5.689 0 0 0-10.937-.584a2.58 2.58 0 0 0-1.794-.498a2.56 2.56 0 0 0-2.223 3.18A3.634 3.634 0 0 0 0 16.751q.002.264.035.527a.174.174 0 0 0 .17.148h15.98a.22.22 0 0 0 .204-.155zm2.757-5.564c-.077 0-.161 0-.239.011c-.056 0-.105.042-.127.098l-.337 1.174c-.148.507-.092.971.154 1.317c.225.316.605.498 1.062.52l1.844.113c.056 0 .105.026.133.07a.2.2 0 0 1 .021.156a.24.24 0 0 1-.204.156l-1.92.112c-1.042.049-2.159.887-2.553 1.914l-.141.358c-.028.072.021.142.099.142h6.597a.174.174 0 0 0 .17-.126a5 5 0 0 0 .175-1.28a4.74 4.74 0 0 0-4.734-4.727" />
     </MarkFrame>
   );
 }
 
-/** NVIDIA NIM mark: stylized optical spiral frame. */
+/** NVIDIA NIM mark: official NVIDIA optical eye silhouette. */
 export function NvidiaMark({ className }: BrandMarkProps) {
+  return (
+    <MarkFrame className={className} viewBox="0 0 24 24">
+      <path d="M8.948 8.798v-1.43a6.7 6.7 0 0 1 .424-.018c3.922-.124 6.493 3.374 6.493 3.374s-2.774 3.851-5.75 3.851c-.398 0-.787-.062-1.158-.185v-4.346c1.528.185 1.837.857 2.747 2.385l2.04-1.714s-1.492-1.952-4-1.952a6.016 6.016 0 0 0-.796.035m0-4.735v2.138l.424-.027c5.45-.185 9.01 4.47 9.01 4.47s-4.08 4.964-8.33 4.964c-.37 0-.733-.035-1.095-.097v1.325c.3.035.61.062.91.062 3.957 0 6.82-2.023 9.593-4.408.459.371 2.34 1.263 2.73 1.652-2.633 2.208-8.772 3.984-12.253 3.984-.335 0-.653-.018-.971-.053v1.864H24V4.063zm0 10.326v1.131c-3.657-.654-4.673-4.46-4.673-4.46s1.758-1.944 4.673-2.262v1.237H8.94c-1.528-.186-2.73 1.245-2.73 1.245s.68 2.412 2.739 3.11M2.456 10.9s2.164-3.197 6.5-3.533V6.201C4.153 6.59 0 10.653 0 10.653s2.352 6.802 8.948 7.42v-1.237c-4.84-.6-6.492-5.936-6.492-5.936z" />
+    </MarkFrame>
+  );
+}
+
+/** CodeBuddy mark: cat-eared companion bot silhouette matching the official CodeBuddy emblem. */
+export function CodeBuddyMark({ className }: BrandMarkProps) {
   return (
     <MarkFrame className={className} viewBox="0 0 24 24">
       <path
         fillRule="evenodd"
         clipRule="evenodd"
-        d="M2.2 12.1C4.9 7.8 8.9 5.5 13.4 5.9c3.7.35 6.4 2.7 8.4 6.1-2.1 3.7-5.5 6.1-9.8 6.1-3.6 0-6.7-1.9-8.2-4.8 1.8-2.4 4.4-3.8 7.4-3.6 2.6.18 4.6 1.7 5.5 3.8-1.4 1.7-3.4 2.6-5.7 2.4-1.7-.15-3.1-.95-3.9-2.2.85-1 2.05-1.5 3.4-1.4 1.15.08 2.1.7 2.6 1.65-.65.65-1.5.95-2.55.88-.8-.06-1.45-.45-1.85-1.05l-1.5.85c.75 1.15 2 1.85 3.55 1.95 1.85.13 3.45-.68 4.45-2.05-1.05-2.85-3.75-4.7-7.05-4.95-2.35-.18-4.5.7-6.15 2.35 1.25 2.05 3.6 3.35 6.35 3.35 3.45 0 6.3-1.85 8.1-4.7-1.7-2.6-4.05-4.4-7.05-4.68-3.65-.34-6.95 1.48-9.3 4.88-.32.45-.58.92-.8 1.38Z"
+        d="M4.5 2.5c.6 0 1.2.25 1.65.7L9 6h6l2.85-2.8A2.3 2.3 0 0 1 21 4.85V15.5A5.5 5.5 0 0 1 15.5 21h-7A5.5 5.5 0 0 1 3 15.5V4.85A2.35 2.35 0 0 1 4.5 2.5ZM8 10.5A1.5 1.5 0 0 1 9.5 9h5a1.5 1.5 0 0 1 1.5 1.5v4a1.5 1.5 0 0 1-1.5 1.5h-5A1.5 1.5 0 0 1 8 14.5v-4Zm2.25.5a1 1 0 0 0-1 1v1a1 1 0 1 0 2 0v-1a1 1 0 0 0-1-1Zm3.5 0a1 1 0 0 0-1 1v1a1 1 0 1 0 2 0v-1a1 1 0 0 0-1-1Z"
       />
     </MarkFrame>
   );
 }
 
-/** CodeBuddy mark: geometric code brackets framing a companion core diamond. */
-export function CodeBuddyMark({ className }: BrandMarkProps) {
-  return (
-    <MarkFrame className={className} viewBox="0 0 24 24">
-      <path d="M8.7 5.3 2 12l6.7 6.7 1.7-1.7L5.4 12l5-5-1.7-1.7Zm6.6 0L13.6 7l5 5-5 5 1.7 1.7L22 12l-6.7-6.7ZM12 9.2 14.8 12 12 14.8 9.2 12 12 9.2Z" />
-    </MarkFrame>
-  );
+/** Return the CSS class styling a provider's square brand icon box in OLED and Light themes. */
+export function getProviderBrandTileClass(providerId: string): string {
+  switch (providerId) {
+    case "claude":
+      return "brand-tile-claude";
+    case "gemini":
+      return "brand-tile-gemini";
+    case "codebuddy":
+      return "brand-tile-codebuddy";
+    case "chatgpt":
+      return "brand-tile-chatgpt";
+    case "cmdcode":
+      return "brand-tile-cmdcode";
+    case "cloudflare":
+      return "brand-tile-cloudflare";
+    case "openrouter":
+      return "brand-tile-openrouter";
+    case "opencode":
+      return "brand-tile-opencode";
+    case "nvidia-nim":
+    case "nvidianim":
+      return "brand-tile-nvidianim";
+    default:
+      return "brand-tile-default";
+  }
 }
 
-/** ChatGPT mark: six-petal interwoven OpenAI knot silhouette. */
+/** ChatGPT mark: official six-petal interwoven OpenAI knot silhouette. */
 export function ChatGPTMark({ className }: BrandMarkProps) {
   return (
     <MarkFrame className={className} viewBox="0 0 24 24">
-      <path d="M22.28 9.82a5.98 5.98 0 0 0-.52-4.91 6.05 6.05 0 0 0-6.51-2.9A6.07 6.07 0 0 0 4.98 4.18a5.98 5.98 0 0 0-4 2.9 6.05 6.05 0 0 0 .74 7.1 5.98 5.98 0 0 0 .51 4.91 6.05 6.05 0 0 0 6.51 2.9 5.98 5.98 0 0 0 4.5 2.01 6.06 6.06 0 0 0 5.77-4.21 5.99 5.99 0 0 0 4-2.9 6.06 6.06 0 0 0-.73-7.07ZM13.24 22.43a4.48 4.48 0 0 1-2.88-1.04l.14-.08 4.78-2.76a.79.79 0 0 0 .39-.68v-6.74l2.02 1.17a.07.07 0 0 1 .04.05v5.58a4.5 4.5 0 0 1-4.49 4.5ZM3.59 18.3a4.47 4.47 0 0 1-.54-3.01l.14.09 4.78 2.76a.77.77 0 0 0 .78 0l5.84-3.37v2.33a.08.08 0 0 1-.03.06l-4.84 2.79a4.5 4.5 0 0 1-6.13-1.65ZM2.34 7.9a4.49 4.49 0 0 1 2.37-1.97V11.6a.77.77 0 0 0 .39.68l5.81 3.35-2.02 1.17a.08.08 0 0 1-.07 0l-4.83-2.79A4.5 4.5 0 0 1 2.34 7.9Zm16.6 3.86-5.84-3.37 2.02-1.16a.08.08 0 0 1 .07 0l4.83 2.79a4.5 4.5 0 0 1-.68 8.1v-5.68a.79.79 0 0 0-.4-.68Zm2.01-3.02-.14-.09-4.77-2.78a.78.78 0 0 0-.79 0L9.41 9.23V6.9a.07.07 0 0 1 .03-.06l4.83-2.79a4.5 4.5 0 0 1 6.68 4.66ZM8.31 12.86 6.29 11.7a.08.08 0 0 1-.04-.06V6.07a4.5 4.5 0 0 1 7.38-3.45l-.14.08L8.7 5.46a.79.79 0 0 0-.39.68Zm1.1-2.37 2.6-1.5 2.6 1.5v3l-2.6 1.5-2.6-1.5Z" />
+      <path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z" />
     </MarkFrame>
   );
 }

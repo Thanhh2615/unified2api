@@ -113,7 +113,7 @@ export function LogMessageViewer({ request }: { request: unknown }) {
           <button
             type="button"
             onClick={() => setRawMode((v) => !v)}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+            className="btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium"
           >
             {rawMode ? <Eye className="h-3.5 w-3.5" /> : <Code2 className="h-3.5 w-3.5" />}
             <span>{rawMode ? t("claude.logs.formattedView") : t("claude.logs.rawJson")}</span>

@@ -8,35 +8,60 @@ import type { FreeKitOverviewSnapshot, FreeProviderId, SharedProxyProfile } from
 export interface FormattedClaudeQuotaWindow {
   hasData: boolean;
   barRatio: number;
+  displayUtilization: number | null;
   rawUtilization: number | null;
+  overagePercent: number;
+  isResetPending: boolean;
   isCapped: boolean;
   tone: "primary" | "warn" | "bad" | "pending";
 }
 
 /**
- * Clamp ONLY the visual progress bar to [0, 1] while preserving the true utilization
- * value so readings >100% remain truthful to the operator.
+ * Cap active displayed utilization at 100% while keeping raw utilization and
+ * overage metadata for tooltips, and reset expired windows to 0% pending.
  */
 export function formatClaudeQuotaWindow(
   win: ClaudeUsageWindow | undefined | null,
+  nowMs: number = Date.now(),
 ): FormattedClaudeQuotaWindow {
   if (!win || !Number.isFinite(win.utilization)) {
     return {
       hasData: false,
       barRatio: 0,
+      displayUtilization: null,
       rawUtilization: null,
+      overagePercent: 0,
+      isResetPending: false,
       isCapped: false,
       tone: "pending",
     };
   }
   const raw = Math.max(0, win.utilization);
-  const barRatio = Math.min(1, raw);
+  const resetMs = parseResetAtMs(win.resets_at);
+  const isResetPending = resetMs !== null && nowMs >= resetMs;
+  if (isResetPending) {
+    return {
+      hasData: true,
+      barRatio: 0,
+      displayUtilization: 0,
+      rawUtilization: raw,
+      overagePercent: 0,
+      isResetPending: true,
+      isCapped: false,
+      tone: "pending",
+    };
+  }
+  const displayUtilization = Math.min(1, raw);
+  const overagePercent = raw > 1 ? Math.round((raw - 1) * 100) : 0;
   const isCapped = raw >= 1;
   const tone = isCapped ? "bad" : raw >= 0.8 ? "warn" : "primary";
   return {
     hasData: true,
-    barRatio,
+    barRatio: displayUtilization,
+    displayUtilization,
     rawUtilization: raw,
+    overagePercent,
+    isResetPending: false,
     isCapped,
     tone,
   };

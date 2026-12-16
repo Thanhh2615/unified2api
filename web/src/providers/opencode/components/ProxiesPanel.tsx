@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { Activity, ChevronDown, Copy, Lock, RefreshCw, Search, ShieldOff, Square, Trash2 } from "lucide-react";
+import { Activity, ArrowDownToLine, ArrowUpFromLine, ChevronDown, Copy, Lock, RefreshCw, Search, ShieldOff, Square, Trash2 } from "lucide-react";
 import { opencodeApi } from "../api";
+import { hubPoolApi } from "../../_shared/freekit/api";
 import type {
   OpenCodeProxyBlacklistEntry,
   OpenCodeProxyBlacklistSnapshot,
@@ -26,7 +27,6 @@ import {
 import {
   ProxyExclusionBadge,
   ProxyPoolFilterTabs,
-  ProxyPoolSummaryBadges,
 } from "./ProxyStatusBadges";
 import { useI18n } from "../../../i18n";
 import { Badge, type BadgeTone } from "../../../components/Badge";
@@ -35,7 +35,8 @@ import { Pagination } from "../../../components/Pagination";
 import { useToast } from "../../../components/Toast";
 import { copyText, formatNumber, formatProxyDisplay } from "../../../lib/format";
 
-const PAGE_SIZE = 50;
+const DEFAULT_PROXY_PAGE_SIZE = 25;
+const PROXY_PAGE_SIZE_OPTIONS = [20, 25, 50, 100] as const;
 
 export interface ProxyManagedRow {
   key: string;
@@ -66,6 +67,7 @@ export function ProxiesPanel({
   onInputsChange,
   onDeleteSavedProxies,
   onDraftDirtyChange,
+  onReloadConfig,
 }: {
   savedProxies: readonly OpenCodeSecretView[];
   resetNonce: number;
@@ -79,6 +81,7 @@ export function ProxiesPanel({
   onInputsChange: (inputs: OpenCodeSecretInput[]) => void;
   onDeleteSavedProxies: (ids: string[]) => Promise<boolean>;
   onDraftDirtyChange?: (dirty: boolean) => void;
+  onReloadConfig?: () => Promise<void> | void;
 }) {
   const { t, locale } = useI18n();
   const { pushToast } = useToast();
@@ -90,6 +93,7 @@ export function ProxiesPanel({
   const [search, setSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<ProxyPoolFilter>("all");
   const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState<number>(DEFAULT_PROXY_PAGE_SIZE);
 
   const [blacklistSnapshot, setBlacklistSnapshot] = useState<OpenCodeProxyBlacklistSnapshot | null>(null);
   const [runtimeProxies, setRuntimeProxies] = useState<OpenCodeProxyStatus[]>([]);
@@ -105,6 +109,7 @@ export function ProxiesPanel({
   const [copyMenuOpen, setCopyMenuOpen] = useState(false);
   const [pendingCopyTargets, setPendingCopyTargets] = useState<ProxyManagedRow[] | null>(null);
   const [revealingCopy, setRevealingCopy] = useState(false);
+  const [syncingPool, setSyncingPool] = useState<"" | "from" | "to">("");
 
   const abortRef = useRef<AbortController | null>(null);
   const inFlightKeysRef = useRef<Set<string>>(new Set());
@@ -343,11 +348,11 @@ export function ProxiesPanel({
     });
   }, [enrichedRows, search, statusFilter]);
 
-  const totalPages = Math.max(1, Math.ceil(filteredRows.length / PAGE_SIZE));
+  const totalPages = Math.max(1, Math.ceil(filteredRows.length / pageSize));
   const safePage = Math.min(page, totalPages);
   const pageRows = useMemo(
-    () => filteredRows.slice((safePage - 1) * PAGE_SIZE, safePage * PAGE_SIZE),
-    [filteredRows, safePage],
+    () => filteredRows.slice((safePage - 1) * pageSize, safePage * pageSize),
+    [filteredRows, pageSize, safePage],
   );
 
   const availableRows = useMemo(
@@ -598,6 +603,26 @@ export function ProxiesPanel({
     }
   };
 
+  const handleSyncPool = async (direction: "from" | "to") => {
+    setSyncingPool(direction);
+    try {
+      if (direction === "from") {
+        // Pull shared pool proxies into OpenCode config.
+        const res = await hubPoolApi.syncProxiesToOpenCode();
+        pushToast(t("oc.proxy.syncFromDone", res.synced, res.skipped), "ok");
+      } else {
+        // Push OpenCode proxies into the shared pool.
+        const res = await hubPoolApi.syncProxiesFromOpenCode();
+        pushToast(t("oc.proxy.syncToDone", res.imported), "ok");
+      }
+      await onReloadConfig?.();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : String(err), "bad");
+    } finally {
+      setSyncingPool("");
+    }
+  };
+
   const stateTone = (state: ProxyRowState): BadgeTone => {
     if (state === "available") return "ok";
     if (state === "unavailable") return "bad";
@@ -606,9 +631,9 @@ export function ProxiesPanel({
   };
 
   return (
-    <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-12 gap-2.5">
+    <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-12 gap-2.5 overflow-y-auto xl:overflow-hidden">
       {/* Left: Inline Proxies Card (Full-Viewport Height) */}
-      <div className="xl:col-span-8 panel-surface flex flex-col min-h-0 gap-2 p-3">
+      <div className="xl:col-span-8 panel-surface flex flex-col min-h-[360px] xl:min-h-0 gap-2 p-3">
         <div className="shrink-0 flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
             <h3 className="text-sm font-semibold text-[var(--text-1)]">{t("oc.proxy.title")}</h3>
@@ -622,13 +647,6 @@ export function ProxiesPanel({
                 counts.unavailable,
               )}
             </p>
-            <ProxyPoolSummaryBadges
-              counts={poolCounts}
-              onSelectFilter={(next) => {
-                setStatusFilter(next);
-                setPage(1);
-              }}
-            />
           </div>
 
           <div className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto">
@@ -638,7 +656,7 @@ export function ProxiesPanel({
               onClick={() => void loadRuntimePoolStatus()}
               title={t("oc.common.refresh")}
               aria-label={t("oc.common.refresh")}
-              className="inline-flex items-center justify-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-1.5 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+              className="btn-secondary inline-flex items-center justify-center p-1.5 disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${refreshingPool ? "animate-spin" : ""}`}
@@ -659,13 +677,13 @@ export function ProxiesPanel({
                   if (e.key === "Enter") e.preventDefault();
                 }}
                 placeholder={t("oc.proxy.search")}
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)]"
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </div>
           </div>
         </div>
 
-        <div className="shrink-0 flex flex-wrap items-center justify-between gap-1.5">
+        <div className="shrink-0 flex flex-wrap items-center gap-1.5">
           <ProxyPoolFilterTabs
             value={statusFilter}
             counts={poolCounts}
@@ -675,17 +693,6 @@ export function ProxiesPanel({
               setPage(1);
             }}
           />
-          {activeBlacklistTotal > 0 && (
-            <button
-              type="button"
-              disabled={busy || clearingBlacklist}
-              onClick={() => setConfirmClearBlacklist(true)}
-              className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-0.5 text-[11px] font-medium tabular-nums text-[var(--warn)] hover:bg-[var(--warn-bg)] disabled:opacity-50"
-            >
-              <ShieldOff className="h-3 w-3" strokeWidth={1.75} />
-              <span>{t("oc.proxy.clearBlacklistAll", formatNumber(activeBlacklistTotal, locale))}</span>
-            </button>
-          )}
         </div>
 
         {/* Action Toolbar */}
@@ -706,7 +713,7 @@ export function ProxiesPanel({
             onClick={() =>
               setPendingCheckTargets(allRows.filter((r) => activeSelectedKeys.has(r.key)))
             }
-            className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-[11px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-soft-blue inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium disabled:opacity-50"
           >
             <Activity className="h-3 w-3" />
             <span>{t("oc.proxy.checkSelected")}</span>
@@ -716,7 +723,7 @@ export function ProxiesPanel({
             <button
               type="button"
               onClick={stopChecks}
-              className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--bad)] bg-[var(--bad-bg)] px-2.5 py-1 text-[11px] font-medium text-[var(--bad)]"
+              className="btn-danger inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium"
             >
               <Square className="h-3 w-3" />
               <span>{t("oc.proxy.stop")}</span>
@@ -733,7 +740,7 @@ export function ProxiesPanel({
                 return next;
               })
             }
-            className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--text-2)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary px-2 py-1 text-[11px] disabled:opacity-50"
           >
             {t("oc.proxy.selectFiltered")}
           </button>
@@ -746,7 +753,7 @@ export function ProxiesPanel({
                 new Set(enrichedRows.filter((r) => r.info.checkDead).map((r) => r.key)),
               )
             }
-            className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--text-2)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary px-2 py-1 text-[11px] disabled:opacity-50"
           >
             {t("oc.proxy.selectUnavailable")}
           </button>
@@ -755,7 +762,7 @@ export function ProxiesPanel({
             type="button"
             disabled={busy || activeSelectedKeys.size === 0}
             onClick={() => setSelectedKeys(new Set())}
-            className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--text-2)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary px-2 py-1 text-[11px] disabled:opacity-50"
           >
             {t("oc.proxy.clearSelection")}
           </button>
@@ -766,10 +773,8 @@ export function ProxiesPanel({
               disabled={locked || copyTargets.length === 0}
               aria-expanded={copyMenuOpen}
               onClick={() => setCopyMenuOpen((v) => !v)}
-              className={`inline-flex items-center gap-1 rounded-[var(--r-md)] border px-2 py-1 text-[11px] font-medium tabular-nums disabled:opacity-50 transition-colors ${
-                copyMenuOpen
-                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium tabular-nums disabled:opacity-50 ${
+                copyMenuOpen ? "btn-soft-blue" : "btn-secondary"
               }`}
             >
               <Copy className="h-3 w-3 shrink-0" />
@@ -850,10 +855,44 @@ export function ProxiesPanel({
             onClick={() =>
               setPendingRemoveTargets(allRows.filter((r) => activeSelectedKeys.has(r.key)))
             }
-            className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-[11px] text-[var(--bad)] hover:bg-[var(--bad-bg)] disabled:opacity-50"
+            className="btn-danger inline-flex items-center gap-1 px-2 py-1 text-[11px] disabled:opacity-50"
           >
             <Trash2 className="h-3 w-3" />
             <span>{t("oc.proxy.deleteSelected")}</span>
+          </button>
+
+          {activeBlacklistTotal > 0 && (
+            <button
+              type="button"
+              disabled={busy || clearingBlacklist}
+              onClick={() => setConfirmClearBlacklist(true)}
+              className="btn-secondary inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium tabular-nums text-[var(--warn-text)] disabled:opacity-50"
+            >
+              <ShieldOff className="h-3 w-3" strokeWidth={1.75} />
+              <span>{t("oc.proxy.clearBlacklistAll", formatNumber(activeBlacklistTotal, locale))}</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            disabled={locked || syncingPool !== ""}
+            onClick={() => void handleSyncPool("from")}
+            className="btn-secondary inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium disabled:opacity-50"
+            title={t("oc.proxy.syncFromPool")}
+          >
+            <ArrowDownToLine className={`h-3 w-3 ${syncingPool === "from" ? "animate-pulse" : ""}`} strokeWidth={1.75} />
+            <span>{syncingPool === "from" ? t("oc.proxy.syncing") : t("oc.proxy.syncFromPool")}</span>
+          </button>
+
+          <button
+            type="button"
+            disabled={locked || syncingPool !== ""}
+            onClick={() => void handleSyncPool("to")}
+            className="btn-secondary inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium disabled:opacity-50"
+            title={t("oc.proxy.syncToPool")}
+          >
+            <ArrowUpFromLine className={`h-3 w-3 ${syncingPool === "to" ? "animate-pulse" : ""}`} strokeWidth={1.75} />
+            <span>{syncingPool === "to" ? t("oc.proxy.syncing") : t("oc.proxy.syncToPool")}</span>
           </button>
         </div>
 
@@ -978,7 +1017,7 @@ export function ProxiesPanel({
                                 row.input.id ? { id: row.input.id } : { proxy: row.display },
                               )
                             }
-                            className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--warn)] hover:bg-[var(--warn-bg)] disabled:opacity-50"
+                            className="btn-secondary px-1.5 py-0.5 text-[11px] text-[var(--warn-text)] disabled:opacity-50"
                           >
                             {t("oc.proxy.unblacklist")}
                           </button>
@@ -987,7 +1026,7 @@ export function ProxiesPanel({
                           type="button"
                           disabled={busy}
                           onClick={() => setPendingCheckTargets([row])}
-                          className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                          className="btn-secondary px-1.5 py-0.5 text-[11px] disabled:opacity-50"
                         >
                           {t("oc.proxy.check")}
                         </button>
@@ -995,7 +1034,7 @@ export function ProxiesPanel({
                           type="button"
                           disabled={busy}
                           onClick={() => setPendingRemoveTargets([row])}
-                          className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-1.5 py-0.5 text-[11px] text-[var(--bad)] hover:bg-[var(--bad-bg)] disabled:opacity-50"
+                          className="btn-danger px-1.5 py-0.5 text-[11px] disabled:opacity-50"
                         >
                           {t("oc.common.remove")}
                         </button>
@@ -1012,10 +1051,16 @@ export function ProxiesPanel({
           <Pagination
             page={safePage}
             total={filteredRows.length}
-            pageSize={PAGE_SIZE}
+            pageSize={pageSize}
             onPageChange={setPage}
+            pageSizeOptions={PROXY_PAGE_SIZE_OPTIONS}
+            onPageSizeChange={(size) => {
+              setPageSize(size);
+              setPage(1);
+            }}
             prevLabel={t("oc.common.prev")}
             nextLabel={t("oc.common.next")}
+            perPageLabel={t("oc.common.perPage")}
           />
         </div>
       </div>
@@ -1032,7 +1077,7 @@ export function ProxiesPanel({
             disabled={busy}
             onChange={(e) => handleDraftChange(e.target.value)}
             placeholder="http://user:pass@127.0.0.1:8080&#10;socks5://127.0.0.1:1080&#10;direct"
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2 font-mono text-[11px] text-[var(--text-1)] disabled:opacity-60"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2 font-mono text-[11px] text-[var(--text-1)] outline-none focus:border-[var(--accent-border)] disabled:opacity-60"
           />
           <p className="text-[11px] leading-snug text-[var(--text-3)]">
             {t("oc.proxy.syntaxHint")}
@@ -1047,7 +1092,7 @@ export function ProxiesPanel({
             value={proxyfile}
             disabled={locked}
             onChange={(e) => onProxyfileChange(e.target.value)}
-            className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)]"
+            className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
           <div className="flex flex-col gap-1">
             <label className="text-[11px] font-medium text-[var(--text-2)]">
@@ -1058,7 +1103,7 @@ export function ProxiesPanel({
               value={proxyBindingsText}
               disabled={locked}
               onChange={(e) => onProxyBindingsChange(e.target.value)}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2 font-mono text-[11px] text-[var(--text-1)]"
+              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2 font-mono text-[11px] text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
           </div>
         </div>
@@ -1102,7 +1147,7 @@ export function ProxiesPanel({
                 disabled={locked}
                 value={warp.pool_size}
                 onChange={(e) => onWarpChange({ ...warp, pool_size: Number(e.target.value) })}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text-1)] tabular-nums"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2 py-1 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
               />
             </div>
             <div className="flex flex-col gap-0.5">
@@ -1113,7 +1158,7 @@ export function ProxiesPanel({
                 disabled={locked}
                 value={warp.stack}
                 onChange={(e) => onWarpChange({ ...warp, stack: e.target.value })}
-                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text-1)]"
+                className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2 py-1 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               >
                 <option value="ipv6">ipv6</option>
                 <option value="ipv4">ipv4</option>
@@ -1131,7 +1176,7 @@ export function ProxiesPanel({
               value={warp.source_ipv6}
               onChange={(e) => onWarpChange({ ...warp, source_ipv6: e.target.value })}
               placeholder="2001:db8::/64"
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)]"
+              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
           </div>
         </div>

@@ -254,6 +254,56 @@ it("reports failed provider model refreshes instead of a success toast", async (
   expect(pushToast).not.toHaveBeenCalledWith("freekit.models.synced", "ok");
 });
 
+it("surfaces CodeBuddy catalog_error on load and sync instead of showing ok toast", async () => {
+  vi.stubGlobal("window", { localStorage: { getItem: () => null, setItem: () => {} } });
+  vi.spyOn(claudeApi, "listAccounts").mockResolvedValue({ accounts: [] } as never);
+  vi.spyOn(geminiApi, "listGeminiModels").mockResolvedValue({ object: "list", data: [] } as never);
+  vi.spyOn(chatgptApi, "getModels").mockResolvedValue({
+    models: [],
+    new_models_default: "expose",
+    exclude_models: [],
+    expose_models: [],
+  } as never);
+  vi.spyOn(chatgptApi, "refreshModels").mockResolvedValue({ ok: true, count: 0, models: [] } as never);
+  vi.spyOn(codebuddyApi, "listModels").mockResolvedValue({
+    models: [],
+    new_models_default: "expose",
+    exclude_models: [],
+    expose_models: [],
+    catalog_error: "model discovery returned HTTP 401",
+  } as never);
+  vi.spyOn(codebuddyApi, "refreshModelsCatalog").mockResolvedValue({
+    models: [],
+    new_models_default: "expose",
+    exclude_models: [],
+    expose_models: [],
+    catalog_error: "model discovery returned HTTP 401",
+  } as never);
+  const createApi = api.createFreeKitApi;
+  vi.spyOn(api, "createFreeKitApi").mockImplementation((pid) => ({
+    ...createApi(pid),
+    listModels: async () => [],
+    refreshModels: async () => [],
+  }));
+
+  renderModels("codebuddy");
+  for (const effect of [...pendingEffects]) effect();
+  await vi.waitFor(() => {
+    const elements = collectElements(renderModels("codebuddy"));
+    const alert = elements.find((el) => el.props.role === "alert");
+    expect(alert).toBeTruthy();
+  });
+
+  const sync = collectElements(renderModels("codebuddy")).find(
+    (element) => element.props.onClick && collectElements(element).some((child) => child.props.children === "freekit.models.sync"),
+  );
+  if (typeof sync?.props.onClick !== "function") throw new Error("Sync button not found");
+  sync.props.onClick();
+  await vi.waitFor(() => expect(pushToast).toHaveBeenCalled());
+  expect(pushToast).toHaveBeenCalledWith(expect.stringContaining("model discovery returned HTTP 401"), "bad");
+  expect(pushToast).not.toHaveBeenCalledWith("freekit.models.synced", "ok");
+});
+
 it("disables catalog refresh for providers without a refresh operation", () => {
   vi.stubGlobal("window", { localStorage: { getItem: () => null, setItem: () => {} } });
   renderModels("claude");

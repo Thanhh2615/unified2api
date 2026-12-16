@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
-import { RotateCcw, Save } from "lucide-react";
+import { RefreshCw, RotateCcw, Save } from "lucide-react";
 import { cmdcodeApi } from "../api";
 import { computeSettingsDirtyCount, isValidBaseUrl } from "../helpers";
 import type { CmdCodeGlobalZDR, CmdCodeNewModelsDefault, CmdCodeSettings } from "../types";
@@ -99,9 +99,9 @@ export function CmdCodeConfigPage({ embedded = false }: { embedded?: boolean } =
         <button
           type="button"
           onClick={() => void load()}
-          className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+          className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
         >
-          <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
+          <RefreshCw className="h-3.5 w-3.5" strokeWidth={1.5} />
           <span>{t("cc.common.retry")}</span>
         </button>
       </div>
@@ -113,7 +113,7 @@ export function CmdCodeConfigPage({ embedded = false }: { embedded?: boolean } =
       onSubmit={handleSubmit}
       className={
         embedded
-          ? "panel-surface flex-1 min-h-0 flex flex-col overflow-hidden"
+          ? "panel-surface flex flex-col"
           : "flex-1 min-h-0 flex flex-col gap-2.5"
       }
     >
@@ -145,23 +145,23 @@ export function CmdCodeConfigPage({ embedded = false }: { embedded?: boolean } =
             type="button"
             disabled={dirtyCount === 0 || saving}
             onClick={handleDiscard}
-            className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-45"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-45"
           >
-            <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <RotateCcw className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{t("cc.config.discard")}</span>
           </button>
           <button
             type="submit"
             disabled={dirtyCount === 0 || saving}
-            className="btn-primary inline-flex h-7 items-center gap-1 px-2.5 text-xs font-medium disabled:opacity-50"
+            className="btn-primary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
           >
-            <Save className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <Save className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{saving ? t("common.saving") : t("common.save")}</span>
           </button>
         </div>
       </div>
 
-      <div className={embedded ? "flex-1 min-h-0 overflow-y-auto p-3.5 space-y-3" : "flex-1 min-h-0 overflow-y-auto pr-0.5"}>
+      <div className={embedded ? "p-3.5 space-y-3" : "flex-1 min-h-0 overflow-y-auto pr-0.5"}>
         <div className={embedded ? "space-y-3" : "grid grid-cols-1 lg:grid-cols-2 gap-2.5 items-start"}>
           <section className={embedded ? "space-y-2.5" : "panel-surface p-3.5 space-y-3"}>
             <h2 className="text-sm font-semibold text-[var(--text-1)] border-b border-[var(--border-1)] pb-1.5">
@@ -177,7 +177,7 @@ export function CmdCodeConfigPage({ embedded = false }: { embedded?: boolean } =
                 value={draft.base_url}
                 onChange={(e) => setDraft({ ...draft, base_url: e.target.value })}
                 placeholder="https://api.commandcode.ai"
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)]"
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
               <p className="text-[11px] text-[var(--text-3)]">{t("cc.config.baseUrlHint")}</p>
             </label>
@@ -186,7 +186,7 @@ export function CmdCodeConfigPage({ embedded = false }: { embedded?: boolean } =
               <span className="block text-xs font-medium text-[var(--text-2)]">
                 {t("cc.config.newModelsDefault")}
               </span>
-              <div className="grid grid-cols-2 gap-1 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-1">
+              <div className="seg-track grid w-full grid-cols-2 gap-1 p-1">
                 {NEW_MODEL_OPTIONS.map((opt) => {
                   const active = draft.new_models_default === opt;
                   return (
@@ -195,10 +195,10 @@ export function CmdCodeConfigPage({ embedded = false }: { embedded?: boolean } =
                       type="button"
                       aria-pressed={active}
                       onClick={() => setDraft({ ...draft, new_models_default: opt })}
-                      className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                      className={`seg-tab px-2.5 py-1 text-xs transition-colors ${
                         active
-                          ? "bg-[var(--surface)] text-[var(--accent-text)] shadow-xs"
-                          : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                          ? "seg-tab-active font-semibold"
+                          : "font-medium"
                       }`}
                     >
                       {opt === "expose"
@@ -221,7 +221,7 @@ export function CmdCodeConfigPage({ embedded = false }: { embedded?: boolean } =
               <span className="block text-xs font-medium text-[var(--text-2)]">
                 {t("cc.config.zdr")}
               </span>
-              <div className="grid grid-cols-3 gap-1 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-1">
+              <div className="seg-track grid w-full grid-cols-3 gap-1 p-1">
                 {ZDR_OPTIONS.map((opt) => {
                   const active = draft.zdr === opt;
                   const label =
@@ -236,10 +236,10 @@ export function CmdCodeConfigPage({ embedded = false }: { embedded?: boolean } =
                       type="button"
                       aria-pressed={active}
                       onClick={() => setDraft({ ...draft, zdr: opt })}
-                      className={`rounded-[var(--r-sm)] px-2 py-1 text-xs font-medium transition-colors ${
+                      className={`seg-tab px-2 py-1 text-xs transition-colors ${
                         active
-                          ? "bg-[var(--surface)] text-[var(--accent-text)] shadow-xs"
-                          : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                          ? "seg-tab-active font-semibold"
+                          : "font-medium"
                       }`}
                     >
                       {label}

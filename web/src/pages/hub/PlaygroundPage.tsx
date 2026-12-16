@@ -48,6 +48,42 @@ function readFileAsDataUrl(file: File): Promise<string> {
   });
 }
 
+export function resolvePlaygroundModelForProvider(
+  models: readonly UnifiedModelEntry[],
+  nextProvider: string,
+  currentModel: string,
+): string {
+  const filtered =
+    nextProvider === "auto"
+      ? models
+      : models.filter((m) => m.providers.includes(nextProvider) || m.provider === nextProvider);
+  if (currentModel && filtered.some((m) => m.id === currentModel)) {
+    return currentModel;
+  }
+  return filtered[0]?.id ?? "";
+}
+
+export function buildPlaygroundModelOptions(
+  models: readonly UnifiedModelEntry[],
+  provider: string,
+  currentModel: string,
+): SelectOption[] {
+  const isSpecific = provider !== "auto";
+  const filtered = isSpecific
+    ? models.filter((m) => m.providers.includes(provider) || m.provider === provider)
+    : models;
+  const list: SelectOption[] = filtered.map((m) => ({
+    value: m.id,
+    label: m.id,
+    group: isSpecific ? provider : m.provider,
+    meta: !isSpecific && m.providers.length > 1 ? m.providers.join("+") : undefined,
+  }));
+  if (!isSpecific && currentModel && !list.some((o) => o.value === currentModel)) {
+    list.unshift({ value: currentModel, label: currentModel });
+  }
+  return list;
+}
+
 export function HubPlaygroundPage({
   queryModel,
   queryProvider,
@@ -63,6 +99,9 @@ export function HubPlaygroundPage({
   const [providers, setProviders] = useState<ProviderSummary[]>([]);
   const [publishContext, setPublishContext] = useState<GatewayPublishContext>({ gatewayListen: ":8080" });
   const [provider, setProvider] = useState(queryProvider || "auto");
+  const providerRef = useRef(provider);
+  providerRef.current = provider;
+  const [enablingProvider, setEnablingProvider] = useState(false);
   const [endpoint, setEndpoint] = useState<PlaygroundEndpoint>("chat");
   const [model, setModel] = useState(queryModel || "");
   const [systemPrompt, setSystemPrompt] = useState("");
@@ -77,6 +116,9 @@ export function HubPlaygroundPage({
   const [copiedId, setCopiedId] = useState("");
   const chatAbortRef = useRef<AbortController | null>(null);
   const chatScrollRef = useRef<HTMLDivElement | null>(null);
+  const modelsAbortRef = useRef<AbortController | null>(null);
+  const modelsReqSeqRef = useRef(0);
+  const initialQueryHandledRef = useRef(false);
 
   const [prompt, setPrompt] = useState("");
   const [streamSingle, setStreamSingle] = useState(false);
@@ -89,36 +131,125 @@ export function HubPlaygroundPage({
   const [showRaw, setShowRaw] = useState(false);
   const singleAbortRef = useRef<AbortController | null>(null);
 
-  useEffect(() => {
-    if (queryProvider) {
-      setProvider(queryProvider);
-    }
-    if (queryModel) {
-      setModel(queryModel);
-    }
-  }, [queryModel, queryProvider]);
+  const loadModelsForProvider = useCallback(
+    async (targetProvider: string, preferredModel?: string) => {
+      modelsAbortRef.current?.abort();
+      const controller = new AbortController();
+      modelsAbortRef.current = controller;
+      const reqSeq = ++modelsReqSeqRef.current;
 
-  const load = useCallback(async () => {
+      const endpointUrl =
+        targetProvider && targetProvider !== "auto"
+          ? `/api/hub/models?provider=${encodeURIComponent(targetProvider)}`
+          : "/api/hub/models";
+      try {
+        const mRes = await apiRequest<{ models: UnifiedModelEntry[] }>(endpointUrl, {
+          signal: controller.signal,
+        });
+        if (controller.signal.aborted || reqSeq !== modelsReqSeqRef.current) return;
+        const loadedModels = mRes.models ?? [];
+        setModels(loadedModels);
+        setModel((prev) => {
+          const candidate = preferredModel !== undefined ? preferredModel : prev;
+          return resolvePlaygroundModelForProvider(loadedModels, targetProvider, candidate);
+        });
+      } catch (err) {
+        if (err instanceof DOMException && err.name === "AbortError") return;
+        if (reqSeq !== modelsReqSeqRef.current) return;
+        pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+      }
+    },
+    [pushToast, t],
+  );
+
+  const load = useCallback(async (preferredProvider?: string, preferredModel?: string) => {
+    const activeProvider = preferredProvider ?? providerRef.current;
+    const modelsUrl =
+      activeProvider && activeProvider !== "auto"
+        ? `/api/hub/models?provider=${encodeURIComponent(activeProvider)}`
+        : "/api/hub/models";
+    modelsAbortRef.current?.abort();
+    const controller = new AbortController();
+    modelsAbortRef.current = controller;
+    const reqSeq = ++modelsReqSeqRef.current;
     try {
       const [mRes, pRes, publishRes] = await Promise.all([
-        apiRequest<{ models: UnifiedModelEntry[] }>("/api/hub/models"),
-        apiRequest<{ providers: ProviderSummary[] }>("/api/hub/providers"),
+        apiRequest<{ models: UnifiedModelEntry[] }>(modelsUrl, { signal: controller.signal }),
+        apiRequest<{ providers: ProviderSummary[] }>("/api/hub/providers", { signal: controller.signal }),
         fetchGatewayPublishContext(),
       ]);
+      if (controller.signal.aborted || reqSeq !== modelsReqSeqRef.current) return;
       const loadedModels = mRes.models ?? [];
       setModels(loadedModels);
       setProviders(pRes.providers ?? []);
       setPublishContext(publishRes);
-      setModel((prev) => prev || loadedModels[0]?.id || "");
+      setModel((prev) => {
+        const candidate = preferredModel !== undefined ? preferredModel : prev;
+        return resolvePlaygroundModelForProvider(loadedModels, activeProvider, candidate);
+      });
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") return;
+      if (reqSeq !== modelsReqSeqRef.current) return;
       pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
     }
   }, [pushToast, t]);
 
   useEffect(() => {
+    if (!initialQueryHandledRef.current) {
+      initialQueryHandledRef.current = true;
+      return;
+    }
+    const nextProvider = queryProvider || "auto";
+    if (queryProvider) {
+      setProvider(nextProvider);
+      providerRef.current = nextProvider;
+    }
+    if (queryModel) {
+      setModel(queryModel);
+    }
+    if (queryProvider) {
+      void loadModelsForProvider(nextProvider, queryModel || "");
+    }
+  }, [loadModelsForProvider, queryModel, queryProvider]);
+
+  const handleProviderChange = useCallback(
+    (nextProvider: string) => {
+      setProvider(nextProvider);
+      providerRef.current = nextProvider;
+      setModels([]);
+      setModel("");
+      void loadModelsForProvider(nextProvider, "");
+    },
+    [loadModelsForProvider],
+  );
+
+  const selectedProviderDisabled = useMemo(() => {
+    if (provider === "auto") return false;
+    const found = providers.find((p) => p.id === provider);
+    return Boolean(found && !found.enabled);
+  }, [provider, providers]);
+
+  const handleEnableSelectedProvider = useCallback(async () => {
+    if (provider === "auto" || enablingProvider) return;
+    setEnablingProvider(true);
+    try {
+      await apiRequest("/api/hub/settings", {
+        method: "PUT",
+        body: JSON.stringify({ provider_toggles: { [provider]: true } }),
+      });
+      await load(provider);
+      pushToast(`${provider}: ${t("hub.play.providerEnabled")}`, "ok");
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : t("status.error"), "bad");
+    } finally {
+      setEnablingProvider(false);
+    }
+  }, [enablingProvider, load, provider, pushToast, t]);
+
+  useEffect(() => {
     void load();
     return () => {
+      modelsAbortRef.current?.abort();
       chatAbortRef.current?.abort();
       singleAbortRef.current?.abort();
     };
@@ -146,22 +277,10 @@ export function HubPlaygroundPage({
     [publishContext],
   );
 
-  const modelOptions = useMemo<SelectOption[]>(() => {
-    const filtered =
-      provider === "auto"
-        ? models
-        : models.filter((m) => m.providers.includes(provider) || m.provider === provider);
-    const list: SelectOption[] = filtered.map((m) => ({
-      value: m.id,
-      label: m.id,
-      group: m.provider,
-      meta: m.providers.length > 1 ? m.providers.join("+") : undefined,
-    }));
-    if (model && !list.some((o) => o.value === model)) {
-      list.unshift({ value: model, label: model, group: provider !== "auto" ? provider : undefined });
-    }
-    return list;
-  }, [model, models, provider]);
+  const modelOptions = useMemo<SelectOption[]>(
+    () => buildPlaygroundModelOptions(models, provider, model),
+    [model, models, provider],
+  );
 
   const handleCopyValue = async (key: string, value: string) => {
     const ok = await copyText(value);
@@ -511,14 +630,12 @@ export function HubPlaygroundPage({
           <p className="text-xs text-[var(--text-2)] truncate">{t("hub.play.subtitle")}</p>
         </div>
 
-        <div className="shrink-0 inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5">
+        <div className="seg-track shrink-0 inline-flex items-center gap-1 rounded-[var(--r-md)] p-0.5">
           <button
             type="button"
             onClick={() => setMode("chat")}
-            className={`inline-flex items-center gap-1.5 rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
-              mode === "chat"
-                ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+            className={`inline-flex items-center gap-1.5 rounded-[var(--r-sm)] px-2.5 py-1 text-xs transition-colors ${
+              mode === "chat" ? "seg-tab-active font-semibold" : "seg-tab"
             }`}
           >
             <MessageSquare className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -527,10 +644,8 @@ export function HubPlaygroundPage({
           <button
             type="button"
             onClick={() => setMode("single")}
-            className={`inline-flex items-center gap-1.5 rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
-              mode === "single"
-                ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+            className={`inline-flex items-center gap-1.5 rounded-[var(--r-sm)] px-2.5 py-1 text-xs transition-colors ${
+              mode === "single" ? "seg-tab-active font-semibold" : "seg-tab"
             }`}
           >
             <Terminal className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -542,8 +657,11 @@ export function HubPlaygroundPage({
       {mode === "chat" ? (
         <PlaygroundChatPanel
           provider={provider}
-          onProviderChange={setProvider}
+          onProviderChange={handleProviderChange}
           providers={providers}
+          selectedProviderDisabled={selectedProviderDisabled}
+          enablingProvider={enablingProvider}
+          onEnableProvider={() => void handleEnableSelectedProvider()}
           endpoint={endpoint}
           onEndpointChange={setEndpoint}
           model={model}
@@ -581,8 +699,11 @@ export function HubPlaygroundPage({
         <PlaygroundSinglePanel
           gatewayOrigin={gatewayOrigin}
           provider={provider}
-          onProviderChange={setProvider}
+          onProviderChange={handleProviderChange}
           providers={providers}
+          selectedProviderDisabled={selectedProviderDisabled}
+          enablingProvider={enablingProvider}
+          onEnableProvider={() => void handleEnableSelectedProvider()}
           endpoint={endpoint}
           onEndpointChange={setEndpoint}
           model={model}

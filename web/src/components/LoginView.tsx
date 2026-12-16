@@ -44,7 +44,7 @@ export function LoginView({
     { name: t("login.spec.chat"), route: "POST /v1/chat/completions" },
     { name: t("login.spec.anthropic"), route: "POST /v1/messages" },
     { name: t("login.spec.models"), route: "GET /v1/models" },
-    { name: t("login.spec.mirror"), route: "claude.ai · gemini.google.com" },
+    { name: t("login.spec.mirror"), route: "gemini.google.com · claude.ai" },
   ];
 
   return (
@@ -107,7 +107,7 @@ export function LoginView({
               onClick={onCycleTheme}
               title={t(`theme.${themeMode}`)}
               aria-label={t(`theme.${themeMode}`)}
-              className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] transition-colors cursor-pointer"
+              className="btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium cursor-pointer"
             >
               <ThemeIcon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
               <span>{t(`theme.${themeMode}`)}</span>
@@ -116,7 +116,7 @@ export function LoginView({
             <div
               role="group"
               aria-label="Language"
-              className="inline-flex h-7 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--bg)] p-0.5 text-xs"
+              className="seg-track inline-flex h-7 items-center rounded-[var(--r-md)] p-0.5 text-xs"
             >
               {(["vi", "en"] as const).map((code) => {
                 const active = lang === code;
@@ -127,9 +127,7 @@ export function LoginView({
                     onClick={() => setLang(code)}
                     aria-pressed={active}
                     className={`rounded-[4px] px-2 py-0.5 font-mono text-xs leading-none transition-colors cursor-pointer ${
-                      active
-                        ? "bg-[var(--surface)] text-[var(--text-1)] font-medium shadow-xs"
-                        : "text-[var(--text-3)] hover:text-[var(--text-1)]"
+                      active ? "seg-tab-active font-semibold" : "seg-tab"
                     }`}
                   >
                     {code.toUpperCase()}
@@ -157,7 +155,7 @@ export function LoginView({
                 autoComplete="username"
                 value={username}
                 onChange={(e) => setUsername(e.target.value)}
-                className="w-full h-10 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-[14px] text-[var(--text-1)]"
+                className="w-full h-10 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-3 text-[14px] text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </label>
 
@@ -172,7 +170,7 @@ export function LoginView({
                 autoComplete="current-password"
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="w-full h-10 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-[14px] text-[var(--text-1)]"
+                className="w-full h-10 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-3 text-[14px] text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </label>
 

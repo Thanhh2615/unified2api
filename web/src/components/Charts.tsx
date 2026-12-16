@@ -773,7 +773,7 @@ export function HatchedBarChart({
                     }}
                   >
                     {showCallout && col.secondaryTag && sFinal >= 18 && (
-                      <span className="rounded-[var(--r-sm)] bg-[var(--ink)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--ink-inv)] tabular-nums leading-none">
+                      <span className="rounded-[var(--r-sm)] border border-[var(--btn-blue-border)] bg-[var(--btn-blue-bg)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--btn-blue-text)] tabular-nums leading-none">
                         {col.secondaryTag}
                       </span>
                     )}
@@ -788,7 +788,7 @@ export function HatchedBarChart({
                     }}
                   >
                     {showCallout && col.primaryTag && pFinal >= 18 && (
-                      <span className="rounded-[var(--r-sm)] bg-[var(--ink)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--ink-inv)] tabular-nums leading-none">
+                      <span className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface-3)] px-1.5 py-0.5 font-mono text-[10px] font-medium text-[var(--text-1)] tabular-nums leading-none">
                         {col.primaryTag}
                       </span>
                     )}

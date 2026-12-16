@@ -51,7 +51,7 @@ describe("ChatGPT UI module & helpers", () => {
   it("registers chatgpt in the unified free_mirror (Pools Account) group", () => {
     expect(chatgptModule.id).toBe("chatgpt");
     expect(chatgptModule.group).toBe("free_mirror");
-    expect(chatgptModule.tabs.map((tab) => tab.id)).toEqual(["overview", "accounts", "mirror", "models", "logs", "config"]);
+    expect(chatgptModule.tabs.map((tab) => tab.id)).toEqual(["overview", "accounts", "models", "logs", "config"]);
   });
 
   it("formats status tones and plan labels cleanly without raw uppercase", () => {

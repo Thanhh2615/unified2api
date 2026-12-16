@@ -217,6 +217,135 @@ export function formatLogFields(fields: Record<string, unknown> | undefined): st
     .join(" ");
 }
 
+export interface FormattedLogFieldEntry {
+  key: string;
+  value: string;
+  multiline: boolean;
+}
+
+function tryPrettyJsonString(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (
+    !(
+      (trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]"))
+    )
+  ) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return JSON.stringify(parsed, null, 2);
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Produces a bounded single-line summary of log fields without serializing large
+ * nested payloads or multi-kilobyte body dumps in collapsed list rows.
+ */
+export function formatLogFieldsPreview(
+  fields: Record<string, unknown> | undefined,
+  maxLength = 120,
+): string {
+  if (!fields) return "";
+  const entries = Object.entries(fields);
+  if (entries.length === 0) return "";
+
+  const parts: string[] = [];
+  let totalLen = 0;
+  let truncated = false;
+
+  for (const [key, val] of entries) {
+    let text: string;
+    if (val === null || val === undefined) {
+      text = "null";
+    } else if (typeof val === "string") {
+      const compact = val.replace(/\s+/g, " ").trim();
+      text = compact.length > 48 ? `${compact.slice(0, 48)}…` : compact;
+    } else if (typeof val === "number" || typeof val === "boolean") {
+      text = String(val);
+    } else {
+      const rawJson = JSON.stringify(val);
+      text = rawJson.length > 48 ? `${rawJson.slice(0, 48)}…` : rawJson;
+    }
+
+    const token = `${key}=${text}`;
+    if (parts.length > 0 && totalLen + 1 + token.length > maxLength) {
+      truncated = true;
+      break;
+    }
+    parts.push(token);
+    totalLen += (parts.length > 1 ? 1 : 0) + token.length;
+    if (totalLen >= maxLength) {
+      truncated = entries.length > parts.length;
+      break;
+    }
+  }
+
+  const summary = parts.join(" ");
+  if (truncated && !summary.endsWith("…")) {
+    return `${summary} …`;
+  }
+  return summary.length > maxLength ? `${summary.slice(0, maxLength)}…` : summary;
+}
+
+/**
+ * Formats each log field for expanded inspection, pretty-printing nested objects
+ * and embedded JSON strings such as `fields.body`.
+ */
+export function formatLogFieldEntries(
+  fields: Record<string, unknown> | undefined,
+): FormattedLogFieldEntry[] {
+  if (!fields) return [];
+  const out: FormattedLogFieldEntry[] = [];
+  for (const [key, val] of Object.entries(fields)) {
+    if (val === null || val === undefined) {
+      out.push({ key, value: "null", multiline: false });
+      continue;
+    }
+    if (typeof val === "number" || typeof val === "boolean") {
+      out.push({ key, value: String(val), multiline: false });
+      continue;
+    }
+    if (typeof val === "string") {
+      const prettyJson = tryPrettyJsonString(val);
+      if (prettyJson !== null) {
+        out.push({ key, value: prettyJson, multiline: true });
+      } else {
+        out.push({
+          key,
+          value: val,
+          multiline: val.includes("\n") || val.length > 140,
+        });
+      }
+      continue;
+    }
+    out.push({ key, value: JSON.stringify(val, null, 2), multiline: true });
+  }
+  return out;
+}
+
+/** Formats one log event as a full untruncated line for bulk copy/download. */
+export function serializeLogEventLine(ev: OpenCodeLogEvent): string {
+  const fieldsText =
+    ev.fields && Object.keys(ev.fields).length > 0 ? ` ${formatLogFields(ev.fields)}` : "";
+  return `${ev.time} [${ev.level.toUpperCase()}] [${ev.component || "core"}] ${ev.message}${fieldsText}`;
+}
+
+/** Formats one expanded log event with pretty-printed fields for single-event copy. */
+export function formatLogEventDetailText(ev: OpenCodeLogEvent): string {
+  const eventTag = ev.event ? ` (${ev.event})` : "";
+  const header = `${ev.time} [${ev.level.toUpperCase()}] [${ev.component || "core"}]${eventTag} ${ev.message}`;
+  const entries = formatLogFieldEntries(ev.fields);
+  if (entries.length === 0) return header;
+  const body = entries
+    .map((entry) => (entry.multiline ? `${entry.key}:\n${entry.value}` : `${entry.key}=${entry.value}`))
+    .join("\n");
+  return `${header}\n${body}`;
+}
+
 export function validateOAuthVerificationUrl(raw: string | undefined): string | null {
   if (!raw) return null;
   try {

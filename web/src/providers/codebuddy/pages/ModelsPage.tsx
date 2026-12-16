@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { Play, RefreshCw, Save, Search } from "lucide-react";
+import { AlertTriangle, Play, RefreshCw, Save, Search } from "lucide-react";
 import { codebuddyApi } from "../api";
 import type { CodeBuddyModelItem } from "../types";
 import {
@@ -28,6 +28,7 @@ export function CodeBuddyModelsPage() {
   const [refreshing, setRefreshing] = useState(false);
   const [saving, setSaving] = useState(false);
   const [dirty, setDirty] = useState(false);
+  const [catalogError, setCatalogError] = useState("");
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -35,9 +36,12 @@ export function CodeBuddyModelsPage() {
       const res = await codebuddyApi.listModels();
       setModels(res.models);
       setExposed(new Set(res.models.filter((m) => m.exposed).map((m) => m.id)));
+      setCatalogError((res.catalog_error ?? "").trim());
       setDirty(false);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "bad");
+      const msg = err instanceof Error ? err.message : String(err);
+      setCatalogError(msg);
+      pushToast(msg, "bad");
     } finally {
       setLoading(false);
     }
@@ -80,9 +84,18 @@ export function CodeBuddyModelsPage() {
       const res = await codebuddyApi.refreshModelsCatalog();
       setModels(res.models);
       setExposed(new Set(res.models.filter((m) => m.exposed).map((m) => m.id)));
+      const errMsg = (res.catalog_error ?? "").trim();
+      setCatalogError(errMsg);
       setDirty(false);
+      if (errMsg) {
+        pushToast(errMsg, "bad");
+      } else {
+        pushToast(t("codebuddy.models.refresh"), "ok");
+      }
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "bad");
+      const msg = err instanceof Error ? err.message : String(err);
+      setCatalogError(msg);
+      pushToast(msg, "bad");
     } finally {
       setRefreshing(false);
     }
@@ -121,7 +134,7 @@ export function CodeBuddyModelsPage() {
             type="button"
             disabled={refreshing || loading}
             onClick={() => void handleRefresh()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${refreshing ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{t("codebuddy.models.refresh")}</span>
@@ -130,7 +143,7 @@ export function CodeBuddyModelsPage() {
             type="button"
             disabled={filtered.length === 0}
             onClick={() => handleSelectFiltered(true)}
-            className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center px-2.5 text-xs font-medium disabled:opacity-50"
           >
             {t("codebuddy.models.selectAll")}
           </button>
@@ -138,7 +151,7 @@ export function CodeBuddyModelsPage() {
             type="button"
             disabled={filtered.length === 0}
             onClick={() => handleSelectFiltered(false)}
-            className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center px-2.5 text-xs font-medium disabled:opacity-50"
           >
             {t("codebuddy.models.selectNone")}
           </button>
@@ -154,6 +167,26 @@ export function CodeBuddyModelsPage() {
         </div>
       </header>
 
+      {catalogError && (
+        <div
+          role="alert"
+          className="shrink-0 flex flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]"
+        >
+          <span className="inline-flex items-center gap-2 min-w-0">
+            <AlertTriangle className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+            <span className="truncate" title={catalogError}>{catalogError}</span>
+          </span>
+          <button
+            type="button"
+            disabled={refreshing}
+            onClick={() => void handleRefresh()}
+            className="btn-secondary inline-flex h-7 shrink-0 items-center px-2.5 text-xs font-medium disabled:opacity-50"
+          >
+            {t("codebuddy.models.refresh")}
+          </button>
+        </div>
+      )}
+
       <div className="panel-surface shrink-0 flex flex-wrap items-center justify-between gap-2 px-3 py-2">
         <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
           <div className="relative w-full sm:w-64">
@@ -163,11 +196,11 @@ export function CodeBuddyModelsPage() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={t("codebuddy.models.searchPlaceholder")}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-8 pr-3 text-xs text-[var(--text-1)] focus:border-[var(--accent)] focus:outline-none"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-8 pr-3 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
             />
           </div>
 
-          <div className="inline-flex flex-wrap items-center rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-0.5">
+          <div className="seg-track inline-flex flex-wrap items-center gap-0.5 p-0.5">
             {(
               [
                 { id: "all", label: t("codebuddy.models.capAll") },
@@ -181,10 +214,10 @@ export function CodeBuddyModelsPage() {
                 key={item.id}
                 type="button"
                 onClick={() => setCapFilter(item.id)}
-                className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`seg-tab px-2.5 py-1 text-xs transition-colors ${
                   capFilter === item.id
-                    ? "bg-[var(--surface)] text-[var(--text-1)] shadow-[var(--shadow-sm)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                    ? "seg-tab-active font-semibold"
+                    : "font-medium"
                 }`}
               >
                 {item.label}
@@ -192,16 +225,16 @@ export function CodeBuddyModelsPage() {
             ))}
           </div>
 
-          <div className="inline-flex items-center rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-0.5">
+          <div className="seg-track inline-flex items-center gap-0.5 p-0.5">
             {(["all", "intl", "cn"] as const).map((reg) => (
               <button
                 key={reg}
                 type="button"
                 onClick={() => setRegionFilter(reg)}
-                className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`seg-tab px-2.5 py-1 text-xs transition-colors ${
                   regionFilter === reg
-                    ? "bg-[var(--surface)] text-[var(--text-1)] shadow-[var(--shadow-sm)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                    ? "seg-tab-active font-semibold"
+                    : "font-medium"
                 }`}
               >
                 {reg === "all" ? t("codebuddy.accounts.filterAll") : reg.toUpperCase()}
@@ -273,7 +306,7 @@ export function CodeBuddyModelsPage() {
                           model: m.id,
                         });
                       }}
-                      className="inline-flex h-6 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-[11px] font-medium text-[var(--text-1)] hover:border-[var(--accent-border)] hover:text-[var(--accent-text)]"
+                      className="btn-soft-blue inline-flex h-6 items-center gap-1 px-2 text-[11px] font-medium"
                     >
                       <Play className="h-2.5 w-2.5" strokeWidth={1.75} />
                       <span>{t("codebuddy.models.testPlayground")}</span>

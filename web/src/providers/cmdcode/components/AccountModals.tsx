@@ -19,7 +19,7 @@ function ZdrSelector({
 }) {
   const { t } = useI18n();
   return (
-    <div className="grid grid-cols-3 gap-1 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-1">
+    <div className="seg-track grid w-full grid-cols-3 gap-1 p-1">
       {ZDR_OPTIONS.map((opt) => {
         const active = value === opt;
         const label =
@@ -34,10 +34,10 @@ function ZdrSelector({
             type="button"
             aria-pressed={active}
             onClick={() => onChange(opt)}
-            className={`rounded-[var(--r-sm)] px-2 py-1 text-xs font-medium transition-colors ${
+            className={`seg-tab px-2 py-1 text-xs transition-colors ${
               active
-                ? "bg-[var(--surface)] text-[var(--accent-text)] shadow-xs"
-                : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                ? "seg-tab-active font-semibold"
+                : "font-medium"
             }`}
           >
             {label}
@@ -124,7 +124,7 @@ export function AddAccountModal({
               onClose();
               onOpenOAuth();
             }}
-            className="mr-auto rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-soft-blue mr-auto px-3 py-1.5 text-xs font-medium disabled:opacity-50"
           >
             {t("cc.accounts.connectOAuth")}
           </button>
@@ -132,7 +132,7 @@ export function AddAccountModal({
             type="button"
             disabled={submitting}
             onClick={onClose}
-            className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary px-3 py-1.5 text-xs font-medium"
           >
             {t("common.cancel")}
           </button>
@@ -157,7 +157,7 @@ export function AddAccountModal({
             value={name}
             onChange={(e) => setName(e.target.value)}
             placeholder={t("cc.accounts.modal.namePlaceholder")}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
         </label>
 
@@ -171,7 +171,7 @@ export function AddAccountModal({
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
             placeholder={t("cc.accounts.modal.apiKeyPlaceholder")}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
         </label>
 
@@ -185,7 +185,7 @@ export function AddAccountModal({
             step="0.01"
             value={pauseBelow}
             onChange={(e) => setPauseBelow(e.target.value)}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs tabular-nums"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
           />
           <p className="text-[11px] text-[var(--text-3)]">{t("cc.accounts.modal.pauseFloorHint")}</p>
         </label>
@@ -281,7 +281,7 @@ export function EditAccountModal({
             type="button"
             disabled={saving}
             onClick={onClose}
-            className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary px-3 py-1.5 text-xs font-medium"
           >
             {t("common.cancel")}
           </button>
@@ -305,7 +305,7 @@ export function EditAccountModal({
             type="text"
             value={name}
             onChange={(e) => setName(e.target.value)}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
         </label>
 
@@ -318,7 +318,7 @@ export function EditAccountModal({
             value={apiKey}
             onChange={(e) => setApiKey(e.target.value)}
             placeholder={t("cc.accounts.modal.apiKeyPlaceholder")}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
           <p className="text-[11px] text-[var(--text-3)]">{t("cc.accounts.modal.editKeyHint")}</p>
         </label>
@@ -333,7 +333,7 @@ export function EditAccountModal({
             step="0.01"
             value={pauseBelow}
             onChange={(e) => setPauseBelow(e.target.value)}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs tabular-nums"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
           />
           <p className="text-[11px] text-[var(--text-3)]">{t("cc.accounts.modal.pauseFloorHint")}</p>
         </label>

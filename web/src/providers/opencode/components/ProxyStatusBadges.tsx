@@ -1,7 +1,7 @@
 import type { ProxyOperationalInfo, ProxyPoolCounts, ProxyPoolFilter } from "../helpers";
 import { localizeRateLimitReason } from "../helpers";
 import { useI18n } from "../../../i18n";
-import { Badge, type BadgeTone } from "../../../components/Badge";
+import { Badge } from "../../../components/Badge";
 import { formatNumber, formatShortDate, formatTimeOnly } from "../../../lib/format";
 
 const FILTER_OPTIONS: ReadonlyArray<{
@@ -80,81 +80,6 @@ export function ProxyExclusionBadge({
         <span className="text-[10px] leading-tight text-[var(--text-3)] whitespace-normal tabular-nums">
           {detail}
         </span>
-      )}
-    </div>
-  );
-}
-
-/**
- * Renders clickable non-zero summary badges for blacklisted, cooling-down,
- * 403-blocked, and dead-checked proxies.
- */
-export function ProxyPoolSummaryBadges({
-  counts,
-  onSelectFilter,
-}: {
-  counts: ProxyPoolCounts;
-  onSelectFilter?: (filter: ProxyPoolFilter) => void;
-}) {
-  const { t, locale } = useI18n();
-
-  const summarySpecs: ReadonlyArray<{
-    key: string;
-    count: number;
-    tone: BadgeTone;
-    label: string;
-    filter: ProxyPoolFilter;
-  }> = [
-    {
-      key: "daily",
-      count: counts.dailyBlacklisted,
-      tone: "bad",
-      label: t("oc.proxy.blacklistSummaryBadge", formatNumber(counts.dailyBlacklisted, locale)),
-      filter: "blacklisted",
-    },
-    {
-      key: "cooldown",
-      count: counts.cooldown,
-      tone: "warn",
-      label: t("oc.proxy.cooldownSummaryBadge", formatNumber(counts.cooldown, locale)),
-      filter: "blacklisted",
-    },
-    {
-      key: "blocked",
-      count: counts.blocked,
-      tone: "bad",
-      label: t("oc.proxy.blockedSummaryBadge", formatNumber(counts.blocked, locale)),
-      filter: "blacklisted",
-    },
-    {
-      key: "dead",
-      count: counts.dead,
-      tone: "bad",
-      label: t("oc.proxy.deadSummaryBadge", formatNumber(counts.dead, locale)),
-      filter: "dead",
-    },
-  ];
-  const items = summarySpecs.filter((item) => item.count > 0);
-
-  if (items.length === 0) return null;
-
-  return (
-    <div className="inline-flex flex-wrap items-center gap-1">
-      {items.map((item) =>
-        onSelectFilter ? (
-          <button
-            key={item.key}
-            type="button"
-            onClick={() => onSelectFilter(item.filter)}
-            className="inline-flex rounded-[var(--r-sm)] cursor-pointer hover:opacity-85 transition-opacity"
-          >
-            <Badge tone={item.tone}>{item.label}</Badge>
-          </button>
-        ) : (
-          <Badge key={item.key} tone={item.tone}>
-            {item.label}
-          </Badge>
-        ),
       )}
     </div>
   );

@@ -16,10 +16,10 @@ export function BulkActionBar({ selectedCount, onClear, children }: BulkActionBa
     <div
       role="region"
       aria-label={t("freekit.bulk.selectedCount", selectedCount)}
-      className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--accent)]/30 bg-[var(--accent-soft)] px-3.5 py-2 text-xs"
+      className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--btn-blue-border)] bg-[var(--accent-soft)] px-3.5 py-2 text-xs"
     >
       <div className="flex items-center gap-2 min-w-0">
-        <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-[var(--r-sm)] bg-[var(--accent)] px-1.5 font-mono text-[11px] font-semibold text-white tabular-nums">
+        <span className="inline-flex h-5 min-w-5 items-center justify-center rounded-[var(--r-sm)] bg-[var(--accent)] px-1.5 font-mono text-[11px] font-semibold text-[var(--btn-accent-text)] tabular-nums">
           {selectedCount}
         </span>
         <span className="font-medium text-[var(--text-1)] truncate">
@@ -32,9 +32,9 @@ export function BulkActionBar({ selectedCount, onClear, children }: BulkActionBa
         <button
           type="button"
           onClick={onClear}
-          className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+          className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium"
         >
-          <X className="h-3.5 w-3.5" strokeWidth={1.75} />
+          <X className="h-3.5 w-3.5" strokeWidth={1.5} />
           <span>{t("freekit.bulk.clear")}</span>
         </button>
       </div>

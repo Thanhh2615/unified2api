@@ -63,7 +63,7 @@ export function Drawer({
       <div
         ref={panelRef}
         tabIndex={-1}
-        className={`panel-surface h-full w-full ${maxWidth} rounded-none rounded-l-[var(--r-lg)] flex flex-col overflow-hidden shadow-[var(--shadow-md)] outline-none`}
+        className={`panel-surface border-l border-[var(--border-2)] h-full w-full ${maxWidth} rounded-none rounded-l-[var(--r-lg)] flex flex-col overflow-hidden shadow-[var(--shadow-md)] outline-none`}
       >
         <div className="flex items-start justify-between gap-3 border-b border-[var(--border-1)] px-5 py-3">
           <div className="min-w-0">

@@ -389,6 +389,9 @@ function DashboardApp() {
             />
           )}
           {route.section === "hub" && route.tab === "access" && <HubAccessPage session={session} />}
+          {route.section === "hub" && route.tab === "logs" && (
+            <UnifiedLogsLazy initialProvider={route.query["provider"]} />
+          )}
           {route.section === "hub" && route.tab === "settings" && (
             <HubSettingsPage
               session={session}

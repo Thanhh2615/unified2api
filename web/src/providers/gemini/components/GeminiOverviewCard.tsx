@@ -98,7 +98,7 @@ export function GeminiOverviewCard({
     flags.push({
       id: "mirror",
       label: t("hub.overview.mirrorOn"),
-      tone: "ink",
+      tone: "accent",
       detail: status.mirror_listen || undefined,
     });
   }

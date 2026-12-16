@@ -5,7 +5,6 @@ import {
   Check,
   Copy,
   Eye,
-  ExternalLink,
   KeyRound,
   Plus,
   Power,
@@ -15,14 +14,14 @@ import {
   Upload,
 } from "lucide-react";
 import { codebuddyApi } from "../api";
+import { CodeBuddyAccountModals } from "../components/CodeBuddyAccountModals";
 import type {
   CodeBuddyAccount,
-  CodeBuddyOAuthSession,
   CodeBuddyRegion,
 } from "../types";
 import {
   filterCodeBuddyAccounts,
-  classifyCodeBuddySecret,
+  formatCodeBuddyProxyOption,
   formatCodeBuddyRegionLabel,
   resolveCodeBuddyStatusTone,
   summarizeCodeBuddyQuota,
@@ -64,20 +63,8 @@ export function CodeBuddyAccountsPage() {
 
   // Modals: OAuth / Add / Import / Delete / Reveal
   const [oauthOpen, setOauthOpen] = useState(false);
-  const [oauthRegion, setOauthRegion] = useState<CodeBuddyRegion>("intl");
-  const [oauthSession, setOauthSession] = useState<CodeBuddyOAuthSession | null>(null);
-  const [oauthStarting, setOauthStarting] = useState(false);
-
   const [addOpen, setAddOpen] = useState(false);
-  const [addName, setAddName] = useState("");
-  const [addRegion, setAddRegion] = useState<CodeBuddyRegion>("intl");
-  const [addKey, setAddKey] = useState("");
-  const [adding, setAdding] = useState(false);
-
   const [importOpen, setImportOpen] = useState(false);
-  const [importRegion, setImportRegion] = useState<CodeBuddyRegion>("intl");
-  const [importText, setImportText] = useState("");
-  const [importing, setImporting] = useState(false);
 
   const [deleteTarget, setDeleteTarget] = useState<CodeBuddyAccount | null>(null);
   const [deleting, setDeleting] = useState(false);
@@ -130,100 +117,18 @@ export function CodeBuddyAccountsPage() {
     setSelectedPoolProxyId(findUniqueProxyMatch(selectedAccount.proxy ?? "", sharedProxies)?.id ?? "");
   }, [selectedAccount, sharedProxies]);
 
-  // OAuth polling lifecycle
-  useEffect(() => {
-    if (!oauthSession?.auth_state || oauthSession.status !== "pending") return;
-    const stateId = oauthSession.auth_state;
-    const timer = window.setInterval(() => {
-      if (document.hidden) return;
-      void codebuddyApi
-        .oauthPoll(stateId)
-        .then((next) => {
-          setOauthSession(next);
-          if (next.status === "completed") {
-            pushToast(
-              t("codebuddy.accounts.oauthSuccess", next.account_name || next.account_id || ""),
-              "ok",
-            );
-            setOauthOpen(false);
-            void load();
-          } else if (next.status === "error") {
-            pushToast(next.error || t("status.error"), "bad");
-          }
-        })
-        .catch(() => {
-          // transient poll failure
-        });
-    }, 2000);
-    return () => window.clearInterval(timer);
-  }, [oauthSession, load, pushToast, t]);
-
-  const handleStartOAuth = async () => {
-    setOauthStarting(true);
-    try {
-      const session = await codebuddyApi.oauthStart(oauthRegion);
-      setOauthSession(session);
-      if (session.auth_url) {
-        window.open(session.auth_url, "_blank", "noopener,noreferrer");
-      }
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "bad");
-    } finally {
-      setOauthStarting(false);
-    }
-  };
-
-  const handleCancelOAuth = async () => {
-    if (oauthSession?.auth_state && oauthSession.status === "pending") {
-      try {
-        await codebuddyApi.oauthCancel(oauthSession.auth_state);
-      } catch {
-        // ignore cancel error
-      }
-    }
-    setOauthSession(null);
-    setOauthOpen(false);
-  };
-
-  const handleAddAccount = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!addKey.trim()) return;
-    setAdding(true);
-    try {
-      const raw = addKey.trim();
-      const created = await codebuddyApi.addAccount({
-        name: addName.trim() || undefined,
-        region: addRegion,
-        ...(classifyCodeBuddySecret(raw) === "api_key" ? { api_key: raw } : { access_token: raw }),
-      });
-      setAddName("");
-      setAddKey("");
-      setAddOpen(false);
+  const handleCloseOAuth = useCallback(() => setOauthOpen(false), []);
+  const handleCloseAdd = useCallback(() => setAddOpen(false), []);
+  const handleCloseImport = useCallback(() => setImportOpen(false), []);
+  const handleModalsChanged = useCallback(
+    async (createdAccountId?: string) => {
       await load();
-      setSelectedId(created.id);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "bad");
-    } finally {
-      setAdding(false);
-    }
-  };
-
-  const handleBatchImport = async (e: FormEvent) => {
-    e.preventDefault();
-    if (!importText.trim()) return;
-    setImporting(true);
-    try {
-      const res = await codebuddyApi.importAccounts(importText, importRegion);
-      pushToast(t("codebuddy.accounts.importSuccess", res.added, res.updated), "ok");
-      setImportText("");
-      setImportOpen(false);
-      await load();
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : String(err), "bad");
-    } finally {
-      setImporting(false);
-    }
-  };
+      if (createdAccountId) {
+        setSelectedId(createdAccountId);
+      }
+    },
+    [load],
+  );
 
   const handleSaveMeta = async (e: FormEvent) => {
     e.preventDefault();
@@ -235,13 +140,6 @@ export function CodeBuddyAccountsPage() {
         throw new Error("A masked proxy cannot be saved as credentials");
       }
       const currentId = findUniqueProxyMatch(currentProxy, sharedProxies)?.id ?? "";
-      await codebuddyApi.updateAccount(selectedAccount.id, {
-        name: draftName.trim() || selectedAccount.name,
-        region: draftRegion,
-        ...(!selectedPoolProxyId && draftProxy.trim() !== currentProxy.trim() && !isMaskedProxyUrl(draftProxy)
-          ? { proxy: draftProxy.trim() }
-          : {}),
-      });
       if (selectedPoolProxyId && selectedPoolProxyId !== currentId) {
         const result = await hubPoolApi.assignProxies({
           mode: "single",
@@ -253,6 +151,13 @@ export function CodeBuddyAccountsPage() {
         });
         if (result.applied_count !== 1) throw new Error(result.items[0]?.reason || "Proxy assignment was not applied");
       }
+      await codebuddyApi.updateAccount(selectedAccount.id, {
+        name: draftName.trim() || selectedAccount.name,
+        region: draftRegion,
+        ...(!selectedPoolProxyId && draftProxy.trim() !== currentProxy.trim() && !isMaskedProxyUrl(draftProxy)
+          ? { proxy: draftProxy.trim() }
+          : {}),
+      });
       pushToast(t("codebuddy.accounts.metaSaved"), "ok");
       await load();
     } catch (err) {
@@ -421,7 +326,7 @@ export function CodeBuddyAccountsPage() {
             type="button"
             disabled={loading}
             onClick={() => void load()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{t("common.refresh")}</span>
@@ -430,7 +335,7 @@ export function CodeBuddyAccountsPage() {
             type="button"
             disabled={busyId !== null}
             onClick={() => void handleCheckinAll()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
             <Award className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{t("codebuddy.accounts.checkinAll")}</span>
@@ -439,7 +344,7 @@ export function CodeBuddyAccountsPage() {
             type="button"
             disabled={busyId !== null}
             onClick={() => void handleRefreshAllQuotas()}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${busyId === "__all__" ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{t("codebuddy.accounts.refreshAllQuotas")}</span>
@@ -447,7 +352,7 @@ export function CodeBuddyAccountsPage() {
           <button
             type="button"
             onClick={() => setImportOpen(true)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
           >
             <Upload className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{t("codebuddy.accounts.importButton")}</span>
@@ -455,7 +360,7 @@ export function CodeBuddyAccountsPage() {
           <button
             type="button"
             onClick={() => setAddOpen(true)}
-            className="inline-flex h-8 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary inline-flex h-8 items-center gap-1.5 px-2.5 text-xs font-medium"
           >
             <Plus className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{t("codebuddy.accounts.addManual")}</span>
@@ -480,11 +385,11 @@ export function CodeBuddyAccountsPage() {
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={t("codebuddy.accounts.searchPlaceholder")}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-8 pr-3 text-xs text-[var(--text-1)] focus:border-[var(--accent)] focus:outline-none"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-8 pr-3 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
             />
           </div>
 
-          <div className="inline-flex items-center rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-0.5">
+          <div className="seg-track inline-flex items-center gap-0.5 p-0.5">
             {(
               [
                 { id: "all", label: t("codebuddy.accounts.filterAll") },
@@ -497,10 +402,10 @@ export function CodeBuddyAccountsPage() {
                 key={item.id}
                 type="button"
                 onClick={() => setStatusFilter(item.id)}
-                className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`seg-tab px-2.5 py-1 text-xs transition-colors ${
                   statusFilter === item.id
-                    ? "bg-[var(--surface)] text-[var(--text-1)] shadow-[var(--shadow-sm)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                    ? "seg-tab-active font-semibold"
+                    : "font-medium"
                 }`}
               >
                 {item.label}
@@ -508,16 +413,16 @@ export function CodeBuddyAccountsPage() {
             ))}
           </div>
 
-          <div className="inline-flex items-center rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] p-0.5">
+          <div className="seg-track inline-flex items-center gap-0.5 p-0.5">
             {(["all", "intl", "cn"] as const).map((reg) => (
               <button
                 key={reg}
                 type="button"
                 onClick={() => setRegionFilter(reg)}
-                className={`rounded-[var(--r-sm)] px-2.5 py-1 text-xs font-medium transition-colors ${
+                className={`seg-tab px-2.5 py-1 text-xs transition-colors ${
                   regionFilter === reg
-                    ? "bg-[var(--surface)] text-[var(--text-1)] shadow-[var(--shadow-sm)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                    ? "seg-tab-active font-semibold"
+                    : "font-medium"
                 }`}
               >
                 {reg === "all" ? t("codebuddy.accounts.filterAll") : formatCodeBuddyRegionLabel(reg)}
@@ -541,7 +446,7 @@ export function CodeBuddyAccountsPage() {
                 <button
                   type="button"
                   onClick={() => setOauthOpen(true)}
-                  className="btn-primary mt-4 px-3 py-1.5 text-xs font-medium inline-flex items-center gap-1.5"
+                  className="btn-primary mt-4 inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium"
                 >
                   <KeyRound className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>{t("codebuddy.accounts.oauthTitle")}</span>
@@ -671,7 +576,7 @@ export function CodeBuddyAccountsPage() {
                       type="button"
                       disabled={isBusy}
                       onClick={() => void handleToggleEnabled(selectedAccount)}
-                      className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                      className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium disabled:opacity-50"
                       title={t("codebuddy.accounts.actionToggle")}
                     >
                       <Power className="h-3.5 w-3.5" strokeWidth={1.75} />
@@ -690,7 +595,7 @@ export function CodeBuddyAccountsPage() {
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleRefreshQuota(selectedAccount)}
-                            className="inline-flex h-6 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-[11px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                            className="btn-secondary inline-flex h-6 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
                           >
                             <RefreshCw className={`h-3 w-3 ${isBusy ? "animate-spin" : ""}`} strokeWidth={1.75} />
                             <span>{t("codebuddy.accounts.actionQuota")}</span>
@@ -699,7 +604,7 @@ export function CodeBuddyAccountsPage() {
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleCheckin(selectedAccount)}
-                            className="inline-flex h-6 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-[11px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                            className="btn-secondary inline-flex h-6 items-center gap-1 px-2 text-[11px] font-medium disabled:opacity-50"
                           >
                             <Award className="h-3 w-3" strokeWidth={1.75} />
                             <span>{t("codebuddy.accounts.actionCheckin")}</span>
@@ -755,7 +660,7 @@ export function CodeBuddyAccountsPage() {
                             type="text"
                             value={draftName}
                             onChange={(e) => setDraftName(e.target.value)}
-                            className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)] focus:border-[var(--accent)] focus:outline-none"
+                            className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                           />
                         </label>
                         <label className="block space-y-1">
@@ -765,7 +670,7 @@ export function CodeBuddyAccountsPage() {
                           <select
                             value={draftRegion}
                             onChange={(e) => setDraftRegion(e.target.value === "cn" ? "cn" : "intl")}
-                            className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)] focus:border-[var(--accent)] focus:outline-none"
+                            className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                           >
                             <option value="intl">{t("codebuddy.accounts.region.intl")}</option>
                             <option value="cn">{t("codebuddy.accounts.region.cn")}</option>
@@ -780,7 +685,7 @@ export function CodeBuddyAccountsPage() {
                         <button
                           type="button"
                           onClick={() => setRevealPromptOpen(true)}
-                          className="inline-flex h-6 shrink-0 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-[11px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                          className="btn-secondary inline-flex h-6 shrink-0 items-center gap-1 px-2 text-[11px] font-medium"
                         >
                           <Eye className="h-3 w-3" strokeWidth={1.75} />
                           <span>{t("codebuddy.accounts.revealSecret")}</span>
@@ -799,11 +704,11 @@ export function CodeBuddyAccountsPage() {
                               setSelectedPoolProxyId(e.target.value);
                               if (!e.target.value) setDraftProxy("");
                             }}
-                            className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
+                            className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                           >
                             <option value="">{t("codebuddy.accounts.proxyPoolDefault")}</option>
                             {sharedProxies.map((proxy) => (
-                              <option key={proxy.id} value={proxy.id}>{proxy.name} ({proxy.type})</option>
+                              <option key={proxy.id} value={proxy.id}>{formatCodeBuddyProxyOption(proxy)}</option>
                             ))}
                           </select>
                         )}
@@ -814,7 +719,7 @@ export function CodeBuddyAccountsPage() {
                           disabled={Boolean(selectedPoolProxyId)}
                           onChange={(e) => setDraftProxy(e.target.value)}
                           placeholder={t("codebuddy.accounts.proxyPoolDefault")}
-                          className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                          className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
                         />
                       </div>
 
@@ -864,9 +769,9 @@ export function CodeBuddyAccountsPage() {
                         type="button"
                         disabled={isBusy}
                         onClick={() => void handleTest(selectedAccount)}
-                        className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                        className="btn-soft-blue inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
                       >
-                        <Activity className="h-3.5 w-3.5" strokeWidth={1.75} />
+                        <Activity className="h-3.5 w-3.5" strokeWidth={1.5} />
                         <span>{t("codebuddy.accounts.actionTest")}</span>
                       </button>
                       {selectedAccount.has_refresh_token && (
@@ -874,9 +779,9 @@ export function CodeBuddyAccountsPage() {
                           type="button"
                           disabled={isBusy}
                           onClick={() => void handleRefreshToken(selectedAccount)}
-                          className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                          className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
                         >
-                          <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? "animate-spin" : ""}`} strokeWidth={1.75} />
+                          <RefreshCw className={`h-3.5 w-3.5 ${isBusy ? "animate-spin" : ""}`} strokeWidth={1.5} />
                           <span>{t("codebuddy.accounts.actionRefresh")}</span>
                         </button>
                       )}
@@ -886,9 +791,9 @@ export function CodeBuddyAccountsPage() {
                       type="button"
                       disabled={isBusy}
                       onClick={() => setDeleteTarget(selectedAccount)}
-                      className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-2.5 text-xs font-medium text-[var(--bad)] hover:opacity-90 disabled:opacity-50"
+                      className="btn-danger inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
                     >
-                      <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
+                      <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
                       <span>{t("codebuddy.accounts.actionDelete")}</span>
                     </button>
                   </div>
@@ -899,178 +804,15 @@ export function CodeBuddyAccountsPage() {
         </aside>
       </div>
 
-      <Modal
-        open={oauthOpen}
-        title={t("codebuddy.accounts.oauthTitle")}
-        onClose={() => void handleCancelOAuth()}
-      >
-        <div className="space-y-4">
-          <div className="grid grid-cols-1 sm:grid-cols-[180px_1fr] items-end gap-2">
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-[var(--text-2)]">
-                {t("codebuddy.accounts.fieldRegion")}
-              </span>
-              <select
-                value={oauthRegion}
-                disabled={oauthSession?.status === "pending"}
-                onChange={(e) => setOauthRegion(e.target.value === "cn" ? "cn" : "intl")}
-                className="h-9 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
-              >
-                <option value="intl">{t("codebuddy.accounts.region.intl")}</option>
-                <option value="cn">{t("codebuddy.accounts.region.cn")}</option>
-              </select>
-            </label>
-
-            <div className="flex items-center gap-2">
-              <button
-                type="button"
-                disabled={oauthStarting || oauthSession?.status === "pending"}
-                onClick={() => void handleStartOAuth()}
-                className="btn-primary h-9 px-3.5 text-xs font-medium disabled:opacity-50"
-              >
-                {t("codebuddy.accounts.oauthStart")}
-              </button>
-              {oauthSession?.status === "pending" && (
-                <button
-                  type="button"
-                  onClick={() => void handleCancelOAuth()}
-                  className="h-9 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
-                >
-                  {t("codebuddy.accounts.oauthCancel")}
-                </button>
-              )}
-            </div>
-          </div>
-
-          {oauthSession?.status === "pending" && oauthSession.auth_url && (
-            <div className="panel-subtle p-3 space-y-2 text-xs">
-              <div className="flex items-center justify-between gap-2">
-                <StatusTag tone="warn">{t("codebuddy.accounts.oauthWaiting")}</StatusTag>
-                <a
-                  href={oauthSession.auth_url}
-                  target="_blank"
-                  rel="noopener noreferrer"
-                  className="inline-flex items-center gap-1 font-medium text-[var(--accent-text)] hover:underline"
-                >
-                  <span>{t("codebuddy.accounts.oauthOpenLink")}</span>
-                  <ExternalLink className="h-3 w-3" strokeWidth={1.75} />
-                </a>
-              </div>
-              <div className="font-mono text-[11px] text-[var(--text-3)] break-all">
-                {oauthSession.auth_url}
-              </div>
-            </div>
-          )}
-        </div>
-      </Modal>
-
-      <Modal
-        open={addOpen}
-        title={t("codebuddy.accounts.addTitle")}
-        onClose={() => setAddOpen(false)}
-      >
-        <form onSubmit={handleAddAccount} className="space-y-3">
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-[var(--text-2)]">
-                {t("codebuddy.accounts.fieldName")}
-              </span>
-              <input
-                type="text"
-                value={addName}
-                onChange={(e) => setAddName(e.target.value)}
-                className="h-9 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
-              />
-            </label>
-            <label className="block space-y-1">
-              <span className="text-xs font-medium text-[var(--text-2)]">
-                {t("codebuddy.accounts.fieldRegion")}
-              </span>
-              <select
-                value={addRegion}
-                onChange={(e) => setAddRegion(e.target.value === "cn" ? "cn" : "intl")}
-                className="h-9 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
-              >
-                <option value="intl">{t("codebuddy.accounts.region.intl")}</option>
-                <option value="cn">{t("codebuddy.accounts.region.cn")}</option>
-              </select>
-            </label>
-          </div>
-          <label className="block space-y-1">
-            <span className="text-xs font-medium text-[var(--text-2)]">
-              {t("codebuddy.accounts.fieldApiKey")}
-            </span>
-            <input
-              type="text"
-              value={addKey}
-              onChange={(e) => setAddKey(e.target.value)}
-              placeholder="ck_... / eyJ..."
-              className="h-9 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)]"
-            />
-          </label>
-          <div className="flex justify-end gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => setAddOpen(false)}
-              className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)]"
-            >
-              {t("common.cancel")}
-            </button>
-            <button
-              type="submit"
-              disabled={adding || !addKey.trim()}
-              className="btn-primary h-8 px-3.5 text-xs font-medium disabled:opacity-50"
-            >
-              {adding ? t("common.saving") : t("codebuddy.accounts.addButton")}
-            </button>
-          </div>
-        </form>
-      </Modal>
-
-      <Modal
-        open={importOpen}
-        title={t("codebuddy.accounts.importTitle")}
-        onClose={() => setImportOpen(false)}
-      >
-        <form onSubmit={handleBatchImport} className="space-y-3">
-          <label className="block space-y-1 max-w-[200px]">
-            <span className="text-xs font-medium text-[var(--text-2)]">
-              {t("codebuddy.accounts.fieldRegion")}
-            </span>
-            <select
-              value={importRegion}
-              onChange={(e) => setImportRegion(e.target.value === "cn" ? "cn" : "intl")}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
-            >
-              <option value="intl">{t("codebuddy.accounts.region.intl")}</option>
-              <option value="cn">{t("codebuddy.accounts.region.cn")}</option>
-            </select>
-          </label>
-          <textarea
-            rows={7}
-            value={importText}
-            onChange={(e) => setImportText(e.target.value)}
-            placeholder={t("codebuddy.accounts.importPlaceholder")}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2.5 font-mono text-xs text-[var(--text-1)]"
-          />
-          <div className="flex justify-end gap-2">
-            <button
-              type="button"
-              onClick={() => setImportOpen(false)}
-              className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)]"
-            >
-              {t("common.cancel")}
-            </button>
-            <button
-              type="submit"
-              disabled={importing || !importText.trim()}
-              className="btn-primary h-8 px-3.5 text-xs font-medium disabled:opacity-50"
-            >
-              {importing ? t("common.saving") : t("codebuddy.accounts.importButton")}
-            </button>
-          </div>
-        </form>
-      </Modal>
+      <CodeBuddyAccountModals
+        oauthOpen={oauthOpen}
+        onCloseOAuth={handleCloseOAuth}
+        addOpen={addOpen}
+        onCloseAdd={handleCloseAdd}
+        importOpen={importOpen}
+        onCloseImport={handleCloseImport}
+        onChanged={handleModalsChanged}
+      />
 
       <PromptModal
         open={revealPromptOpen}

@@ -1,8 +1,37 @@
-import type { ComponentType, ReactNode } from "react";
+import {
+  createContext,
+  useContext,
+  type ComponentType,
+  type KeyboardEvent as ReactKeyboardEvent,
+  type PointerEvent as ReactPointerEvent,
+  type ReactNode,
+} from "react";
+import { GripVertical } from "lucide-react";
 import { Badge, statusTone, type BadgeTone } from "./Badge";
+import { getProviderBrandTileClass } from "./BrandMark";
 import { StatusBar, type StatusTone } from "./StatusIndicator";
 import { useI18n } from "../i18n";
+import { isProviderLive } from "../pages/hub/overviewHelpers";
 import type { ProviderSummary } from "../types/hub";
+
+export interface OverviewCardDragContextValue {
+  readonly enabled: boolean;
+  readonly isDragging: boolean;
+  readonly onPointerDown: (event: ReactPointerEvent<HTMLButtonElement>) => void;
+  readonly onKeyDown: (event: ReactKeyboardEvent<HTMLButtonElement>) => void;
+}
+
+export const OverviewCardDragContext = createContext<OverviewCardDragContextValue | null>(null);
+
+export function getOverviewCardSurfaceClass(live: boolean, isDragging: boolean): string {
+  if (isDragging) {
+    return "rounded-[var(--r-lg)] border border-[var(--accent)] bg-[var(--surface)] shadow-[var(--shadow-md)]";
+  }
+  if (!live) {
+    return "panel-idle opacity-75 hover:opacity-100 hover:border-[var(--border-2)]";
+  }
+  return "panel-surface hover:border-[var(--border-2)]";
+}
 
 export interface OverviewMetric {
   readonly id: string;
@@ -57,19 +86,25 @@ export function ProviderOverviewCard({
   onNavigate: (tab: string) => void;
 }) {
   const { t } = useI18n();
+  const dragCtx = useContext(OverviewCardDragContext);
   const tone = statusTone(status.status);
+  const live = isProviderLive(status);
 
   const visibleCapabilities = capabilities.slice(0, 3);
   const hiddenCapabilitiesCount = Math.max(0, capabilities.length - visibleCapabilities.length);
 
   return (
-    <article className="panel-surface flex h-full flex-col justify-between p-2.5 transition-[border-color] hover:border-[var(--border-2)]">
+    <article
+      className={`${getOverviewCardSurfaceClass(live, Boolean(dragCtx?.isDragging))} flex h-full flex-col justify-between p-2.5 transition-[border-color,box-shadow,opacity,background-color]`}
+    >
       <div>
         <header className="flex items-start justify-between gap-2">
           <div className="flex min-w-0 items-center gap-2">
             <StatusBar tone={toBarTone(tone)} size="md" />
-            <div className="flex h-7 w-7 shrink-0 items-center justify-center rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface-2)] text-[var(--text-1)]">
-              <Mark className="h-3.5 w-3.5 shrink-0" />
+            <div
+              className={`flex h-[26px] w-[26px] shrink-0 items-center justify-center rounded-[var(--r-md)] ${getProviderBrandTileClass(status.id)}`}
+            >
+              <Mark className="h-[14px] w-[14px] shrink-0" />
             </div>
             <div className="min-w-0">
               <h3 className="truncate text-[13px] font-semibold leading-4 text-[var(--text-1)]">
@@ -81,9 +116,24 @@ export function ProviderOverviewCard({
               </p>
             </div>
           </div>
-          <Badge tone={tone} className="font-mono shrink-0">
-            {t(`status.${status.status}`)}
-          </Badge>
+          <div className="flex shrink-0 items-center gap-1">
+            <Badge tone={tone} className="font-mono shrink-0">
+              {t(`status.${status.status}`)}
+            </Badge>
+            {dragCtx?.enabled && (
+              <button
+                type="button"
+                data-provider-drag-handle={status.id}
+                onPointerDown={dragCtx.onPointerDown}
+                onKeyDown={dragCtx.onKeyDown}
+                aria-label={t("hub.overview.reorderCard", status.name)}
+                title={t("hub.overview.reorderCardHint")}
+                className="inline-flex h-5 w-5 shrink-0 touch-none items-center justify-center rounded-[var(--r-sm)] text-[var(--text-3)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] cursor-grab active:cursor-grabbing"
+              >
+                <GripVertical className="h-3.5 w-3.5" strokeWidth={1.75} />
+              </button>
+            )}
+          </div>
         </header>
 
         {metrics.length > 0 && (
@@ -138,7 +188,7 @@ export function ProviderOverviewCard({
         )}
       </div>
 
-      <div className="mt-1.5 grid grid-cols-2 gap-1 border-t border-[var(--border-1)] pt-1.5">
+      <div className="mt-2 grid grid-cols-2 gap-1.5 border-t border-[var(--border-1)] pt-2">
         {links.map((link) => {
           const Icon = link.icon;
           return (
@@ -146,7 +196,7 @@ export function ProviderOverviewCard({
               key={link.id}
               type="button"
               onClick={() => onNavigate(link.id)}
-              className="inline-flex h-6 min-w-0 items-center gap-1.5 rounded-[var(--r-md)] px-1.5 text-left text-[11.5px] font-medium text-[var(--text-2)] transition-colors hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+              className="btn-link-tile inline-flex h-7 min-w-0 items-center gap-1.5 px-2 text-left text-[11.5px] font-medium"
             >
               <Icon className="h-3 w-3 shrink-0" strokeWidth={1.65} />
               <span className="truncate">{link.label}</span>

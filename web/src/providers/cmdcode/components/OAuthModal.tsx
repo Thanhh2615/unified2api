@@ -170,7 +170,7 @@ export function OAuthModal({
           <button
             type="button"
             onClick={handleCancel}
-            className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+            className="btn-secondary px-3 py-1.5 text-xs font-medium"
           >
             {t("common.cancel")}
           </button>
@@ -187,7 +187,7 @@ export function OAuthModal({
                 href={authUrl}
                 target="_blank"
                 rel="noopener noreferrer"
-                className="btn-accent inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
+                className="btn-soft-blue inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
               >
                 <ExternalLink className="h-3.5 w-3.5" strokeWidth={1.75} />
                 <span>{t("cc.oauth.openLink")}</span>
@@ -196,7 +196,7 @@ export function OAuthModal({
               <button
                 type="button"
                 onClick={() => void handleCopyLink()}
-                className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
               >
                 {copiedLink ? (
                   <Check className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.75} />
@@ -222,7 +222,7 @@ export function OAuthModal({
                   }
                 }}
                 placeholder={t("cc.oauth.callbackPlaceholder")}
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs"
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </label>
           </>

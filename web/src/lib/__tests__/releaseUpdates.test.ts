@@ -406,7 +406,7 @@ describe("ReleaseUpdateModal SSR rendering & DESIGN.md compliance", () => {
       ),
     );
 
-  it("renders update available state with download CTA and zero DESIGN.md violations", () => {
+  it("renders update available state with download CTA and OLED UI compliance", () => {
     const html = renderModal(
       {
         channel: "production",
@@ -420,7 +420,8 @@ describe("ReleaseUpdateModal SSR rendering & DESIGN.md compliance", () => {
     expect(html).toContain("v1.1.0");
     expect(html).toContain("v1.2.0");
     expect(html).toContain("Tải và cập nhật");
-    expect(html).not.toContain("rounded-full");
+    expect(html).toContain("btn-primary");
+    expect(html).not.toContain("shadow-xs");
     expect(CJK_RE.test(html)).toBe(false);
   });
 

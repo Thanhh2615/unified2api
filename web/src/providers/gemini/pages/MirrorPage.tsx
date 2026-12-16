@@ -235,7 +235,7 @@ export function GeminiMirrorPage({
     <div
       role="group"
       aria-label="Gemini Mirror Mode"
-      className="inline-flex items-center rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5 text-[11px]"
+      className="seg-track inline-flex items-center rounded-[var(--r-md)] p-0.5 text-[11px]"
     >
       <button
         type="button"
@@ -243,10 +243,8 @@ export function GeminiMirrorPage({
           setMode("mirror");
           if (!launch && mirrorEnabled && !restartRequired) void launchAccount(selectedId || undefined);
         }}
-        className={`rounded-[var(--r-sm)] px-2 py-0.5 font-medium transition-colors ${
-          mode === "mirror"
-            ? "bg-[var(--ink)] text-[var(--ink-inv)]"
-            : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+        className={`rounded-[var(--r-sm)] px-2 py-0.5 transition-colors ${
+          mode === "mirror" ? "seg-tab-active font-semibold" : "seg-tab"
         }`}
       >
         {t("gemini.mirror.modeMirror")}
@@ -254,10 +252,8 @@ export function GeminiMirrorPage({
       <button
         type="button"
         onClick={() => setMode("chat")}
-        className={`rounded-[var(--r-sm)] px-2 py-0.5 font-medium transition-colors ${
-          mode === "chat"
-            ? "bg-[var(--ink)] text-[var(--ink-inv)]"
-            : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+        className={`rounded-[var(--r-sm)] px-2 py-0.5 transition-colors ${
+          mode === "chat" ? "seg-tab-active font-semibold" : "seg-tab"
         }`}
       >
         {t("gemini.mirror.modeChat")}
@@ -271,10 +267,8 @@ export function GeminiMirrorPage({
         type="button"
         onClick={onToggleRail}
         aria-pressed={railOpen}
-        className={`inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border px-2 text-xs font-medium transition-colors ${
-          railOpen
-            ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-            : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+        className={`inline-flex h-7 items-center gap-1.5 px-2 text-xs font-medium ${
+          railOpen ? "btn-soft-blue" : "btn-secondary"
         }`}
         title={t("gemini.mirror.togglePool")}
       >
@@ -307,7 +301,7 @@ export function GeminiMirrorPage({
         onClick={handleRandom}
         title={t("gemini.mirror.random")}
         aria-label={t("gemini.mirror.random")}
-        className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+        className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium disabled:opacity-50"
       >
         <Shuffle className="h-3.5 w-3.5" strokeWidth={1.75} />
         <span className="hidden md:inline">{t("gemini.mirror.random")}</span>
@@ -318,7 +312,7 @@ export function GeminiMirrorPage({
         target="_blank"
         rel="noopener noreferrer"
         title="https://gemini.google.com/app"
-        className="inline-flex h-7 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+        className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium"
       >
         <ExternalLink className="h-3.5 w-3.5 text-[var(--text-2)]" strokeWidth={1.65} />
         <span className="hidden xl:inline">gemini.google.com</span>
@@ -390,7 +384,7 @@ export function GeminiMirrorPage({
                 value={poolSearch}
                 onChange={(e) => setPoolSearch(e.target.value)}
                 placeholder={t("gemini.mirror.searchPool")}
-                className="h-7 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--bg)] pl-7 pr-2 text-xs text-[var(--text-1)]"
+                className="h-7 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-7 pr-2 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
               />
             </div>
           </div>
@@ -503,7 +497,7 @@ export function GeminiMirrorPage({
                 <button
                   type="button"
                   onClick={() => setMode("chat")}
-                  className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                  className="btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium"
                 >
                   {t("gemini.mirror.switchToChat")}
                 </button>
@@ -543,7 +537,7 @@ export function GeminiMirrorPage({
                 <button
                   type="button"
                   onClick={() => setMode("chat")}
-                  className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                  className="btn-secondary inline-flex h-8 items-center px-3 text-xs font-medium"
                 >
                   {t("gemini.mirror.switchToChat")}
                 </button>

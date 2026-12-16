@@ -1,8 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Unified2API Bridge",
-  "version": "2.1.2",
-  "description": "Đồng bộ tự động phiên Gemini & Claude.ai và nhập nhanh API key từ các cổng OpenRouter, Cloudflare, NVIDIA NIM và Command Code về Unified2API cục bộ.",
+  "version": "2.2.0",
+  "description": "Đồng bộ tự động phiên Gemini, Claude.ai, ChatGPT & CodeBuddy và nhập nhanh API key từ các cổng OpenRouter, Cloudflare, NVIDIA NIM và Command Code về Unified2API cục bộ.",
   "minimum_chrome_version": "120",
   "incognito": "not_allowed",
   "icons": {
@@ -26,6 +26,17 @@
     "http://*.google.com/*",
     "https://claude.ai/*",
     "https://*.claude.ai/*",
+    "https://chatgpt.com/*",
+    "https://*.chatgpt.com/*",
+    "https://auth.openai.com/*",
+    "https://www.codebuddy.ai/*",
+    "https://*.codebuddy.ai/*",
+    "https://www.workbuddy.ai/*",
+    "https://*.workbuddy.ai/*",
+    "https://copilot.tencent.com/*",
+    "https://*.codebuddy.cn/*",
+    "https://www.workbuddy.cn/*",
+    "https://*.workbuddy.cn/*",
     "http://127.0.0.1/*",
     "http://localhost/*",
     "http://[::1]/*"

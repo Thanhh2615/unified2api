@@ -221,13 +221,13 @@ export function ChatGPTAccountModals({
                 value={oauthEmail}
                 onChange={(e) => setOauthEmail(e.target.value)}
                 placeholder={t("chatgpt.accounts.oauthEmailPlaceholder")}
-                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
+                className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
               />
               <div className="flex justify-end gap-2">
                 <button
                   type="button"
                   onClick={() => void handleCancelOAuth()}
-                  className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)]"
+                  className="btn-secondary h-8 px-3 text-xs font-medium"
                 >
                   {t("common.cancel")}
                 </button>
@@ -266,7 +266,7 @@ export function ChatGPTAccountModals({
                 value={oauthCallback}
                 onChange={(e) => setOauthCallback(e.target.value)}
                 placeholder={t("chatgpt.accounts.oauthCallbackPlaceholder")}
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2.5 font-mono text-xs text-[var(--text-1)]"
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
               />
               <button
                 type="button"
@@ -292,13 +292,13 @@ export function ChatGPTAccountModals({
             value={importPayload}
             onChange={(e) => setImportPayload(e.target.value)}
             placeholder={t("chatgpt.accounts.importPlaceholder")}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] p-2.5 font-mono text-xs text-[var(--text-1)]"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] p-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
           />
           <div className="flex justify-end gap-2">
             <button
               type="button"
               onClick={onCloseImport}
-              className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 text-xs font-medium text-[var(--text-1)]"
+              className="btn-secondary h-8 px-3 text-xs font-medium"
             >
               {t("common.cancel")}
             </button>
@@ -325,7 +325,7 @@ export function ChatGPTAccountModals({
               <select
                 value={sourceKind}
                 onChange={(e) => setSourceKind(e.target.value === "sub2api" ? "sub2api" : "cpa")}
-                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
+                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               >
                 <option value="cpa">CPA</option>
                 <option value="sub2api">Sub2API</option>
@@ -335,14 +335,14 @@ export function ChatGPTAccountModals({
                 value={sourceName}
                 onChange={(e) => setSourceName(e.target.value)}
                 placeholder={t("chatgpt.sources.name")}
-                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
+                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
               />
               <input
                 type="url"
                 value={sourceBaseURL}
                 onChange={(e) => setSourceBaseURL(e.target.value)}
                 placeholder={t("chatgpt.sources.baseUrl")}
-                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
               />
             </div>
 
@@ -352,7 +352,7 @@ export function ChatGPTAccountModals({
                 value={sourceSecret}
                 onChange={(e) => setSourceSecret(e.target.value)}
                 placeholder={sourceKind === "cpa" ? t("chatgpt.sources.secretKey") : t("chatgpt.sources.apiKey")}
-                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
               />
               {sourceKind === "sub2api" && (
                 <>
@@ -361,21 +361,21 @@ export function ChatGPTAccountModals({
                     value={sourceEmail}
                     onChange={(e) => setSourceEmail(e.target.value)}
                     placeholder={t("chatgpt.sources.email")}
-                    className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
+                    className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
                   />
                   <input
                     type="password"
                     value={sourcePassword}
                     onChange={(e) => setSourcePassword(e.target.value)}
                     placeholder={t("chatgpt.sources.password")}
-                    className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs text-[var(--text-1)]"
+                    className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
                   />
                   <input
                     type="text"
                     value={sourceGroupID}
                     onChange={(e) => setSourceGroupID(e.target.value)}
                     placeholder={t("chatgpt.sources.groupId")}
-                    className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 font-mono text-xs text-[var(--text-1)]"
+                    className="h-8 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
                   />
                 </>
               )}
@@ -413,7 +413,7 @@ export function ChatGPTAccountModals({
                       type="button"
                       disabled={syncingSourceId === src.id}
                       onClick={() => void handleSyncSource(src.id)}
-                      className="inline-flex h-8 items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                      className="btn-secondary inline-flex h-8 items-center gap-1 px-2.5 text-xs font-medium disabled:opacity-50"
                     >
                       <RefreshCw
                         className={`h-3 w-3 ${syncingSourceId === src.id ? "animate-spin" : ""}`}
@@ -424,7 +424,7 @@ export function ChatGPTAccountModals({
                     <button
                       type="button"
                       onClick={() => setDeleteSourceTarget(src)}
-                      className="inline-flex h-8 items-center rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-2 text-[var(--bad)] hover:opacity-90"
+                      className="btn-danger inline-flex h-8 items-center px-2"
                       aria-label={t("chatgpt.accounts.delete")}
                     >
                       <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />

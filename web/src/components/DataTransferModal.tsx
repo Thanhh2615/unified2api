@@ -168,7 +168,7 @@ export function DataTransferModal({
             <button
               type="button"
               onClick={handleClose}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary px-3 py-1.5 text-xs font-medium"
             >
               {t("common.cancel")}
             </button>
@@ -204,7 +204,7 @@ export function DataTransferModal({
             <button
               type="button"
               onClick={handleClose}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary px-3 py-1.5 text-xs font-medium"
             >
               {t("common.close")}
             </button>
@@ -244,7 +244,7 @@ export function DataTransferModal({
                     const next = e.target.files?.[0] ?? null;
                     setSelectedFile(next);
                   }}
-                  className="block w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-1)] file:mr-3 file:rounded-[var(--r-sm)] file:border-0 file:bg-[var(--surface-2)] file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-[var(--text-1)]"
+                  className="block w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)] file:mr-3 file:rounded-[var(--r-sm)] file:border file:border-[var(--border-2)] file:bg-[var(--surface-2)] file:px-2.5 file:py-1 file:text-xs file:font-medium file:text-[var(--text-1)]"
                 />
               </label>
             )}
@@ -259,12 +259,12 @@ export function DataTransferModal({
                 autoFocus
                 value={password}
                 onChange={(e) => setPassword(e.target.value)}
-                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-1)]"
+                className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
               />
             </label>
 
             {phase === "failed" && errorMessage && (
-              <div className="flex items-start gap-2 rounded-[var(--r-md)] border border-[var(--bad)]/40 bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]">
+              <div className="flex items-start gap-2 rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-3 py-2 text-xs text-[var(--bad)]">
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" strokeWidth={1.75} />
                 <span className="break-words">{errorMessage}</span>
               </div>

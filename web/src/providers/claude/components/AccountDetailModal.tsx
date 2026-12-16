@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { KeyRound } from "lucide-react";
 import { claudeApi } from "../api";
-import { formatClaudePlan, latencyTone, type LatencyTone } from "../helpers";
+import { formatClaudePlan, latencyTone, nextClaudeQuotaResetMs, type LatencyTone } from "../helpers";
 import type { ClaudeAccount, ClaudeUsageOverview } from "../types";
+import { formatClaudeQuotaWindow } from "../../_shared/freekit/overviewMetrics";
 import { useI18n } from "../../../i18n";
+import { useNowMs } from "../../../lib/useNowMs";
 import {
   formatCompact,
   formatDateTime,
@@ -17,8 +19,14 @@ import {
 import { Badge, statusTone } from "../../../components/Badge";
 import { StackedBar } from "../../../components/Charts";
 import { Modal } from "../../../components/Modal";
+import { SegmentedMeter } from "../../../components/SegmentedMeter";
+import { StatusTag, type StatusTone } from "../../../components/StatusIndicator";
 
-const SOURCE_COLORS = ["#2563eb", "#059669", "#d97706", "#64748b"] as const;
+function toStatusTagTone(tone: ReturnType<typeof statusTone>): StatusTone {
+  return tone === "ok" || tone === "warn" || tone === "bad" ? tone : "neutral";
+}
+
+const SOURCE_COLORS = ["var(--chart-s1)", "var(--chart-s2)", "var(--chart-s3)", "var(--chart-s4)"] as const;
 
 const LATENCY_TONE_CLASS: Record<LatencyTone, string> = {
   neutral: "text-[var(--text-3)]",
@@ -48,33 +56,47 @@ function sourceLabelKey(name: string): string | null {
 function UsageDetailRow({
   account,
   windowKey,
+  nowMs,
   locale,
   t,
 }: {
   account: ClaudeAccount;
   windowKey: "5h" | "7d";
+  nowMs: number;
   locale: string;
   t: (k: string, ...args: Array<string | number>) => string;
 }) {
   const win = account.usage?.windows?.[windowKey];
-  if (!win) {
+  const formatted = formatClaudeQuotaWindow(win, nowMs);
+  if (!win || !formatted.hasData || formatted.displayUtilization === null) {
     return <span className="text-xs text-[var(--text-3)]">—</span>;
   }
-  const pending = Date.now() >= win.resets_at * 1000;
-  const tone = pending ? "pending" : win.utilization >= 1 ? "bad" : win.utilization >= 0.8 ? "warn" : "ok";
+  const pending = formatted.isResetPending;
+  const tone = formatted.tone === "primary" ? "ok" : formatted.tone;
+  const meterTitle =
+    formatted.overagePercent > 0 && formatted.rawUtilization !== null
+      ? `${formatPercent(formatted.rawUtilization)} (+${formatted.overagePercent}%)`
+      : undefined;
   return (
     <div className="space-y-1.5">
       <div className="flex items-center justify-between gap-2 text-xs tabular-nums">
-        <strong className="font-mono text-[var(--text-1)]">{formatPercent(win.utilization)}</strong>
+        <strong
+          className={`font-mono ${pending ? "text-[var(--text-3)]" : "text-[var(--text-1)]"}`}
+          title={meterTitle}
+        >
+          {formatPercent(formatted.displayUtilization)}
+        </strong>
         <span className="text-[var(--text-3)]">
           {pending ? t("claude.accounts.pendingReset") : t("claude.accounts.resetsAt", formatShortDate(win.resets_at, locale))}
         </span>
       </div>
-      <progress
-        className="usage-meter"
-        data-tone={tone}
+      <SegmentedMeter
+        value={formatted.barRatio}
         max={1}
-        value={Math.min(1, Math.max(0, win.utilization))}
+        segments={10}
+        tone={tone}
+        size="xs"
+        ariaLabel={windowKey}
       />
     </div>
   );
@@ -82,12 +104,19 @@ function UsageDetailRow({
 
 export function AccountDetailModal({
   account,
+  nowMs: propNowMs,
   onClose,
 }: {
   account: ClaudeAccount | null;
+  nowMs?: number;
   onClose: () => void;
 }) {
   const { t, locale } = useI18n();
+  const localNowMs = useNowMs(
+    30_000,
+    propNowMs === undefined && account ? (now) => nextClaudeQuotaResetMs([account], now) : null,
+  );
+  const nowMs = propNowMs ?? localNowMs;
   const [usage, setUsage] = useState<ClaudeUsageOverview | null>(null);
   const [usageLoading, setUsageLoading] = useState(false);
   const [usageError, setUsageError] = useState("");
@@ -140,7 +169,7 @@ export function AccountDetailModal({
           key: ep.name,
           label: key ? t(key) : ep.name,
           value: ep.requests,
-          color: SOURCE_COLORS[idx % SOURCE_COLORS.length] ?? "#64748b",
+          color: SOURCE_COLORS[idx % SOURCE_COLORS.length] ?? "var(--chart-s4)",
         };
       }),
     [endpoints, t],
@@ -157,7 +186,7 @@ export function AccountDetailModal({
         <button
           type="button"
           onClick={onClose}
-          className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3.5 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+          className="btn-secondary inline-flex h-8 items-center px-3.5 text-xs font-medium"
         >
           {t("common.close")}
         </button>
@@ -176,16 +205,18 @@ export function AccountDetailModal({
             <div className="panel-subtle p-3 space-y-1">
               <div className="text-xs text-[var(--text-3)]">{t("common.status")}</div>
               <div className="flex flex-wrap items-center gap-1.5">
-                <Badge tone={statusTone(account.status || "unknown")}>
+                <StatusTag tone={toStatusTagTone(statusTone(account.status || "unknown"))}>
                   {t(`claude.accounts.status.${account.status || "unknown"}`)}
-                </Badge>
+                </StatusTag>
                 {account.has_session !== undefined && (
-                  <Badge tone={account.has_session ? "ok" : "bad"}>
-                    <KeyRound className="h-3 w-3" strokeWidth={1.75} />
-                    <span>
-                      {account.has_session ? t("claude.accounts.sessionOk") : t("claude.accounts.sessionMissing")}
+                  <StatusTag tone={account.has_session ? "ok" : "bad"}>
+                    <span className="inline-flex items-center gap-1">
+                      <KeyRound className="h-3 w-3" strokeWidth={1.5} />
+                      <span>
+                        {account.has_session ? t("claude.accounts.sessionOk") : t("claude.accounts.sessionMissing")}
+                      </span>
                     </span>
-                  </Badge>
+                  </StatusTag>
                 )}
               </div>
             </div>
@@ -209,12 +240,12 @@ export function AccountDetailModal({
 
             <div className="panel-subtle p-3 space-y-1.5">
               <div className="text-xs text-[var(--text-3)]">{t("claude.accounts.col.usage5h")}</div>
-              <UsageDetailRow account={account} windowKey="5h" locale={locale} t={t} />
+              <UsageDetailRow account={account} windowKey="5h" nowMs={nowMs} locale={locale} t={t} />
             </div>
 
             <div className="panel-subtle p-3 space-y-1.5">
               <div className="text-xs text-[var(--text-3)]">{t("claude.accounts.col.usage7d")}</div>
-              <UsageDetailRow account={account} windowKey="7d" locale={locale} t={t} />
+              <UsageDetailRow account={account} windowKey="7d" nowMs={nowMs} locale={locale} t={t} />
             </div>
 
             <div className="panel-subtle p-3 space-y-1">
@@ -385,7 +416,7 @@ export function AccountDetailModal({
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
                       {endpoints.map((ep, idx) => {
                         const key = sourceLabelKey(ep.name);
-                        const color = SOURCE_COLORS[idx % SOURCE_COLORS.length] ?? "#64748b";
+                        const color = SOURCE_COLORS[idx % SOURCE_COLORS.length] ?? "var(--chart-s4)";
                         const share = totalRequests > 0 ? formatPercent(ep.requests / totalRequests) : "—";
                         const okRate = ep.requests > 0 ? formatPercent(ep.successes / ep.requests) : "—";
                         return (

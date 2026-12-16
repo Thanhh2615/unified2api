@@ -365,7 +365,7 @@ export function SearchableSelect({
           if (isModelVariant && selected) setTriggerTooltipOpen(true);
         }}
         onBlur={() => setTriggerTooltipOpen(false)}
-        className="flex w-full items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-left text-xs text-[var(--text-1)] hover:border-[var(--accent-border)]"
+        className="flex w-full items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-left text-xs text-[var(--text-1)] hover:border-[var(--accent-border)]"
       >
         <span className="truncate font-mono text-xs">
           {selected ? selected.label : <span className="text-[var(--text-3)] font-sans">{placeholder}</span>}
@@ -376,7 +376,7 @@ export function SearchableSelect({
       {isModelVariant && !open && triggerTooltipOpen && selected && selected.value.length > 22 && (
         <div
           role="tooltip"
-          className="pointer-events-none absolute left-0 top-full z-50 mt-1 max-w-[380px] rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--ink)] px-2.5 py-1 font-mono text-[11px] text-[var(--ink-inv)] break-all shadow-[var(--shadow-sm)]"
+          className="pointer-events-none absolute left-0 top-full z-50 mt-1 max-w-[380px] rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-3)] px-2.5 py-1 font-mono text-[11px] text-[var(--text-1)] break-all shadow-[var(--shadow-sm)]"
         >
           {selected.value}
           {selected.group ? ` · ${selected.group}` : ""}

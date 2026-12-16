@@ -51,7 +51,7 @@ export function OpenCodeOverviewPage() {
   }>({ go: null, zen: null });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
-  const [showChecklist, setShowChecklist] = useState<boolean | null>(null);
+  const [showChecklist, setShowChecklist] = useState(true);
   const [proxySearch, setProxySearch] = useState("");
   const [proxyPage, setProxyPage] = useState(1);
 
@@ -99,8 +99,7 @@ export function OpenCodeOverviewPage() {
     () => readiness.steps.filter((step) => step.done).length,
     [readiness.steps],
   );
-  const checklistVisible =
-    showChecklist === null ? Boolean(config) && !readiness.allReady : showChecklist;
+  const checklistVisible = showChecklist;
 
   const metrics = monitor?.metrics;
   const lastHour = metrics?.last_hour;
@@ -313,7 +312,7 @@ export function OpenCodeOverviewPage() {
 
           {/* Live Polling Cadence Switcher */}
           <div
-            className="inline-flex rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5"
+            className="seg-track inline-flex rounded-[var(--r-md)] p-0.5"
             role="group"
             aria-label={t("nav.livePoll")}
           >
@@ -328,10 +327,8 @@ export function OpenCodeOverviewPage() {
                 key={opt.value}
                 type="button"
                 onClick={() => setPollMs(opt.value)}
-                className={`rounded-[var(--r-sm)] px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                  pollMs === opt.value
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                className={`rounded-[var(--r-sm)] px-2 py-0.5 text-[11px] transition-colors ${
+                  pollMs === opt.value ? "seg-tab-active font-semibold" : "seg-tab"
                 }`}
               >
                 {opt.label}
@@ -343,7 +340,7 @@ export function OpenCodeOverviewPage() {
             type="button"
             disabled={loading}
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50 transition-colors"
+            className="btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
             <span>{t("oc.common.refresh")}</span>
@@ -360,7 +357,7 @@ export function OpenCodeOverviewPage() {
         </div>
       )}
 
-      {/* Collapsible Readiness Checklist Strip (auto-hidden when 4/4 ready) */}
+      {/* Collapsible Readiness Checklist Strip (expanded by default) */}
       {checklistVisible && (
         <div className="panel-surface shrink-0 flex flex-col gap-1.5 px-3 py-2">
           <div className="flex items-center justify-between gap-2">

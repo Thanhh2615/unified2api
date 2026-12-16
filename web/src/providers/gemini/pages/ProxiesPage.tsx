@@ -186,7 +186,7 @@ export function ProxiesPage() {
             type="button"
             onClick={() => void load()}
             disabled={loading}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] px-2.5 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.75} />
           </button>
@@ -260,7 +260,7 @@ export function ProxiesPage() {
                             disabled={isBusy}
                             onClick={() => void handleProbe(p)}
                             title={t("gemini.proxies.probe")}
-                            className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+                            className="btn-soft-blue inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium disabled:opacity-50"
                           >
                             <Play className="h-3 w-3" strokeWidth={1.75} />
                             <span>{t("gemini.proxies.probe")}</span>
@@ -270,7 +270,7 @@ export function ProxiesPage() {
                             disabled={isBusy}
                             onClick={() => void handleReset(p)}
                             title={t("gemini.proxies.resetBreaker")}
-                            className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+                            className="btn-secondary inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium disabled:opacity-50"
                           >
                             <RotateCcw className="h-3 w-3" strokeWidth={1.75} />
                             <span>{t("gemini.proxies.resetBreaker")}</span>
@@ -279,7 +279,7 @@ export function ProxiesPage() {
                             type="button"
                             disabled={isBusy}
                             onClick={() => void handleToggle(p)}
-                            className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] px-2 py-1 text-[11px] font-medium text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+                            className="btn-secondary px-2 py-1 text-[11px] font-medium disabled:opacity-50"
                           >
                             {p.enabled ? t("gemini.common.disable") : t("gemini.common.enable")}
                           </button>
@@ -288,7 +288,7 @@ export function ProxiesPage() {
                             disabled={isBusy}
                             onClick={() => openEdit(p)}
                             title={t("gemini.common.edit")}
-                            className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] p-1 text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)] disabled:opacity-50"
+                            className="btn-secondary p-1 disabled:opacity-50"
                           >
                             <Pencil className="h-3.5 w-3.5" strokeWidth={1.75} />
                           </button>
@@ -297,7 +297,7 @@ export function ProxiesPage() {
                             disabled={isBusy}
                             onClick={() => setDeleteTarget(p)}
                             title={t("gemini.common.delete")}
-                            className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface)] p-1 text-[var(--bad)] hover:bg-[var(--bad-bg)] disabled:opacity-50"
+                            className="btn-danger p-1 disabled:opacity-50"
                           >
                             <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
                           </button>
@@ -372,7 +372,7 @@ export function ProxiesPage() {
               type="button"
               disabled={saving}
               onClick={() => setFormOpen(false)}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+              className="btn-secondary px-3 py-1.5 text-xs font-medium"
             >
               {t("gemini.common.cancel")}
             </button>
@@ -395,7 +395,7 @@ export function ProxiesPage() {
               value={formName}
               onChange={(e) => setFormName(e.target.value)}
               placeholder={t("gemini.proxies.namePlaceholder")}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--bg)] px-2.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
             />
           </label>
           <label className="block space-y-1">
@@ -407,7 +407,7 @@ export function ProxiesPage() {
               placeholder={
                 editTarget ? formatProxyDisplay(editTarget.url) : t("gemini.proxies.urlPlaceholder")
               }
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
             />
             {editTarget && (
               <span className="block text-[11px] text-[var(--text-3)]">
@@ -422,7 +422,7 @@ export function ProxiesPage() {
               min={1}
               value={formWeight}
               onChange={(e) => setFormWeight(e.target.value)}
-              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+              className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
             />
           </label>
           {formError && (

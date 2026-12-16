@@ -165,7 +165,9 @@ export function normalizeProxyMatchUrl(raw: string): string {
   if (clean.toLowerCase().endsWith("#pool")) {
     clean = clean.slice(0, -5).trim();
   }
-  clean = formatProxyDisplay(clean).replace(/^(https?|socks5h?|socks):\/\//i, (m) => m.toLowerCase());
+  clean = formatProxyDisplay(clean)
+    .replace(/^(https?|socks5h?|socks):\/\//i, (m) => m.toLowerCase())
+    .replace(/^socks(?:5)?:\/\//i, "socks5h://");
   return clean;
 }
 

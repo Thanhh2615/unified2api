@@ -27,7 +27,7 @@ import { Modal } from "../../../components/Modal";
 import { useToast } from "../../../components/Toast";
 import { copyText } from "../../../lib/format";
 
-type ConfigTab = "service" | "connection" | "performance";
+type ConfigTab = "service" | "proxies" | "upstream" | "performance";
 
 export function OpenCodeConfigPage() {
   const { t } = useI18n();
@@ -210,7 +210,7 @@ export function OpenCodeConfigPage() {
   }, [loadConfig]);
 
   useEffect(() => {
-    if (tab !== "connection") return;
+    if (tab !== "proxies" && tab !== "upstream") return;
     const field = pendingInvalidFieldRef.current;
     if (!field) return;
     pendingInvalidFieldRef.current = null;
@@ -254,6 +254,13 @@ export function OpenCodeConfigPage() {
 
     try {
       parsedBindings = parseJsonField("proxy_bindings", proxyBindingsText, {});
+    } catch (err) {
+      setTab("proxies");
+      pushToast(err instanceof Error ? err.message : String(err), "bad");
+      return;
+    }
+
+    try {
       parsedPromptEnvRaw = parseJsonField<Record<string, unknown> | null>(
         "prompt_environment",
         promptEnvText,
@@ -263,6 +270,7 @@ export function OpenCodeConfigPage() {
       parsedAliases = parseJsonField("aliases", aliasesText, {});
       parsedEffortByModel = parseJsonField("effort_by_model", reasoningByModelText, {});
     } catch (err) {
+      setTab("upstream");
       pushToast(err instanceof Error ? err.message : String(err), "bad");
       return;
     }
@@ -604,9 +612,84 @@ export function OpenCodeConfigPage() {
   const restartFields = config?.restart_required_fields ?? [];
   const configTabs: ReadonlyArray<{ id: ConfigTab; label: string }> = [
     { id: "service", label: t("oc.cfg.tab.service") },
-    { id: "connection", label: t("oc.cfg.tab.connection") },
+    { id: "proxies", label: t("oc.cfg.tab.proxies") },
+    { id: "upstream", label: t("oc.cfg.tab.upstream") },
     { id: "performance", label: t("oc.cfg.tab.performance") },
   ];
+
+  const sharedRuntimeProps = {
+    mutating,
+    upZen,
+    setUpZen,
+    upGo,
+    setUpGo,
+    upAnon,
+    setUpAnon,
+    promptEnvText,
+    setPromptEnvText,
+    refreshSeconds,
+    setRefreshSeconds,
+    stripFreeSuffix,
+    setStripFreeSuffix,
+    freeOnly,
+    setFreeOnly,
+    activeProbes,
+    setActiveProbes,
+    backoffThreshold,
+    setBackoffThreshold,
+    backoffBaseHours,
+    setBackoffBaseHours,
+    backoffMaxHours,
+    setBackoffMaxHours,
+    protocolsText,
+    setProtocolsText,
+    aliasesText,
+    setAliasesText,
+    retryMaxAttempts,
+    setRetryMaxAttempts,
+    retryTimeoutSeconds,
+    setRetryTimeoutSeconds,
+    streamResumeEnabled,
+    setStreamResumeEnabled,
+    streamResumeMaxAttempts,
+    setStreamResumeMaxAttempts,
+    streamResumeTimeout,
+    setStreamResumeTimeout,
+    maxIdleConns,
+    setMaxIdleConns,
+    maxIdleConnsPerHost,
+    setMaxIdleConnsPerHost,
+    maxConnsPerHost,
+    setMaxConnsPerHost,
+    idleConnTimeout,
+    setIdleConnTimeout,
+    connectTimeout,
+    setConnectTimeout,
+    failureCooldown,
+    setFailureCooldown,
+    attemptTimeout,
+    setAttemptTimeout,
+    firstEventTimeout,
+    setFirstEventTimeout,
+    streamIdleTimeout,
+    setStreamIdleTimeout,
+    maxAnonymousExits,
+    setMaxAnonymousExits,
+    freeTierBlockSeconds,
+    setFreeTierBlockSeconds,
+    reasoningEffort,
+    setReasoningEffort,
+    reasoningByModelText,
+    setReasoningByModelText,
+    logLevel,
+    setLogLevel,
+    logRingSize,
+    setLogRingSize,
+    logFilePath,
+    setLogFilePath,
+    dumpBodies,
+    setDumpBodies,
+  };
 
   return (
     <>
@@ -615,19 +698,25 @@ export function OpenCodeConfigPage() {
         onInvalidCapture={(e) => {
           const field = e.target;
           if (
-            tab === "connection" ||
             !(
               field instanceof HTMLInputElement ||
               field instanceof HTMLSelectElement ||
               field instanceof HTMLTextAreaElement
-            ) ||
-            !field.closest("#oc-config-proxies")
+            )
           ) {
+            return;
+          }
+          const targetTab: ConfigTab | null = field.closest("#oc-config-proxies")
+            ? "proxies"
+            : field.closest("#oc-config-upstream")
+              ? "upstream"
+              : null;
+          if (!targetTab || tab === targetTab) {
             return;
           }
           e.preventDefault();
           pendingInvalidFieldRef.current = field;
-          setTab("connection");
+          setTab(targetTab);
         }}
         className="lg:h-full lg:min-h-0 flex-1 flex flex-col gap-2.5"
       >
@@ -655,7 +744,7 @@ export function OpenCodeConfigPage() {
           {configTabs.map((item) => (
             <button
               key={item.id}
-              id={`oc-config-${item.id}`}
+              id={`oc-config-tab-${item.id}`}
               type="button"
               aria-pressed={tab === item.id}
               onClick={() => setTab(item.id)}
@@ -675,7 +764,7 @@ export function OpenCodeConfigPage() {
             type="button"
             disabled={mutating || loading}
             onClick={() => void handleReload()}
-            className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50 transition-colors"
+            className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
           >
             <RefreshCw
               className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`}
@@ -688,7 +777,7 @@ export function OpenCodeConfigPage() {
             type="button"
             disabled={mutating || loading}
             onClick={() => setRevealPromptOpen(true)}
-            className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50 transition-colors"
+            className="btn-soft-blue inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium disabled:opacity-50"
           >
             <Eye className="h-3.5 w-3.5" strokeWidth={1.75} />
             <span>{t("oc.cfg.revealBtn")}</span>
@@ -707,7 +796,13 @@ export function OpenCodeConfigPage() {
         </div>
       </div>
 
-      <div className="flex-1 min-h-0 lg:overflow-y-auto flex flex-col gap-2.5 pr-0.5">
+      <div
+        className={
+          tab === "proxies"
+            ? "flex-1 min-h-0 flex flex-col overflow-hidden gap-2.5"
+            : "flex-1 min-h-0 lg:overflow-y-auto flex flex-col gap-2.5 pr-0.5"
+        }
+      >
       {tab === "service" && (
         <div className="flex shrink-0 flex-col gap-2.5">
           {embeddedMode && (
@@ -742,7 +837,7 @@ export function OpenCodeConfigPage() {
                       disabled={mutating}
                       value={listen}
                       onChange={(e) => setListen(e.target.value)}
-                      className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)]"
+                      className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                     />
                   </div>
                 )}
@@ -755,7 +850,7 @@ export function OpenCodeConfigPage() {
                     disabled={mutating}
                     value={prefer}
                     onChange={(e) => setPrefer(e.target.value)}
-                    className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-1)]"
+                    className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                   >
                     <option value="go">{t("oc.cfg.preferGo")}</option>
                     <option value="zen">{t("oc.cfg.preferZen")}</option>
@@ -803,7 +898,7 @@ export function OpenCodeConfigPage() {
                       disabled={mutating}
                       value={webListen}
                       onChange={(e) => setWebListen(e.target.value)}
-                      className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)]"
+                      className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                     />
                   </div>
 
@@ -817,7 +912,7 @@ export function OpenCodeConfigPage() {
                       disabled={mutating}
                       value={sessionTtl}
                       onChange={(e) => setSessionTtl(Number(e.target.value))}
-                      className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-1)] tabular-nums"
+                      className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
                     />
                   </div>
                 </div>
@@ -842,7 +937,7 @@ export function OpenCodeConfigPage() {
 
       <ConfigKeysProxiesSection
         showKeys={tab === "service"}
-        showProxies={tab === "connection"}
+        showProxies={tab === "proxies"}
         embeddedMode={embeddedMode}
         mutating={mutating}
         config={config}
@@ -865,84 +960,12 @@ export function OpenCodeConfigPage() {
         onProxyInputsChange={setProxyInputs}
         onDeleteSavedProxies={handleDeleteSavedProxies}
         onProxyDraftDirtyChange={setHasProxyDrafts}
+        onReloadConfig={loadConfig}
       />
 
-      {tab !== "service" && (
-        <ConfigRuntimeTabs
-          tab={tab === "connection" ? "upstream" : "performance"}
-          mutating={mutating}
-          upZen={upZen}
-          setUpZen={setUpZen}
-          upGo={upGo}
-          setUpGo={setUpGo}
-          upAnon={upAnon}
-          setUpAnon={setUpAnon}
-          promptEnvText={promptEnvText}
-          setPromptEnvText={setPromptEnvText}
-          refreshSeconds={refreshSeconds}
-          setRefreshSeconds={setRefreshSeconds}
-          stripFreeSuffix={stripFreeSuffix}
-          setStripFreeSuffix={setStripFreeSuffix}
-          freeOnly={freeOnly}
-          setFreeOnly={setFreeOnly}
-          activeProbes={activeProbes}
-          setActiveProbes={setActiveProbes}
-          backoffThreshold={backoffThreshold}
-          setBackoffThreshold={setBackoffThreshold}
-          backoffBaseHours={backoffBaseHours}
-          setBackoffBaseHours={setBackoffBaseHours}
-          backoffMaxHours={backoffMaxHours}
-          setBackoffMaxHours={setBackoffMaxHours}
-          protocolsText={protocolsText}
-          setProtocolsText={setProtocolsText}
-          aliasesText={aliasesText}
-          setAliasesText={setAliasesText}
-          retryMaxAttempts={retryMaxAttempts}
-          setRetryMaxAttempts={setRetryMaxAttempts}
-          retryTimeoutSeconds={retryTimeoutSeconds}
-          setRetryTimeoutSeconds={setRetryTimeoutSeconds}
-          streamResumeEnabled={streamResumeEnabled}
-          setStreamResumeEnabled={setStreamResumeEnabled}
-          streamResumeMaxAttempts={streamResumeMaxAttempts}
-          setStreamResumeMaxAttempts={setStreamResumeMaxAttempts}
-          streamResumeTimeout={streamResumeTimeout}
-          setStreamResumeTimeout={setStreamResumeTimeout}
-          maxIdleConns={maxIdleConns}
-          setMaxIdleConns={setMaxIdleConns}
-          maxIdleConnsPerHost={maxIdleConnsPerHost}
-          setMaxIdleConnsPerHost={setMaxIdleConnsPerHost}
-          maxConnsPerHost={maxConnsPerHost}
-          setMaxConnsPerHost={setMaxConnsPerHost}
-          idleConnTimeout={idleConnTimeout}
-          setIdleConnTimeout={setIdleConnTimeout}
-          connectTimeout={connectTimeout}
-          setConnectTimeout={setConnectTimeout}
-          failureCooldown={failureCooldown}
-          setFailureCooldown={setFailureCooldown}
-          attemptTimeout={attemptTimeout}
-          setAttemptTimeout={setAttemptTimeout}
-          firstEventTimeout={firstEventTimeout}
-          setFirstEventTimeout={setFirstEventTimeout}
-          streamIdleTimeout={streamIdleTimeout}
-          setStreamIdleTimeout={setStreamIdleTimeout}
-          maxAnonymousExits={maxAnonymousExits}
-          setMaxAnonymousExits={setMaxAnonymousExits}
-          freeTierBlockSeconds={freeTierBlockSeconds}
-          setFreeTierBlockSeconds={setFreeTierBlockSeconds}
-          reasoningEffort={reasoningEffort}
-          setReasoningEffort={setReasoningEffort}
-          reasoningByModelText={reasoningByModelText}
-          setReasoningByModelText={setReasoningByModelText}
-          logLevel={logLevel}
-          setLogLevel={setLogLevel}
-          logRingSize={logRingSize}
-          setLogRingSize={setLogRingSize}
-          logFilePath={logFilePath}
-          setLogFilePath={setLogFilePath}
-          dumpBodies={dumpBodies}
-          setDumpBodies={setDumpBodies}
-        />
-      )}
+      <ConfigRuntimeTabs tab="upstream" hidden={tab !== "upstream"} {...sharedRuntimeProps} />
+
+      {tab === "performance" && <ConfigRuntimeTabs tab="performance" {...sharedRuntimeProps} />}
       </div>
     </form>
 
@@ -985,7 +1008,7 @@ export function OpenCodeConfigPage() {
                   <button
                     type="button"
                     onClick={() => void handleCopyRevealedList(revealedData.proxies ?? [])}
-                    className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                    className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium"
                   >
                     <Copy className="h-3.5 w-3.5" />
                     <span>{t("oc.cfg.copyRevealedProxies", revealedData.proxies.length)}</span>
@@ -995,7 +1018,7 @@ export function OpenCodeConfigPage() {
                   <button
                     type="button"
                     onClick={() => void handleCopyRevealedList(revealedData.zen_keys ?? [])}
-                    className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                    className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium"
                   >
                     <Copy className="h-3.5 w-3.5" />
                     <span>{t("oc.cfg.copyRevealedZen", revealedData.zen_keys.length)}</span>
@@ -1005,7 +1028,7 @@ export function OpenCodeConfigPage() {
                   <button
                     type="button"
                     onClick={() => void handleCopyRevealedList(revealedData.go_keys ?? [])}
-                    className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                    className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium"
                   >
                     <Copy className="h-3.5 w-3.5" />
                     <span>{t("oc.cfg.copyRevealedGo", revealedData.go_keys.length)}</span>

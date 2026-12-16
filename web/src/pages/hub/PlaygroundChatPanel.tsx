@@ -143,6 +143,9 @@ export function PlaygroundChatPanel({
   provider,
   onProviderChange,
   providers,
+  selectedProviderDisabled,
+  enablingProvider,
+  onEnableProvider,
   endpoint,
   onEndpointChange,
   model,
@@ -176,6 +179,9 @@ export function PlaygroundChatPanel({
   provider: string;
   onProviderChange: (next: string) => void;
   providers: readonly ProviderSummary[];
+  selectedProviderDisabled?: boolean;
+  enablingProvider?: boolean;
+  onEnableProvider?: () => void;
   endpoint: PlaygroundEndpoint;
   onEndpointChange: (next: PlaygroundEndpoint) => void;
   model: string;
@@ -216,16 +222,33 @@ export function PlaygroundChatPanel({
           <select
             value={provider}
             onChange={(e) => onProviderChange(e.target.value)}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           >
             <option value="auto">{t("hub.play.providerAuto")}</option>
             {providers.map((p) => (
               <option key={p.id} value={p.id}>
-                {p.name} ({p.id})
+                {p.name} ({p.id}){!p.enabled ? ` · ${t("status.disabled")}` : ""}
               </option>
             ))}
           </select>
         </label>
+
+        {selectedProviderDisabled && onEnableProvider && (
+          <div
+            role="status"
+            className="flex items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--warn)]/40 bg-[var(--warn-bg)] px-2.5 py-2 text-[11px] text-[var(--warn)]"
+          >
+            <span className="min-w-0">{t("hub.play.providerDisabledHint")}</span>
+            <button
+              type="button"
+              disabled={enablingProvider}
+              onClick={onEnableProvider}
+              className="btn-secondary shrink-0 px-2 py-1 text-[11px] font-medium disabled:opacity-50"
+            >
+              {t("hub.play.enableProvider")}
+            </button>
+          </div>
+        )}
 
         <div className="space-y-1">
           <span className="block text-xs font-medium text-[var(--text-2)]">{t("hub.play.model")}</span>
@@ -247,7 +270,7 @@ export function PlaygroundChatPanel({
             onChange={(e) => {
               if (isPlaygroundEndpoint(e.target.value)) onEndpointChange(e.target.value);
             }}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           >
             <option value="chat">/v1/chat/completions</option>
             <option value="messages">/v1/messages</option>
@@ -261,7 +284,7 @@ export function PlaygroundChatPanel({
             rows={3}
             value={systemPrompt}
             onChange={(e) => onSystemPromptChange(e.target.value)}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
         </label>
 
@@ -278,7 +301,7 @@ export function PlaygroundChatPanel({
               value={temperatureText}
               placeholder={t("hub.play.temperaturePlaceholder")}
               onChange={(e) => onTemperatureChange(e.target.value)}
-              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs tabular-nums"
+              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
             />
           </label>
 
@@ -292,7 +315,7 @@ export function PlaygroundChatPanel({
               max={32768}
               value={maxTokens}
               onChange={(e) => onMaxTokensChange(Number(e.target.value) || 1024)}
-              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs tabular-nums"
+              className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
             />
           </label>
         </div>
@@ -307,7 +330,7 @@ export function PlaygroundChatPanel({
                 key={preset.id}
                 type="button"
                 onClick={() => onChatInputChange(preset.text)}
-                className="rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--surface-2)] px-2 py-1 text-[11px] font-medium text-[var(--text-2)] hover:border-[var(--accent-border)] hover:text-[var(--text-1)]"
+                className="btn-link-tile px-2 py-1 text-[11px] font-medium"
               >
                 {preset.label}
               </button>
@@ -328,10 +351,8 @@ export function PlaygroundChatPanel({
             <button
               type="button"
               onClick={onToggleShowChatRaw}
-              className={`rounded-[var(--r-sm)] border px-2.5 py-1 text-xs font-medium transition-colors ${
-                showChatRaw
-                  ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                  : "border-[var(--border-1)] text-[var(--text-2)] hover:text-[var(--text-1)]"
+              className={`px-2.5 py-1 text-xs font-medium ${
+                showChatRaw ? "btn-soft-blue" : "btn-secondary"
               }`}
             >
               {showChatRaw ? t("hub.play.renderedView") : t("hub.play.rawJson")}
@@ -340,7 +361,7 @@ export function PlaygroundChatPanel({
               type="button"
               disabled={chatStreaming || (chatHistory.length === 0 && attachments.length === 0)}
               onClick={onClearChat}
-              className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-1)] px-2.5 py-1 text-xs text-[var(--text-2)] hover:text-[var(--text-1)] disabled:opacity-45"
+              className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs disabled:opacity-45"
             >
               <Trash2 className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>{t("common.clear")}</span>
@@ -358,7 +379,7 @@ export function PlaygroundChatPanel({
                     key={preset.id}
                     type="button"
                     onClick={() => onChatInputChange(preset.text)}
-                    className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2.5 py-1 text-xs text-[var(--text-2)] hover:border-[var(--accent-border)] hover:text-[var(--text-1)]"
+                    className="btn-secondary px-2.5 py-1 text-xs"
                   >
                     {preset.label}
                   </button>
@@ -501,11 +522,11 @@ export function PlaygroundChatPanel({
             onKeyDown={onChatKeyDown}
             onPaste={onChatPaste}
             placeholder={t("hub.play.chatPlaceholder")}
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1.5 text-xs text-[var(--text-1)]"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2">
-            <label className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--bg-subtle)] cursor-pointer">
+            <label className="btn-secondary inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium cursor-pointer">
               <ImagePlus className="h-3.5 w-3.5" strokeWidth={1.75} />
               <span>{t("hub.play.attachImage")}</span>
               <input
@@ -522,7 +543,7 @@ export function PlaygroundChatPanel({
                 <button
                   type="button"
                   onClick={onStopChat}
-                  className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--bad)] bg-[var(--bad-bg)] px-3 py-1.5 text-xs font-medium text-[var(--bad)]"
+                  className="btn-danger inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium"
                 >
                   <Square className="h-3.5 w-3.5" strokeWidth={1.75} />
                   <span>{t("common.stop")}</span>

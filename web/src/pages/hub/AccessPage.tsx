@@ -231,7 +231,7 @@ codex -c model="${model}"`;
             <button
               type="button"
               onClick={() => void handleCopyBase()}
-              className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] shrink-0"
+              className="btn-secondary inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium shrink-0"
             >
               {copiedBase ? (
                 <Check className="h-3.5 w-3.5 text-[var(--ok)]" strokeWidth={1.75} />
@@ -253,7 +253,7 @@ codex -c model="${model}"`;
             value={sampleModel}
             onChange={(e) => setSampleModel(e.target.value)}
             placeholder="claude-sonnet-4-6"
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)]"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
           <datalist id="hub-access-models-list">
             {models.slice(0, 60).map((m) => (
@@ -272,7 +272,7 @@ codex -c model="${model}"`;
             onChange={(e) => setSampleApiKey(e.target.value)}
             placeholder="YOUR_API_KEY"
             autoComplete="off"
-            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)]"
+            className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
           />
         </label>
       </section>
@@ -290,10 +290,8 @@ codex -c model="${model}"`;
               type="button"
               aria-pressed={activeSection === "all"}
               onClick={() => setActiveSection("all")}
-              className={`rounded-[var(--r-sm)] border px-2 py-0.5 text-[11px] font-medium transition-colors ${
-                activeSection === "all"
-                  ? "border-transparent bg-[var(--ink)] text-[var(--ink-inv)]"
-                  : "border-[var(--border-1)] bg-[var(--surface-2)] text-[var(--text-2)] hover:text-[var(--text-1)]"
+              className={`rounded-[var(--r-sm)] px-2 py-0.5 text-[11px] transition-colors ${
+                activeSection === "all" ? "seg-tab-active font-semibold" : "seg-tab"
               }`}
             >
               {t("common.all")}

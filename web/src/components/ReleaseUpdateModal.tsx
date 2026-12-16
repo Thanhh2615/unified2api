@@ -233,7 +233,7 @@ export function ReleaseUpdateModal({
               type="button"
               disabled={isBusy}
               onClick={onClose}
-              className="rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-[13px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+              className="btn-secondary px-3 py-1.5 text-[13px] font-medium disabled:opacity-50"
             >
               {t("common.close")}
             </button>
@@ -241,7 +241,7 @@ export function ReleaseUpdateModal({
               type="button"
               disabled={checking || isBusy}
               onClick={onCheckNow}
-              className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-3 py-1.5 text-[13px] font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+              className="btn-soft-blue inline-flex items-center gap-1.5 px-3 py-1.5 text-[13px] font-medium disabled:opacity-50"
             >
               <RefreshCw
                 className={`h-3.5 w-3.5 ${checking ? "animate-spin" : ""}`}
@@ -254,7 +254,7 @@ export function ReleaseUpdateModal({
                 type="button"
                 disabled={isBusy || checking}
                 onClick={() => void handleApply()}
-                className="btn-accent inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] font-medium disabled:opacity-60"
+                className="btn-primary inline-flex items-center gap-1.5 px-3.5 py-1.5 text-[13px] font-medium disabled:opacity-60"
               >
                 <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
                 <span>
@@ -306,7 +306,7 @@ export function ReleaseUpdateModal({
               <button
                 type="button"
                 onClick={() => window.location.reload()}
-                className="rounded-[var(--r-sm)] border border-[var(--ok-border)] bg-[var(--surface)] px-2 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                className="btn-secondary px-2 py-1 text-xs font-medium"
               >
                 {t("common.reload")}
               </button>
@@ -340,7 +340,7 @@ export function ReleaseUpdateModal({
                     <button
                       type="button"
                       onClick={() => window.location.reload()}
-                      className="rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                      className="btn-secondary px-2 py-1 text-xs font-medium"
                     >
                       {t("common.reload")}
                     </button>
@@ -351,7 +351,7 @@ export function ReleaseUpdateModal({
                     <button
                       type="button"
                       onClick={() => void handleApply()}
-                      className="rounded-[var(--r-sm)] border border-[var(--bad-border)] bg-[var(--surface)] px-2 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)]"
+                      className="btn-soft-blue px-2 py-1 text-xs font-medium"
                     >
                       {t("updates.release.retry")}
                     </button>

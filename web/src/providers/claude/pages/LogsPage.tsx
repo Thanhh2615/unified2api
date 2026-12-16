@@ -299,8 +299,8 @@ export function ClaudeLogsPage() {
       key: "endpoint",
       header: t("claude.logs.col.endpoint"),
       render: (r) => (
-        <div className="flex items-center gap-1.5 whitespace-nowrap">
-          <span className="font-mono text-xs text-[var(--text-2)]">{r.endpoint}</span>
+        <div className="flex items-center gap-1.5 max-w-[210px] whitespace-nowrap">
+          <span className="font-mono text-xs text-[var(--text-2)] truncate">{r.endpoint}</span>
           <Badge tone={r.stream ? "accent" : "neutral"}>
             {r.stream ? t("claude.logs.stream") : t("claude.logs.nonStream")}
           </Badge>
@@ -409,27 +409,27 @@ export function ClaudeLogsPage() {
           <div className="relative">
             <Search
               className="pointer-events-none absolute left-2 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-[var(--text-3)]"
-              strokeWidth={1.75}
+              strokeWidth={1.5}
             />
             <input
               type="text"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
               placeholder={t("claude.logs.searchPlaceholder")}
-              className="w-44 xl:w-56 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] pl-7 pr-2.5 py-1 text-xs text-[var(--text-1)]"
+              className="h-7 w-44 xl:w-56 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] pl-7 pr-2.5 text-xs text-[var(--text-1)] outline-none placeholder:text-[var(--text-3)] focus:border-[var(--accent-border)]"
             />
           </div>
 
-          <div className="inline-flex items-center gap-0.5 rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-0.5">
+          <div className="seg-track inline-flex h-7 items-center gap-0.5 p-0.5">
             {STATUS_OPTIONS.map((opt) => (
               <button
                 key={opt.value}
                 type="button"
                 onClick={() => setStatusFilter(opt.value)}
-                className={`rounded-[var(--r-sm)] px-2 py-0.5 text-xs font-medium transition-colors ${
+                className={`seg-tab inline-flex h-6 items-center px-2 text-xs transition-colors ${
                   statusFilter === opt.value
-                    ? "bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                    : "text-[var(--text-2)] hover:text-[var(--text-1)]"
+                    ? "seg-tab-active font-semibold"
+                    : "font-medium"
                 }`}
               >
                 {t(opt.labelKey)}
@@ -441,13 +441,13 @@ export function ClaudeLogsPage() {
             type="button"
             aria-pressed={streamFilter === "stream"}
             onClick={() => setStreamFilter((prev) => (prev === "stream" ? "all" : "stream"))}
-            className={`inline-flex items-center gap-1 rounded-[var(--r-md)] border px-2 py-1 text-xs font-medium transition-colors ${
+            className={`inline-flex h-7 items-center gap-1 px-2 text-xs font-medium transition-colors ${
               streamFilter === "stream"
-                ? "border-[var(--accent-border)] bg-[var(--accent-soft)] text-[var(--accent-text)]"
-                : "border-[var(--border-2)] bg-[var(--surface)] text-[var(--text-2)] hover:text-[var(--text-1)]"
+                ? "btn-soft-blue"
+                : "btn-secondary"
             }`}
           >
-            <Radio className="h-3 w-3" strokeWidth={1.75} />
+            <Radio className="h-3 w-3" strokeWidth={1.5} />
             <span>{t("claude.logs.filterStream")}</span>
           </button>
 
@@ -455,9 +455,9 @@ export function ClaudeLogsPage() {
             type="button"
             disabled={filteredLogs.length === 0}
             onClick={() => handleExport("json")}
-            className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium disabled:opacity-50"
           >
-            <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{t("claude.logs.exportJson")}</span>
           </button>
 
@@ -465,9 +465,9 @@ export function ClaudeLogsPage() {
             type="button"
             disabled={filteredLogs.length === 0}
             onClick={() => handleExport("csv")}
-            className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-50"
+            className="btn-secondary inline-flex h-7 items-center gap-1 px-2 text-xs font-medium disabled:opacity-50"
           >
-            <Download className="h-3.5 w-3.5" strokeWidth={1.75} />
+            <Download className="h-3.5 w-3.5" strokeWidth={1.5} />
             <span>{t("claude.logs.exportCsv")}</span>
           </button>
 
@@ -475,14 +475,14 @@ export function ClaudeLogsPage() {
             <button
               type="button"
               onClick={() => setDeleteConfirmOpen(true)}
-              className="inline-flex items-center gap-1 rounded-[var(--r-md)] border border-[var(--bad)] bg-[var(--bad-bg)] px-2.5 py-1 text-xs font-medium text-[var(--bad)]"
+              className="btn-danger inline-flex h-7 items-center gap-1 px-2.5 text-xs font-medium"
             >
-              <Trash2 className="h-3.5 w-3.5" />
+              <Trash2 className="h-3.5 w-3.5" strokeWidth={1.5} />
               <span>{t("claude.logs.deleteSelected", selectedIds.size)}</span>
             </button>
           )}
 
-          <div className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-0.5">
+          <div className="inline-flex h-7 items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface-2)] px-2">
             <label htmlFor="claude-logs-keep" className="text-xs text-[var(--text-2)]">
               {t("claude.logs.keepLabel")}
             </label>
@@ -492,14 +492,14 @@ export function ClaudeLogsPage() {
               min={0}
               value={keepInput}
               onChange={(e) => setKeepInput(e.target.value)}
-              className="w-16 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--bg)] px-1.5 py-0.5 font-mono text-xs text-[var(--text-1)] tabular-nums"
+              className="h-5 w-16 rounded-[var(--r-sm)] border border-[var(--border-1)] bg-[var(--input-bg)] px-1.5 font-mono text-xs text-[var(--text-1)] tabular-nums outline-none focus:border-[var(--accent-border)]"
             />
             <button
               type="button"
               onClick={requestTrim}
-              className="inline-flex items-center gap-1 rounded-[var(--r-sm)] bg-[var(--surface-2)] px-2 py-0.5 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--border-1)]"
+              className="btn-secondary inline-flex h-5 items-center gap-1 px-2 text-xs font-medium"
             >
-              <Scissors className="h-3 w-3" />
+              <Scissors className="h-3 w-3" strokeWidth={1.5} />
               <span>{t("claude.logs.trimAction")}</span>
             </button>
           </div>
@@ -508,9 +508,9 @@ export function ClaudeLogsPage() {
             type="button"
             disabled={loading}
             onClick={() => void load()}
-            className="inline-flex items-center gap-1.5 rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--surface)] px-2.5 py-1 text-xs font-medium text-[var(--text-1)] hover:bg-[var(--surface-2)] disabled:opacity-60"
+            className="btn-secondary inline-flex h-7 items-center gap-1.5 px-2.5 text-xs font-medium disabled:opacity-60"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} strokeWidth={1.5} />
             <span>{t("common.refresh")}</span>
           </button>
         </div>
@@ -638,11 +638,23 @@ export function ClaudeLogsPage() {
             </div>
 
             {detailLog.error && (
-              <div className="rounded-[var(--r-md)] border border-[var(--bad)] bg-[var(--bad-bg)] p-3 space-y-1">
-                <div className="text-xs font-semibold text-[var(--bad)]">
-                  {t("claude.logs.errorBoxTitle")}
+              <div className="rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] p-3 space-y-1.5">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="text-xs font-semibold text-[var(--bad)]">
+                    {t("claude.logs.errorBoxTitle")}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopy(detailLog.error)}
+                    className="btn-danger inline-flex h-6 items-center gap-1 px-2 text-[11px] font-medium"
+                  >
+                    <Copy className="h-3 w-3" strokeWidth={1.5} />
+                    <span>{t("common.copy")}</span>
+                  </button>
                 </div>
-                <div className="font-mono text-xs text-[var(--bad)] break-words">{detailLog.error}</div>
+                <pre className="m-0 max-h-48 overflow-auto font-mono text-xs text-[var(--bad)] whitespace-pre-wrap break-words">
+                  {detailLog.error}
+                </pre>
               </div>
             )}
 
@@ -671,7 +683,7 @@ export function ClaudeLogsPage() {
                     <button
                       type="button"
                       onClick={() => setResponseRaw((v) => !v)}
-                      className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+                      className="btn-secondary inline-flex items-center gap-1 px-2 py-1 text-xs font-medium"
                     >
                       {responseRaw ? <Eye className="h-3.5 w-3.5" /> : <Code2 className="h-3.5 w-3.5" />}
                       <span>
@@ -681,7 +693,7 @@ export function ClaudeLogsPage() {
                     <button
                       type="button"
                       onClick={() => void handleCopy(detailLog.response ?? "")}
-                      className="inline-flex items-center gap-1 rounded-[var(--r-sm)] border border-[var(--border-2)] bg-[var(--surface)] px-2 py-1 text-xs text-[var(--text-2)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+                      className="btn-secondary inline-flex items-center gap-1 px-2 py-1 text-xs font-medium"
                     >
                       <Copy className="h-3.5 w-3.5" />
                       <span>{t("common.copy")}</span>
@@ -693,7 +705,9 @@ export function ClaudeLogsPage() {
               {!detailLog.response ? (
                 <LogDetailDisabledNotice />
               ) : responseRaw ? (
-                <CodeBlock code={detailLog.response} />
+                <div className="max-h-[420px] overflow-y-auto">
+                  <CodeBlock code={detailLog.response} />
+                </div>
               ) : (
                 <div className="rounded-[var(--r-md)] border border-[var(--border-1)] bg-[var(--surface)] p-3.5">
                   <MarkdownView content={detailLog.response} className="text-[13px] text-[var(--text-1)]" />
