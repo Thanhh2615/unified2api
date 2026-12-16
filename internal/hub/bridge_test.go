@@ -2,6 +2,7 @@ package hub
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -840,5 +841,346 @@ func TestBridgeScanLocalChecksPerItemStatusAndDoesNotAutoEnableUnverified(t *tes
 	}
 	if entry, ok := store.ProviderEntry("cmdcode"); !ok || entry.Enabled {
 		t.Fatalf("local scan must not auto-enable unverified provider cmdcode: ok=%v enabled=%v", ok, entry.Enabled)
+	}
+}
+
+func makeBridgeTestJWT(claims map[string]any) string {
+	hdr := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"RS256","typ":"JWT"}`))
+	raw, _ := json.Marshal(claims)
+	payload := base64.RawURLEncoding.EncodeToString(raw)
+	return hdr + "." + payload + ".sig"
+}
+
+func TestBridgeSyncSupportsChatGPTAndCodeBuddyAndAutoDetect(t *testing.T) {
+	chatgptJWT := makeBridgeTestJWT(map[string]any{
+		"exp": time.Now().Add(48 * time.Hour).Unix(),
+		"https://api.openai.com/profile": map[string]any{
+			"email": "codex.user@example.com",
+		},
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_plan_type":  "plus",
+			"chatgpt_account_id": "org_123",
+		},
+	})
+	codebuddyJWT := makeBridgeTestJWT(map[string]any{
+		"iss":   "https://www.codebuddy.cn",
+		"email": "dev.cb@example.com",
+		"uid":   "u_cb_1",
+	})
+	codebuddyAPIKey := "ck_live_CodeBuddyBridgeSecret123456"
+
+	chatgptVerifyOK := true
+	var lastChatGPTPayload, lastCodeBuddyContent, lastCodeBuddyRegion string
+
+	chatgptHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/accounts/import":
+			var in struct {
+				Payload string `json:"payload"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			lastChatGPTPayload = in.Payload
+			writeAuthJSON(w, http.StatusOK, map[string]any{"added": 1, "updated": 0, "failed": 0})
+		case r.Method == http.MethodGet && r.URL.Path == "/accounts":
+			writeAuthJSON(w, http.StatusOK, map[string]any{
+				"accounts": []map[string]any{
+					{
+						"id":           "cg_acc_1",
+						"email":        "codex.user@example.com",
+						"name":         "codex.user@example.com",
+						"token_masked": maskBridgeSecret(chatgptJWT),
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/accounts/cg_acc_1/test":
+			if chatgptVerifyOK {
+				writeAuthJSON(w, http.StatusOK, map[string]any{"ok": true, "email": "codex.user@example.com"})
+			} else {
+				writeAuthJSON(w, http.StatusOK, map[string]any{"ok": false, "error": "403 challenge for " + chatgptJWT})
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	codebuddyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/accounts/import":
+			var in struct {
+				Content string `json:"content"`
+				Region  string `json:"region"`
+			}
+			_ = json.NewDecoder(r.Body).Decode(&in)
+			lastCodeBuddyContent = in.Content
+			lastCodeBuddyRegion = in.Region
+			masked := maskBridgeSecret(codebuddyJWT)
+			if strings.HasPrefix(in.Content, "ck_") {
+				masked = maskBridgeSecret(in.Content)
+			}
+			writeAuthJSON(w, http.StatusOK, map[string]any{
+				"ok":      true,
+				"added":   1,
+				"updated": 0,
+				"accounts": []map[string]any{
+					{
+						"id":                "cb_acc_1",
+						"name":              "dev.cb@example.com",
+						"email":             "dev.cb@example.com",
+						"region":            "cn",
+						"credential_masked": masked,
+					},
+				},
+			})
+		case r.Method == http.MethodPost && r.URL.Path == "/accounts/cb_acc_1/test":
+			writeAuthJSON(w, http.StatusOK, map[string]any{"id": "cb_acc_1", "ok": true, "latency_ms": 64})
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	srv, store, _, _ := newBridgeTestAdminServer(t, map[ProviderID]http.Handler{
+		"chatgpt":   chatgptHandler,
+		"codebuddy": codebuddyHandler,
+	})
+	h := srv.Handler()
+	_, code, _, _ := srv.bridge.IssuePairCode()
+	token, _, err := srv.bridge.ConsumePairCode(testExtOrigin, "profile-1", code, "2.2.0")
+	if err != nil {
+		t.Fatalf("consume code: %v", err)
+	}
+
+	// 1. Cookie sync is rejected for ChatGPT/CodeBuddy.
+	cookieReq := newLoopbackReq(http.MethodPost, "http://127.0.0.1:8081/api/hub/bridge/sync",
+		`{"provider":"chatgpt","kind":"cookie","value":"some-cookie"}`)
+	cookieReq.Header.Set("Origin", testExtOrigin)
+	cookieReq.Header.Set("Authorization", "Bearer "+token)
+	cookieReq.Header.Set("Content-Type", "application/json")
+	cookieRec := httptest.NewRecorder()
+	h.ServeHTTP(cookieRec, cookieReq)
+	if cookieRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for cookie sync on chatgpt, got %d", cookieRec.Code)
+	}
+
+	// 2. ChatGPT unverified save keeps provider disabled and scrubs inner JWT from verify_error!
+	chatgptVerifyOK = false
+	cgBody := fmt.Sprintf(`{"provider":"auto","value":%q}`, chatgptJWT)
+	req := newLoopbackReq(http.MethodPost, "http://127.0.0.1:8081/api/hub/bridge/sync", cgBody)
+	req.Header.Set("Origin", testExtOrigin)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chatgpt sync failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), chatgptJWT) {
+		t.Fatalf("chatgpt response leaked raw JWT: %s", rec.Body.String())
+	}
+	var cgRes BridgeSyncResult
+	_ = json.Unmarshal(rec.Body.Bytes(), &cgRes)
+	if cgRes.Provider != "chatgpt" || !cgRes.OK || cgRes.Verified == nil || *cgRes.Verified || cgRes.ProviderEnabled || !strings.Contains(cgRes.VerifyError, "***") {
+		t.Fatalf("unexpected unverified chatgpt result: %+v", cgRes)
+	}
+	if entry, _ := store.ProviderEntry("chatgpt"); entry.Enabled {
+		t.Fatalf("chatgpt must stay disabled when verification fails")
+	}
+
+	// 3. ChatGPT verified Codex JSON sync succeeds and auto-enables.
+	chatgptVerifyOK = true
+	codexPayload := fmt.Sprintf(`{"tokens":{"access_token":%q,"refresh_token":"rt_codex_secret"}}`, chatgptJWT)
+	req = newLoopbackReq(http.MethodPost, "http://127.0.0.1:8081/api/hub/bridge/sync",
+		fmt.Sprintf(`{"provider":"auto","kind":"oauth","value":%q}`, codexPayload))
+	req.Header.Set("Origin", testExtOrigin)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("chatgpt codex sync failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), chatgptJWT) || strings.Contains(rec.Body.String(), "rt_codex_secret") {
+		t.Fatalf("response leaked raw tokens: %s", rec.Body.String())
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &cgRes)
+	if !cgRes.OK || cgRes.Provider != "chatgpt" || cgRes.Verified == nil || !*cgRes.Verified || !cgRes.ProviderEnabled || cgRes.MaskedKey != maskBridgeSecret(chatgptJWT) {
+		t.Fatalf("unexpected verified chatgpt result: %+v", cgRes)
+	}
+	if !strings.Contains(lastChatGPTPayload, chatgptJWT) {
+		t.Fatalf("expected chatgpt import payload forwarded, got %q", lastChatGPTPayload)
+	}
+	if entry, _ := store.ProviderEntry("chatgpt"); !entry.Enabled {
+		t.Fatalf("chatgpt must auto-enable after verified sync")
+	}
+
+	// 4. CodeBuddy .info JSON auto-detect & sync (CN region) + ck_ API key auto-detect.
+	cbInfo := fmt.Sprintf(`{"auth":{"accessToken":%q,"refreshToken":"rt_cb_secret","domain":"www.codebuddy.cn"},"account":{"email":"dev.cb@example.com"}}`, codebuddyJWT)
+	req = newLoopbackReq(http.MethodPost, "http://127.0.0.1:8081/api/hub/bridge/sync",
+		fmt.Sprintf(`{"provider":"auto","value":%q}`, cbInfo))
+	req.Header.Set("Origin", testExtOrigin)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("codebuddy .info sync failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), codebuddyJWT) || strings.Contains(rec.Body.String(), "rt_cb_secret") {
+		t.Fatalf("codebuddy response leaked raw secrets: %s", rec.Body.String())
+	}
+	var cbRes BridgeSyncResult
+	_ = json.Unmarshal(rec.Body.Bytes(), &cbRes)
+	if !cbRes.OK || cbRes.Provider != "codebuddy" || cbRes.Verified == nil || !*cbRes.Verified || !cbRes.ProviderEnabled || cbRes.MaskedKey != maskBridgeSecret(codebuddyJWT) || lastCodeBuddyRegion != "cn" {
+		t.Fatalf("unexpected codebuddy .info sync result: %+v region=%q", cbRes, lastCodeBuddyRegion)
+	}
+
+	req = newLoopbackReq(http.MethodPost, "http://127.0.0.1:8081/api/hub/bridge/sync",
+		fmt.Sprintf(`{"provider":"auto","value":%q}`, codebuddyAPIKey))
+	req.Header.Set("Origin", testExtOrigin)
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("codebuddy ck_ sync failed: %d %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), codebuddyAPIKey) {
+		t.Fatalf("codebuddy response leaked raw ck_ key")
+	}
+	if lastCodeBuddyContent != codebuddyAPIKey {
+		t.Fatalf("expected ck_ key forwarded, got %q", lastCodeBuddyContent)
+	}
+}
+
+func TestBridgeLocalScanSupportsCodexAuthAndCodeBuddyCLI(t *testing.T) {
+	home := t.TempDir()
+	codexDir := filepath.Join(home, ".codex")
+	cbDir := filepath.Join(home, ".codebuddy")
+	cbCfgDir := filepath.Join(home, ".config", "codebuddy")
+	for _, d := range []string{codexDir, cbDir, cbCfgDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	codexJWT := makeBridgeTestJWT(map[string]any{
+		"exp": time.Now().Add(48 * time.Hour).Unix(),
+		"https://api.openai.com/profile": map[string]any{
+			"email": "local.codex@example.com",
+		},
+		"https://api.openai.com/auth": map[string]any{
+			"chatgpt_plan_type": "plus",
+		},
+	})
+	codexAuth := fmt.Sprintf("{\n  \"OPENAI_API_KEY\": null,\n  \"tokens\": {\n    \"access_token\": %q,\n    \"refresh_token\": \"rt_local_codex\",\n    \"account_id\": \"acc_codex_1\"\n  }\n}\n", codexJWT)
+	if err := os.WriteFile(filepath.Join(codexDir, "auth.json"), []byte(codexAuth), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cbJWT := makeBridgeTestJWT(map[string]any{"iss": "https://www.codebuddy.ai", "email": "local.cb@example.com"})
+	cbInfo := fmt.Sprintf("{\n  \"auth\": {\"accessToken\": %q, \"refreshToken\": \"rt_local_cb\", \"domain\": \"www.codebuddy.ai\"},\n  \"account\": {\"email\": \"local.cb@example.com\"}\n}\n", cbJWT)
+	if err := os.WriteFile(filepath.Join(cbDir, ".info"), []byte(cbInfo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Encrypted envelope at ~/.config/codebuddy/auth.json must be skipped cleanly without failing scan.
+	if err := os.WriteFile(filepath.Join(cbCfgDir, "auth.json"), []byte(`{"encrypted":"deadbeef","iv":"010203"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cbEnvKey := "ck_env_LocalCodeBuddyKey123456"
+
+	chatgptHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/accounts/import" {
+			writeAuthJSON(w, http.StatusOK, map[string]any{"added": 1, "updated": 0, "failed": 0})
+			return
+		}
+		if r.Method == http.MethodGet && r.URL.Path == "/accounts" {
+			writeAuthJSON(w, http.StatusOK, map[string]any{"accounts": []map[string]any{{"id": "cg_1", "email": "local.codex@example.com"}}})
+			return
+		}
+		http.NotFound(w, r)
+	})
+	codebuddyHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost && r.URL.Path == "/accounts/import" {
+			writeAuthJSON(w, http.StatusOK, map[string]any{
+				"ok":    true,
+				"added": 1,
+				"accounts": []map[string]any{
+					{"id": "cb_1", "name": "local.cb@example.com", "email": "local.cb@example.com"},
+				},
+			})
+			return
+		}
+		http.NotFound(w, r)
+	})
+
+	srv, store, _, _ := newBridgeTestAdminServer(t, map[ProviderID]http.Handler{
+		"chatgpt":   chatgptHandler,
+		"codebuddy": codebuddyHandler,
+	})
+	srv.localScanner = &LocalKeyScanner{
+		lookupEnv: func(k string) (string, bool) {
+			if k == "CODEBUDDY_API_KEY" {
+				return cbEnvKey, true
+			}
+			return "", false
+		},
+		homeDir: func() (string, error) { return home, nil },
+	}
+
+	h := srv.Handler()
+	cookie, csrf := loginTestAdmin(t, h)
+	req := newLoopbackReq(http.MethodPost, "http://127.0.0.1:8081/api/hub/bridge/scan-local", `{}`)
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("scan-local failed: %d %s", rec.Code, rec.Body.String())
+	}
+	bodyStr := rec.Body.String()
+	for _, secret := range []string{codexJWT, "rt_local_codex", cbJWT, "rt_local_cb", cbEnvKey} {
+		if strings.Contains(bodyStr, secret) {
+			t.Fatalf("scan-local leaked raw secret %q", secret)
+		}
+	}
+	var resp LocalScanResponse
+	_ = json.Unmarshal(rec.Body.Bytes(), &resp)
+	if resp.Found != 3 || resp.Added != 3 || resp.Failed != 0 {
+		t.Fatalf("unexpected scan-local counts: %+v", resp)
+	}
+	for _, pid := range []ProviderID{"chatgpt", "codebuddy"} {
+		if entry, ok := store.ProviderEntry(pid); !ok || entry.Enabled {
+			t.Fatalf("local scan must not auto-enable %s: ok=%v enabled=%v", pid, ok, entry.Enabled)
+		}
+	}
+}
+
+func TestBridgeLocalScanSupportsWorkBuddyCLI(t *testing.T) {
+	home := t.TempDir()
+	wbDir := filepath.Join(home, ".workbuddy")
+	if err := os.MkdirAll(wbDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	wbJWT := makeBridgeTestJWT(map[string]any{"iss": "https://www.workbuddy.ai", "email": "local.wb@example.com"})
+	wbInfo := fmt.Sprintf("{\n  \"auth\": {\"accessToken\": %q, \"refreshToken\": \"rt_local_wb\", \"domain\": \"www.workbuddy.ai\"},\n  \"account\": {\"email\": \"local.wb@example.com\"}\n}\n", wbJWT)
+	if err := os.WriteFile(filepath.Join(wbDir, ".info"), []byte(wbInfo), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	scanner := &LocalKeyScanner{
+		lookupEnv: func(string) (string, bool) { return "", false },
+		homeDir:   func() (string, error) { return home, nil },
+	}
+	candidates, _ := scanner.Scan()
+	found := false
+	for _, cand := range candidates {
+		if cand.Provider == "codebuddy" && cand.Kind == "oauth" && strings.Contains(cand.Value, "www.workbuddy.ai") {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("expected ~/.workbuddy/.info candidate, got %+v", candidates)
 	}
 }

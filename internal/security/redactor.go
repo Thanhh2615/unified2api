@@ -66,6 +66,47 @@ func RedactURL(raw string) string {
 	return rendered
 }
 
+func proxySchemeRune(r byte) bool {
+	return (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '+' || r == '-' || r == '.'
+}
+
+// ScrubURLCredentials replaces userinfo in every "scheme://user:pass@host"
+// token embedded in text with "***" while preserving surrounding diagnostics.
+func ScrubURLCredentials(text string) string {
+	if text == "" || !strings.Contains(text, "://") {
+		return text
+	}
+	var out strings.Builder
+	out.Grow(len(text))
+	rest := text
+	for {
+		schemeEnd := strings.Index(rest, "://")
+		if schemeEnd < 0 {
+			out.WriteString(rest)
+			return out.String()
+		}
+		schemeStart := schemeEnd
+		for schemeStart > 0 && proxySchemeRune(rest[schemeStart-1]) {
+			schemeStart--
+		}
+		out.WriteString(rest[:schemeStart])
+		out.WriteString(rest[schemeStart : schemeEnd+3])
+
+		authority := rest[schemeEnd+3:]
+		end := strings.IndexAny(authority, "/?# \t\r\n\"'`")
+		if end < 0 {
+			end = len(authority)
+		}
+		segment := authority[:end]
+		if at := strings.LastIndexByte(segment, '@'); at > 0 {
+			out.WriteString("***")
+			segment = segment[at:]
+		}
+		out.WriteString(segment)
+		rest = authority[end:]
+	}
+}
+
 func parseProxyEntry(raw string) (string, bool) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "direct" || trimmed == "direct4" || trimmed == "direct6" {

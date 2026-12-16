@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"io/fs"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -219,7 +220,9 @@ func TestAdminAuthCSRFSettingsKeysUpdatesAndPlayground(t *testing.T) {
 		HTTPClient: ghServer.Client(),
 		APIBaseURL: ghServer.URL,
 	})
+	var auditLog bytes.Buffer
 	srv, err := NewAdminServer(AdminServerOptions{
+		Logger:   slog.New(slog.NewJSONHandler(&auditLog, nil)),
 		Store:    store,
 		Registry: reg,
 		Auth:     auth,
@@ -322,6 +325,45 @@ func TestAdminAuthCSRFSettingsKeysUpdatesAndPlayground(t *testing.T) {
 	}
 	if err := json.Unmarshal(rec.Body.Bytes(), &createdKey); err != nil || createdKey.RawKey == "" || createdKey.Key.ID == "" {
 		t.Fatalf("unexpected created key payload: err=%v body=%s", err, rec.Body.String())
+	}
+
+	// API key reveal requires CSRF and valid admin password.
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(http.MethodPost, "/api/hub/api-keys/"+createdKey.Key.ID+"/reveal", `{"password":"correct-horse-battery"}`, false))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST api-key reveal without CSRF status = %d, want 403", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(http.MethodPost, "/api/hub/api-keys/"+createdKey.Key.ID+"/reveal", `{"password":"wrong-password"}`, true))
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST api-key reveal wrong password status = %d, want 403", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(http.MethodPost, "/api/hub/api-keys/nonexistent-key/reveal", `{"password":"correct-horse-battery"}`, true))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("POST api-key reveal missing key status = %d, want 404", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, authedReq(http.MethodPost, "/api/hub/api-keys/"+createdKey.Key.ID+"/reveal", `{"password":"correct-horse-battery"}`, true))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST api-key reveal status = %d, body=%s", rec.Code, rec.Body.String())
+	}
+	if gotCC := rec.Header().Get("Cache-Control"); gotCC != "no-store" {
+		t.Fatalf("POST api-key reveal Cache-Control = %q, want no-store", gotCC)
+	}
+	var revealedKey struct {
+		ID     string `json:"id"`
+		RawKey string `json:"raw_key"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &revealedKey); err != nil || revealedKey.RawKey != createdKey.RawKey || revealedKey.ID != createdKey.Key.ID {
+		t.Fatal("revealed key does not match the created key")
+	}
+	logs := auditLog.String()
+	if strings.Count(logs, `"event":"api_key_revealed"`) != 1 || !strings.Contains(logs, `"key_id":"`+createdKey.Key.ID+`"`) {
+		t.Error("expected one audit event for the successful reveal only")
+	}
+	if strings.Contains(logs, createdKey.RawKey) || strings.Contains(logs, "correct-horse-battery") || strings.Contains(logs, "wrong-password") {
+		t.Error("reveal audit log must not contain credentials")
 	}
 
 	rec = httptest.NewRecorder()
@@ -1163,5 +1205,92 @@ func TestAdminHealthzBootIDAndRestartEndpoint(t *testing.T) {
 	manRec := doStandalone(http.MethodPost, "/api/hub/restart", `{}`, true)
 	if manRec.Code != http.StatusOK || !strings.Contains(manRec.Body.String(), `"restarting":false`) || !strings.Contains(manRec.Body.String(), `"manual":true`) || !strings.Contains(manRec.Body.String(), `"manual_restart_required"`) {
 		t.Fatalf("standalone restart unexpected: %d %s", manRec.Code, manRec.Body.String())
+	}
+}
+
+func TestAdminModelsFilterByProvider(t *testing.T) {
+	store := seedConfig(t, RootConfig{
+		Hub: HubConfig{
+			Auth:         AuthConfig{Username: "admin", Password: "correct-horse-battery"},
+			WebUIEnabled: true,
+		},
+	})
+	reg := NewRegistry()
+	geminiProv := &adminTestProvider{
+		mockGatewayProvider: &mockGatewayProvider{
+			id:      "gemini",
+			name:    "Gemini",
+			enabled: true,
+			models: []ProviderModel{
+				{ID: "gemini-3.8-flash", Name: "Gemini 3.8 Flash", OwnedBy: "google", Provider: "gemini"},
+				{ID: "gemini-only", Name: "Gemini Only", OwnedBy: "google", Provider: "gemini"},
+			},
+		},
+	}
+	cbProv := &adminTestProvider{
+		mockGatewayProvider: &mockGatewayProvider{
+			id:      "codebuddy",
+			name:    "CodeBuddy",
+			enabled: true,
+			models: []ProviderModel{
+				{ID: "deepseek-v4.1-flash", Name: "DeepSeek V4.1 Flash", OwnedBy: "codebuddy", Provider: "codebuddy"},
+				{ID: "gemini-3.8-flash", Name: "Gemini 3.8 Flash", OwnedBy: "codebuddy", Provider: "codebuddy"},
+			},
+		},
+	}
+	if err := reg.Register(geminiProv); err != nil {
+		t.Fatalf("register gemini: %v", err)
+	}
+	if err := reg.Register(cbProv); err != nil {
+		t.Fatalf("register codebuddy: %v", err)
+	}
+	srv, err := NewAdminServer(AdminServerOptions{
+		Store:    store,
+		Registry: reg,
+		Auth:     NewAuthManager(store, nil),
+		Keys:     NewKeyStore(store),
+	})
+	if err != nil {
+		t.Fatalf("NewAdminServer: %v", err)
+	}
+
+	// Login to get authenticated session cookie.
+	loginReq := httptest.NewRequest(http.MethodPost, "/api/hub/auth/login", strings.NewReader(`{"username":"admin","password":"correct-horse-battery"}`))
+	loginReq.Header.Set("Content-Type", "application/json")
+	loginRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(loginRec, loginReq)
+	if loginRec.Code != http.StatusOK {
+		t.Fatalf("login status=%d body=%s", loginRec.Code, loginRec.Body.String())
+	}
+	cookies := loginRec.Result().Cookies()
+
+	// Scoped request: GET /api/hub/models?provider=codebuddy must return ONLY codebuddy models
+	// with provider="codebuddy" and providers=["codebuddy"] (never gemini+codebuddy or gemini-only).
+	req := httptest.NewRequest(http.MethodGet, "/api/hub/models?provider=codebuddy", nil)
+	for _, c := range cookies {
+		req.AddCookie(c)
+	}
+	rec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /api/hub/models?provider=codebuddy status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var payload struct {
+		Models []struct {
+			ID        string   `json:"id"`
+			Provider  string   `json:"provider"`
+			Providers []string `json:"providers"`
+		} `json:"models"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode models: %v", err)
+	}
+	if len(payload.Models) != 2 {
+		t.Fatalf("expected 2 codebuddy models, got %d: %+v", len(payload.Models), payload.Models)
+	}
+	for _, m := range payload.Models {
+		if m.Provider != "codebuddy" || len(m.Providers) != 1 || m.Providers[0] != "codebuddy" {
+			t.Fatalf("expected provider=codebuddy & providers=[codebuddy] for %s, got provider=%q providers=%v", m.ID, m.Provider, m.Providers)
+		}
 	}
 }

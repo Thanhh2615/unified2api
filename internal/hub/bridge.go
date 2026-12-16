@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -558,6 +559,91 @@ func maskBridgeSecret(secret string) string {
 	return s[:6] + "..." + s[len(s)-4:]
 }
 
+var bridgeSupportedProviders = []string{
+	"claude",
+	"gemini",
+	"chatgpt",
+	"codebuddy",
+	"openrouter",
+	"cloudflare",
+	"nvidia-nim",
+	"cmdcode",
+}
+
+func decodeBridgeJWTClaims(token string) map[string]any {
+	parts := strings.Split(strings.TrimSpace(token), ".")
+	if len(parts) != 3 || parts[1] == "" {
+		return nil
+	}
+	raw, err := base64.RawURLEncoding.DecodeString(parts[1])
+	if err != nil {
+		padded := parts[1] + strings.Repeat("=", (4-len(parts[1])%4)%4)
+		raw, err = base64.URLEncoding.DecodeString(padded)
+		if err != nil {
+			return nil
+		}
+	}
+	var claims map[string]any
+	if err := json.Unmarshal(raw, &claims); err != nil {
+		return nil
+	}
+	return claims
+}
+
+func classifyBridgeJWT(token string) ProviderID {
+	claims := decodeBridgeJWTClaims(token)
+	if len(claims) == 0 {
+		return ""
+	}
+	if _, ok := claims["https://api.openai.com/auth"]; ok {
+		return "chatgpt"
+	}
+	if _, ok := claims["https://api.openai.com/profile"]; ok {
+		return "chatgpt"
+	}
+	if iss, _ := claims["iss"].(string); iss != "" {
+		lower := strings.ToLower(iss)
+		switch {
+		case strings.Contains(lower, "openai.com"), strings.Contains(lower, "chatgpt.com"):
+			return "chatgpt"
+		case strings.Contains(lower, "codebuddy.ai"), strings.Contains(lower, "codebuddy.cn"), strings.Contains(lower, "workbuddy"), strings.Contains(lower, "copilot.tencent.com"):
+			return "codebuddy"
+		}
+	}
+	return ""
+}
+
+func detectBridgeJSONCredential(raw string) (ProviderID, string) {
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(raw), &obj); err != nil {
+		return "", ""
+	}
+	if apiKey := firstNonEmptyStringField(obj, "api_key", "apiKey"); strings.HasPrefix(apiKey, "ck_") && len(apiKey) >= 16 {
+		return "codebuddy", "api_key"
+	}
+	if authMap, ok := obj["auth"].(map[string]any); ok && authMap != nil {
+		if tok := firstNonEmptyStringField(authMap, "accessToken", "access_token", "bearer_token", "token", "refreshToken", "refresh_token"); tok != "" {
+			return "codebuddy", "oauth"
+		}
+	}
+	if tokensMap, ok := obj["tokens"].(map[string]any); ok && tokensMap != nil {
+		if tok := firstNonEmptyStringField(tokensMap, "access_token", "accessToken", "token"); tok != "" {
+			return "chatgpt", "oauth"
+		}
+	}
+	if tok := firstNonEmptyStringField(obj, "access_token", "accessToken", "bearer_token", "token"); tok != "" {
+		if pid := classifyBridgeJWT(tok); pid != "" {
+			return pid, "oauth"
+		}
+		if domain := strings.ToLower(firstNonEmptyStringField(obj, "domain", "issuer")); domain != "" {
+			if strings.Contains(domain, "codebuddy") || strings.Contains(domain, "workbuddy") || strings.Contains(domain, "copilot.tencent.com") {
+				return "codebuddy", "oauth"
+			}
+		}
+	}
+	return "", ""
+}
+
 func detectBridgeProviderByValue(value string) (ProviderID, string) {
 	v := strings.TrimSpace(value)
 	switch {
@@ -571,18 +657,22 @@ func detectBridgeProviderByValue(value string) (ProviderID, string) {
 		return "nvidia-nim", "api_key"
 	case strings.HasPrefix(v, "cc_") && len(v) >= 20:
 		return "cmdcode", "api_key"
+	case strings.HasPrefix(v, "ck_") && len(v) >= 16:
+		return "codebuddy", "api_key"
+	case strings.HasPrefix(v, "{"):
+		return detectBridgeJSONCredential(v)
+	case strings.Count(v, ".") == 2 && len(v) > 30:
+		if pid := classifyBridgeJWT(v); pid != "" {
+			return pid, "oauth"
+		}
+		return "", ""
 	default:
 		return "", ""
 	}
 }
 
 func isSupportedBridgeProvider(pid ProviderID) bool {
-	switch pid {
-	case "claude", "gemini", "openrouter", "cloudflare", "nvidia-nim", "cmdcode":
-		return true
-	default:
-		return false
-	}
+	return slices.Contains(bridgeSupportedProviders, string(pid))
 }
 
 func (s *AdminServer) bridgeURL() string {
@@ -737,7 +827,7 @@ func (s *AdminServer) handleBridgeHealth(w http.ResponseWriter, r *http.Request)
 		ClientID:      match.ClientID,
 		PairedAt:      match.PairedAt,
 		BridgeURL:     s.bridgeURL(),
-		Providers:     []string{"claude", "gemini", "openrouter", "cloudflare", "nvidia-nim", "cmdcode"},
+		Providers:     slices.Clone(bridgeSupportedProviders),
 	})
 }
 
@@ -805,7 +895,7 @@ func (s *AdminServer) handleBridgePair(w http.ResponseWriter, r *http.Request) {
 		"client_id":      clientID,
 		"bridge_url":     s.bridgeURL(),
 		"server_version": buildinfo.Version,
-		"providers":      []string{"claude", "gemini", "openrouter", "cloudflare", "nvidia-nim", "cmdcode"},
+		"providers":      slices.Clone(bridgeSupportedProviders),
 	})
 }
 
@@ -961,12 +1051,73 @@ type bridgeCredentialInput struct {
 	StillValid func() bool
 }
 
+func normalizeBridgeCredentialValue(pid ProviderID, raw string) string {
+	trimmed := strings.TrimSpace(strings.TrimPrefix(raw, "\uFEFF"))
+	if trimmed == "" {
+		return ""
+	}
+	if (pid == "" || pid == "auto" || pid == "chatgpt" || pid == "codebuddy") &&
+		(strings.HasPrefix(trimmed, "{") || strings.HasPrefix(trimmed, "[")) {
+		var buf bytes.Buffer
+		if err := json.Compact(&buf, []byte(trimmed)); err == nil {
+			return buf.String()
+		}
+	}
+	return trimmed
+}
+
+func extractBridgeSecretTokens(val string) (primary string, all []string) {
+	trimmed := strings.TrimSpace(val)
+	if !strings.HasPrefix(trimmed, "{") {
+		return trimmed, []string{trimmed}
+	}
+	var obj map[string]any
+	if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+		return trimmed, []string{trimmed}
+	}
+	secretKeys := []string{
+		"access_token", "accessToken", "bearer_token", "token",
+		"refresh_token", "refreshToken", "id_token", "idToken",
+		"api_key", "apiKey",
+	}
+	collectFrom := func(m map[string]any) {
+		if m == nil {
+			return
+		}
+		for _, k := range secretKeys {
+			if s, ok := m[k].(string); ok {
+				if st := strings.TrimSpace(s); len(st) >= 8 {
+					if primary == "" {
+						primary = st
+					}
+					all = append(all, st)
+				}
+			}
+		}
+	}
+	collectFrom(obj)
+	if authMap, ok := obj["auth"].(map[string]any); ok {
+		collectFrom(authMap)
+	}
+	if tokensMap, ok := obj["tokens"].(map[string]any); ok {
+		collectFrom(tokensMap)
+	}
+	if credsMap, ok := obj["credentials"].(map[string]any); ok {
+		collectFrom(credsMap)
+	}
+	if primary == "" {
+		primary = trimmed
+	}
+	all = append(all, trimmed)
+	return primary, all
+}
+
 func (s *AdminServer) syncBridgeCredential(ctx context.Context, in bridgeCredentialInput) (BridgeSyncResult, int) {
-	val := strings.TrimSpace(in.Value)
+	pid := in.Provider
+	val := normalizeBridgeCredentialValue(pid, in.Value)
 	if val == "" || strings.ContainsAny(val, "\r\n") {
 		return BridgeSyncResult{OK: false, Status: "invalid", Message: "Credential value is required."}, http.StatusBadRequest
 	}
-	pid := in.Provider
 	kind := in.Kind
 	if pid == "" || pid == "auto" {
 		detectedPID, detectedKind := detectBridgeProviderByValue(val)
@@ -988,7 +1139,7 @@ func (s *AdminServer) syncBridgeCredential(ctx context.Context, in bridgeCredent
 		return BridgeSyncResult{OK: false, Provider: "gemini", Status: "invalid", Message: "Gemini bridge sync requires kind=cookie (a signed-in gemini.google.com cookie jar)."}, http.StatusBadRequest
 	}
 	if pid != "claude" && pid != "gemini" && kind == "cookie" {
-		return BridgeSyncResult{OK: false, Provider: string(pid), Status: "invalid", Message: "Only Claude and Gemini accept cookie sync; API key providers require kind=api_key."}, http.StatusBadRequest
+		return BridgeSyncResult{OK: false, Provider: string(pid), Status: "invalid", Message: "Only Claude and Gemini accept cookie sync; API key and OAuth providers require api_key or oauth."}, http.StatusBadRequest
 	}
 	if _, registered := s.providerAdmins[pid]; !registered {
 		return BridgeSyncResult{OK: false, Provider: string(pid), Status: "failed", Message: "Provider is not registered."}, http.StatusNotFound
@@ -999,12 +1150,19 @@ func (s *AdminServer) syncBridgeCredential(ctx context.Context, in bridgeCredent
 		return BridgeSyncResult{OK: false, Provider: string(pid), Status: "invalid", Message: "Bridge token was revoked."}, http.StatusUnauthorized
 	}
 
-	masked := maskBridgeSecret(val)
+	primarySecret, allSecrets := extractBridgeSecretTokens(val)
+	masked := maskBridgeSecret(primarySecret)
 	scrub := func(msg string) string {
 		if msg == "" {
 			return ""
 		}
-		return strings.ReplaceAll(strings.TrimSpace(msg), val, "***")
+		out := strings.TrimSpace(msg)
+		for _, sec := range allSecrets {
+			if len(sec) >= 8 {
+				out = strings.ReplaceAll(out, sec, "***")
+			}
+		}
+		return out
 	}
 
 	var res BridgeSyncResult
@@ -1018,6 +1176,10 @@ func (s *AdminServer) syncBridgeCredential(ctx context.Context, in bridgeCredent
 		res, httpStatus = s.syncClaudeCookie(ctx, val, masked, scrub)
 	case "gemini":
 		res, httpStatus = s.syncGeminiCookie(ctx, in, val, masked, scrub)
+	case "chatgpt":
+		res, httpStatus = s.syncChatGPTCredential(ctx, in, val, masked, scrub)
+	case "codebuddy":
+		res, httpStatus = s.syncCodeBuddyCredential(ctx, in, val, masked, scrub)
 	case "cloudflare":
 		res, httpStatus = s.syncCloudflareKey(ctx, in, val, masked, scrub)
 	case "cmdcode":
@@ -1032,9 +1194,9 @@ func (s *AdminServer) syncBridgeCredential(ctx context.Context, in bridgeCredent
 	//   or failed/unverified saves MUST NOT bypass verification and auto-enable the provider.
 	// - When verification is intentionally disabled (local scan), allow auto-enabling newly added keys.
 	canAutoEnable := res.OK && in.AutoEnable && (res.Status == "added" ||
-		// Gemini enables on the first fresh cookie too, not just on a brand-new row:
-		// a pool that already holds an expired account still needs the provider on.
-		(pid == "gemini" && res.Status == "updated")) &&
+		// Session-rotated pools enable on verified updates too so an existing stale account
+		// doesn't leave the provider stuck disabled after a fresh extension sync.
+		((pid == "gemini" || pid == "chatgpt" || pid == "codebuddy") && res.Status == "updated")) &&
 		((in.Verify && res.Verified != nil && *res.Verified) || (!in.Verify && (res.Verified == nil || *res.Verified)))
 	if pid == "gemini" && !geminiCookieCanAutoEnable(val) {
 		// The design gate is explicit: only a cookie carrying both __Secure-1PSID
@@ -1097,14 +1259,13 @@ func (s *AdminServer) callProviderAdminJSON(ctx context.Context, pid ProviderID,
 	return cw.status, cw.buf.Bytes(), nil
 }
 
-func (s *AdminServer) testFreeKitKey(ctx context.Context, pid ProviderID, keyID string, scrub func(string) string) (*bool, int64, string) {
-	if strings.TrimSpace(keyID) == "" {
-		return nil, 0, ""
-	}
-	code, body, err := s.callProviderAdminJSON(ctx, pid, http.MethodPost, "/keys/"+keyID+"/test", map[string]any{})
+func (s *AdminServer) testProviderVerifyEndpoint(ctx context.Context, pid ProviderID, subPath, fallbackErr string, scrub func(string) string) (*bool, int64, string) {
+	started := time.Now()
+	code, body, err := s.callProviderAdminJSON(ctx, pid, http.MethodPost, subPath, map[string]any{})
+	elapsed := time.Since(started).Milliseconds()
 	if err != nil {
 		f := false
-		return &f, 0, "Verification request failed."
+		return &f, elapsed, "Verification request failed."
 	}
 	if code == http.StatusNotFound {
 		// Stub or provider without /test route: treat verification as unattempted rather than false failure.
@@ -1117,14 +1278,25 @@ func (s *AdminServer) testFreeKitKey(ctx context.Context, pid ProviderID, keyID 
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
 		ok := code >= 200 && code < 300
-		return &ok, 0, scrub(extractProviderErrorMessage(body, ""))
+		return &ok, elapsed, scrub(extractProviderErrorMessage(body, ""))
 	}
 	ok := parsed.OK && code >= 200 && code < 300
+	latency := parsed.LatencyMS
+	if latency <= 0 {
+		latency = elapsed
+	}
 	errMsg := scrub(parsed.Error)
 	if !ok && errMsg == "" {
-		errMsg = scrub(extractProviderErrorMessage(body, "Upstream key verification failed."))
+		errMsg = scrub(extractProviderErrorMessage(body, fallbackErr))
 	}
-	return &ok, parsed.LatencyMS, errMsg
+	return &ok, latency, errMsg
+}
+
+func (s *AdminServer) testFreeKitKey(ctx context.Context, pid ProviderID, keyID string, scrub func(string) string) (*bool, int64, string) {
+	if strings.TrimSpace(keyID) == "" {
+		return nil, 0, ""
+	}
+	return s.testProviderVerifyEndpoint(ctx, pid, "/keys/"+keyID+"/test", "Upstream key verification failed.", scrub)
 }
 
 func extractCreatedKeyIDAndName(body []byte, fallbackName string) (string, string) {
@@ -1710,29 +1882,296 @@ func (s *AdminServer) testCmdCodeAccount(ctx context.Context, accountID string, 
 	if strings.TrimSpace(accountID) == "" {
 		return nil, 0, ""
 	}
-	code, body, err := s.callProviderAdminJSON(ctx, "cmdcode", http.MethodPost, "/accounts/"+accountID+"/test", map[string]any{})
+	return s.testProviderVerifyEndpoint(ctx, "cmdcode", "/accounts/"+accountID+"/test", "Command Code account verification failed.", scrub)
+}
+
+func extractChatGPTEmailHint(val string) string {
+	trimmed := strings.TrimSpace(val)
+	var accessToken, emailHint string
+	if strings.HasPrefix(trimmed, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(trimmed), &obj) == nil {
+			emailHint = firstNonEmptyStringField(obj, "email")
+			if tokens, ok := obj["tokens"].(map[string]any); ok && tokens != nil {
+				accessToken = firstNonEmptyStringField(tokens, "access_token", "accessToken", "token")
+			}
+			if accessToken == "" {
+				if creds, ok := obj["credentials"].(map[string]any); ok && creds != nil {
+					accessToken = firstNonEmptyStringField(creds, "access_token", "accessToken", "token")
+				}
+			}
+			if accessToken == "" {
+				accessToken = firstNonEmptyStringField(obj, "access_token", "accessToken", "token")
+			}
+		}
+	} else {
+		accessToken = trimmed
+	}
+	if claims := decodeBridgeJWTClaims(accessToken); len(claims) > 0 {
+		if prof, ok := claims["https://api.openai.com/profile"].(map[string]any); ok {
+			if email := firstNonEmptyStringField(prof, "email"); email != "" {
+				return strings.ToLower(email)
+			}
+		}
+		if email := firstNonEmptyStringField(claims, "email"); email != "" {
+			return strings.ToLower(email)
+		}
+	}
+	return strings.ToLower(emailHint)
+}
+
+func (s *AdminServer) syncChatGPTCredential(ctx context.Context, in bridgeCredentialInput, val, masked string, scrub func(string) string) (BridgeSyncResult, int) {
+	code, body, err := s.callProviderAdminJSON(ctx, "chatgpt", http.MethodPost, "/accounts/import", map[string]string{
+		"payload": val,
+	})
 	if err != nil {
-		f := false
-		return &f, 0, "Verification request failed."
+		return BridgeSyncResult{OK: false, Provider: "chatgpt", Status: "failed", MaskedKey: masked, Message: "Failed to import ChatGPT account."}, http.StatusBadGateway
 	}
-	if code == http.StatusNotFound {
-		return nil, 0, ""
+	if code < 200 || code >= 300 {
+		outStatus := http.StatusBadRequest
+		if code >= 500 {
+			outStatus = http.StatusBadGateway
+		}
+		return BridgeSyncResult{
+			OK:        false,
+			Provider:  "chatgpt",
+			Status:    "failed",
+			MaskedKey: masked,
+			Message:   scrub(extractProviderErrorMessage(body, "ChatGPT credential rejected.")),
+		}, outStatus
 	}
+
 	var parsed struct {
-		OK        bool   `json:"ok"`
-		LatencyMS int64  `json:"latency_ms"`
-		Error     string `json:"error"`
+		Added   int      `json:"added"`
+		Updated int      `json:"updated"`
+		Failed  int      `json:"failed"`
+		Errors  []string `json:"errors"`
 	}
 	if err := json.Unmarshal(body, &parsed); err != nil {
-		ok := code >= 200 && code < 300
-		return &ok, 0, scrub(extractProviderErrorMessage(body, ""))
+		return BridgeSyncResult{OK: false, Provider: "chatgpt", Status: "failed", MaskedKey: masked, Message: "Invalid response from ChatGPT import."}, http.StatusBadGateway
 	}
-	ok := parsed.OK && code >= 200 && code < 300
-	errMsg := scrub(parsed.Error)
-	if !ok && errMsg == "" {
-		errMsg = scrub(extractProviderErrorMessage(body, "Command Code account verification failed."))
+	if parsed.Added == 0 && parsed.Updated == 0 {
+		msg := "ChatGPT credential import rejected."
+		if len(parsed.Errors) > 0 && strings.TrimSpace(parsed.Errors[0]) != "" {
+			msg = parsed.Errors[0]
+		}
+		return BridgeSyncResult{OK: false, Provider: "chatgpt", Status: "failed", MaskedKey: masked, Message: scrub(msg)}, http.StatusBadRequest
 	}
-	return &ok, parsed.LatencyMS, errMsg
+
+	status := "added"
+	if parsed.Added == 0 && parsed.Updated > 0 {
+		if in.Source != "extension" {
+			status = "exists"
+		} else {
+			status = "updated"
+		}
+	}
+
+	emailHint := extractChatGPTEmailHint(val)
+	label := strings.TrimSpace(in.Label)
+	if label == "" {
+		label = emailHint
+	}
+	if label == "" {
+		label = strings.TrimSpace(in.Name)
+	}
+
+	var credID string
+	if listCode, listBody, listErr := s.callProviderAdminJSON(ctx, "chatgpt", http.MethodGet, "/accounts", nil); listErr == nil && listCode == http.StatusOK {
+		var listResp struct {
+			Accounts []struct {
+				ID          string `json:"id"`
+				Email       string `json:"email"`
+				Name        string `json:"name"`
+				TokenMasked string `json:"token_masked"`
+			} `json:"accounts"`
+		}
+		if json.Unmarshal(listBody, &listResp) == nil && len(listResp.Accounts) > 0 {
+			for _, acc := range listResp.Accounts {
+				if (emailHint != "" && strings.EqualFold(strings.TrimSpace(acc.Email), emailHint)) ||
+					(masked != "" && acc.TokenMasked == masked) {
+					credID = strings.TrimSpace(acc.ID)
+					if e := strings.TrimSpace(acc.Email); e != "" {
+						label = e
+					} else if n := strings.TrimSpace(acc.Name); n != "" && label == "" {
+						label = n
+					}
+					break
+				}
+			}
+			if credID == "" && len(listResp.Accounts) == 1 {
+				acc := listResp.Accounts[0]
+				credID = strings.TrimSpace(acc.ID)
+				if label == "" {
+					label = firstNonEmptyStringField(map[string]any{"email": acc.Email, "name": acc.Name}, "email", "name")
+				}
+			}
+		}
+	}
+
+	res := BridgeSyncResult{
+		OK:           true,
+		Provider:     "chatgpt",
+		Status:       status,
+		CredentialID: credID,
+		Label:        label,
+		MaskedKey:    masked,
+	}
+	if in.Verify && credID != "" {
+		res.Verified, res.VerifyLatencyMS, res.VerifyError = s.testProviderVerifyEndpoint(
+			ctx,
+			"chatgpt",
+			"/accounts/"+credID+"/test",
+			"ChatGPT account verification failed.",
+			scrub,
+		)
+	}
+	return res, http.StatusOK
+}
+
+func extractCodeBuddyHints(val string) (region string, email string, name string) {
+	trimmed := strings.TrimSpace(val)
+	if !strings.HasPrefix(trimmed, "{") {
+		if claims := decodeBridgeJWTClaims(trimmed); len(claims) > 0 {
+			iss := strings.ToLower(firstNonEmptyStringField(claims, "iss"))
+			if strings.Contains(iss, "codebuddy.cn") || strings.Contains(iss, "workbuddy.cn") || strings.Contains(iss, "copilot.tencent.com") {
+				region = "cn"
+			}
+			email = firstNonEmptyStringField(claims, "email")
+			name = firstNonEmptyStringField(claims, "preferred_username", "name")
+		}
+		return region, email, name
+	}
+	var obj map[string]any
+	if json.Unmarshal([]byte(trimmed), &obj) != nil {
+		return "", "", ""
+	}
+	region = strings.ToLower(firstNonEmptyStringField(obj, "region"))
+	email = firstNonEmptyStringField(obj, "email")
+	name = firstNonEmptyStringField(obj, "name")
+	if acctMap, ok := obj["account"].(map[string]any); ok && acctMap != nil {
+		if email == "" {
+			email = firstNonEmptyStringField(acctMap, "email")
+		}
+		if name == "" {
+			name = firstNonEmptyStringField(acctMap, "nickname", "label")
+		}
+	}
+	domain := strings.ToLower(firstNonEmptyStringField(obj, "domain"))
+	if authMap, ok := obj["auth"].(map[string]any); ok && authMap != nil {
+		if d := strings.ToLower(firstNonEmptyStringField(authMap, "domain", "issuer")); d != "" {
+			domain = d
+		}
+	}
+	if region == "" && (strings.Contains(domain, "codebuddy.cn") || strings.Contains(domain, "workbuddy.cn") || strings.Contains(domain, "copilot.tencent.com")) {
+		region = "cn"
+	}
+	return region, email, name
+}
+
+func (s *AdminServer) syncCodeBuddyCredential(ctx context.Context, in bridgeCredentialInput, val, masked string, scrub func(string) string) (BridgeSyncResult, int) {
+	regionHint, emailHint, nameHint := extractCodeBuddyHints(val)
+	payload := map[string]any{"content": val}
+	if regionHint != "" {
+		payload["region"] = regionHint
+	}
+	code, body, err := s.callProviderAdminJSON(ctx, "codebuddy", http.MethodPost, "/accounts/import", payload)
+	if err != nil {
+		return BridgeSyncResult{OK: false, Provider: "codebuddy", Status: "failed", MaskedKey: masked, Message: "Failed to import CodeBuddy credential."}, http.StatusBadGateway
+	}
+	if code < 200 || code >= 300 {
+		outStatus := http.StatusBadRequest
+		if code >= 500 {
+			outStatus = http.StatusBadGateway
+		}
+		return BridgeSyncResult{
+			OK:        false,
+			Provider:  "codebuddy",
+			Status:    "failed",
+			MaskedKey: masked,
+			Message:   scrub(extractProviderErrorMessage(body, "CodeBuddy credential rejected.")),
+		}, outStatus
+	}
+
+	var parsed struct {
+		OK       bool `json:"ok"`
+		Added    int  `json:"added"`
+		Updated  int  `json:"updated"`
+		Accounts []struct {
+			ID               string `json:"id"`
+			Name             string `json:"name"`
+			Email            string `json:"email"`
+			Region           string `json:"region"`
+			CredentialMasked string `json:"credential_masked"`
+		} `json:"accounts"`
+	}
+	if err := json.Unmarshal(body, &parsed); err != nil {
+		return BridgeSyncResult{OK: false, Provider: "codebuddy", Status: "failed", MaskedKey: masked, Message: "Invalid response from CodeBuddy import."}, http.StatusBadGateway
+	}
+	if parsed.Added == 0 && parsed.Updated == 0 {
+		return BridgeSyncResult{OK: false, Provider: "codebuddy", Status: "failed", MaskedKey: masked, Message: "CodeBuddy credential import rejected."}, http.StatusBadRequest
+	}
+
+	status := "added"
+	if parsed.Added == 0 && parsed.Updated > 0 {
+		if in.Source != "extension" {
+			status = "exists"
+		} else {
+			status = "updated"
+		}
+	}
+
+	var credID string
+	label := strings.TrimSpace(in.Label)
+	if label == "" {
+		label = emailHint
+	}
+	if label == "" {
+		label = nameHint
+	}
+	if label == "" {
+		label = strings.TrimSpace(in.Name)
+	}
+
+	for _, acc := range parsed.Accounts {
+		if (masked != "" && acc.CredentialMasked == masked) ||
+			(emailHint != "" && strings.EqualFold(strings.TrimSpace(acc.Email), emailHint)) ||
+			(nameHint != "" && strings.EqualFold(strings.TrimSpace(acc.Name), nameHint)) {
+			credID = strings.TrimSpace(acc.ID)
+			if e := strings.TrimSpace(acc.Email); e != "" {
+				label = e
+			} else if n := strings.TrimSpace(acc.Name); n != "" {
+				label = n
+			}
+			break
+		}
+	}
+	if credID == "" && len(parsed.Accounts) > 0 {
+		last := parsed.Accounts[len(parsed.Accounts)-1]
+		credID = strings.TrimSpace(last.ID)
+		if label == "" {
+			label = firstNonEmptyStringField(map[string]any{"email": last.Email, "name": last.Name}, "email", "name")
+		}
+	}
+
+	res := BridgeSyncResult{
+		OK:           true,
+		Provider:     "codebuddy",
+		Status:       status,
+		CredentialID: credID,
+		Label:        label,
+		MaskedKey:    masked,
+	}
+	if in.Verify && credID != "" {
+		res.Verified, res.VerifyLatencyMS, res.VerifyError = s.testProviderVerifyEndpoint(
+			ctx,
+			"codebuddy",
+			"/accounts/"+credID+"/test",
+			"CodeBuddy account verification failed.",
+			scrub,
+		)
+	}
+	return res, http.StatusOK
 }
 
 func extractProviderErrorMessage(body []byte, fallback string) string {

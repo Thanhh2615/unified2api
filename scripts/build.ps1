@@ -1,11 +1,24 @@
 param(
-    [string]$Version = "dev",
+    [string]$Version = "",
     [string]$Output = "unified2api.exe",
-    [ValidateSet("dev", "production")][string]$Channel = "dev"
+    [ValidateSet("dev", "production")][string]$Channel = "production"
 )
 
 $ErrorActionPreference = "Stop"
 $repoRoot = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    $gitCmd = Get-Command git -ErrorAction SilentlyContinue
+    if ($null -ne $gitCmd) {
+        $resolvedTag = (& $gitCmd.Source -C $repoRoot describe --tags --abbrev=0 2>$null | Select-Object -First 1)
+        if ($LASTEXITCODE -eq 0 -and -not [string]::IsNullOrWhiteSpace($resolvedTag)) {
+            $Version = $resolvedTag.Trim()
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($Version)) {
+        $Version = "dev"
+    }
+}
+Write-Host "[build] Version=$Version Channel=$Channel Output=$Output"
 $webPkg = Join-Path $repoRoot "web\package.json"
 if (Test-Path $webPkg) {
     $npmCmd = Get-Command npm -ErrorAction SilentlyContinue

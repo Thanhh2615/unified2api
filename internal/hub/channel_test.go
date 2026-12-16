@@ -2,6 +2,8 @@ package hub
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -134,4 +136,80 @@ func TestResolveReleaseChannelPropagatesErrors(t *testing.T) {
 	if err != nil || ch != ChannelProduction {
 		t.Fatalf("ResolveReleaseChannel(production) = (%q, %v), want (production, nil)", ch, err)
 	}
+}
+
+func TestParseGitHubHostsActiveUser(t *testing.T) {
+	cases := []struct {
+		name string
+		yaml string
+		want string
+	}{
+		{
+			name: "multi-account github.com keyring format",
+			yaml: "github.com:\r\n    git_protocol: https\r\n    users:\r\n        DoDanhThanh:\r\n        Thanhh2615:\r\n    user: Thanhh2615\r\n",
+			want: "Thanhh2615",
+		},
+		{
+			name: "quoted user with inline comment",
+			yaml: "github.com:\n  user: \"Thanhh2615\" # active\n",
+			want: "Thanhh2615",
+		},
+		{
+			name: "enterprise host ignored in favor of github.com",
+			yaml: "ghe.internal.local:\n  user: Thanhh2615\ngithub.com:\n  git_protocol: https\n  user: client-user\n",
+			want: "client-user",
+		},
+		{
+			name: "nested user key inside users block is ignored",
+			yaml: "github.com:\n  users:\n    other:\n      user: Thanhh2615\n  git_protocol: https\n",
+			want: "",
+		},
+		{
+			name: "non-github host only returns empty",
+			yaml: "ghe.internal.local:\n  user: Thanhh2615\n",
+			want: "",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseGitHubHostsActiveUser(tc.yaml); got != tc.want {
+				t.Fatalf("parseGitHubHostsActiveUser() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestDetectGitHubLoginFromConfig(t *testing.T) {
+	t.Run("reads active github.com user from GH_CONFIG_DIR hosts.yml", func(t *testing.T) {
+		dir := t.TempDir()
+		hostsPath := filepath.Join(dir, "hosts.yml")
+		content := "github.com:\n  users:\n    DoDanhThanh:\n    Thanhh2615:\n  user: Thanhh2615\n"
+		if err := os.WriteFile(hostsPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write hosts.yml: %v", err)
+		}
+		t.Setenv("GH_CONFIG_DIR", dir)
+		t.Setenv("GH_TOKEN", "")
+		t.Setenv("GITHUB_TOKEN", "")
+
+		if got := detectGitHubLoginFromConfig(); got != "Thanhh2615" {
+			t.Fatalf("detectGitHubLoginFromConfig() = %q, want Thanhh2615", got)
+		}
+	})
+
+	t.Run("returns empty when GH_TOKEN overrides local hosts.yml", func(t *testing.T) {
+		dir := t.TempDir()
+		hostsPath := filepath.Join(dir, "hosts.yml")
+		content := "github.com:\n  user: Thanhh2615\n"
+		if err := os.WriteFile(hostsPath, []byte(content), 0o600); err != nil {
+			t.Fatalf("write hosts.yml: %v", err)
+		}
+		t.Setenv("GH_CONFIG_DIR", dir)
+		t.Setenv("GH_TOKEN", "ghp_dummy_override")
+		t.Setenv("GITHUB_TOKEN", "")
+
+		if got := detectGitHubLoginFromConfig(); got != "" {
+			t.Fatalf("detectGitHubLoginFromConfig() = %q, want empty when GH_TOKEN is set", got)
+		}
+	})
 }

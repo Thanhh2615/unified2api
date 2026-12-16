@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 )
@@ -20,7 +22,7 @@ const (
 	// DefaultReleaseRepo is the official GitHub repository publishing Unified2API releases.
 	DefaultReleaseRepo = "Thanhh2615/unified2api"
 
-	ownerProbeTimeout = 1500 * time.Millisecond
+	ownerProbeTimeout = 4 * time.Second
 )
 
 // ChannelSource records which rule determined the effective release channel.
@@ -162,10 +164,142 @@ func ResolveReleaseChannelWithOptions(ctx context.Context, opts ChannelResolveOp
 	return ChannelResolution{Channel: ChannelProduction, Source: ChannelSourceBuildStamp}, nil
 }
 
-// DetectGitHubLogin queries `gh api user --jq .login` with a short timeout.
-// It returns "" when `gh` is unavailable, unauthenticated, or slow.
+// DetectGitHubLogin resolves the active github.com account from the local GitHub CLI
+// hosts.yml configuration first (instant and offline-safe) and falls back to
+// `gh api user --jq .login` when local config is unavailable or overridden by GH_TOKEN.
 func DetectGitHubLogin(ctx context.Context) string {
+	if login := detectGitHubLoginFromConfig(); login != "" {
+		return login
+	}
 	return runProbeCommand(ctx, []string{"GH_PROMPT_DISABLED=1"}, "gh", "api", "user", "--jq", ".login")
+}
+
+func detectGitHubLoginFromConfig() string {
+	if strings.TrimSpace(os.Getenv("GH_TOKEN")) != "" || strings.TrimSpace(os.Getenv("GITHUB_TOKEN")) != "" {
+		return ""
+	}
+	for _, path := range githubCLIHostsCandidates() {
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			continue
+		}
+		if login := parseGitHubHostsActiveUser(string(raw)); login != "" {
+			return login
+		}
+	}
+	return ""
+}
+
+func githubCLIHostsCandidates() []string {
+	var paths []string
+	seen := make(map[string]struct{}, 4)
+	add := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		cleaned := filepath.Clean(p)
+		if _, exists := seen[cleaned]; exists {
+			return
+		}
+		seen[cleaned] = struct{}{}
+		paths = append(paths, cleaned)
+	}
+
+	if cfgDir := strings.TrimSpace(os.Getenv("GH_CONFIG_DIR")); cfgDir != "" {
+		add(filepath.Join(cfgDir, "hosts.yml"))
+		return paths
+	}
+	if xdg := strings.TrimSpace(os.Getenv("XDG_CONFIG_HOME")); xdg != "" {
+		add(filepath.Join(xdg, "gh", "hosts.yml"))
+	}
+	if runtime.GOOS == "windows" {
+		if appData := strings.TrimSpace(os.Getenv("APPDATA")); appData != "" {
+			add(filepath.Join(appData, "GitHub CLI", "hosts.yml"))
+		}
+		if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+			add(filepath.Join(cfgDir, "GitHub CLI", "hosts.yml"))
+		}
+	}
+	if home, err := os.UserHomeDir(); err == nil && home != "" {
+		add(filepath.Join(home, ".config", "gh", "hosts.yml"))
+	}
+	if runtime.GOOS != "windows" {
+		if cfgDir, err := os.UserConfigDir(); err == nil && cfgDir != "" {
+			add(filepath.Join(cfgDir, "gh", "hosts.yml"))
+		}
+	}
+	return paths
+}
+
+// parseGitHubHostsActiveUser extracts the active `user` scalar directly under the
+// top-level `github.com:` entry in a GitHub CLI hosts.yml file.
+func parseGitHubHostsActiveUser(content string) string {
+	inGitHub := false
+	hostChildIndent := -1
+
+	for _, rawLine := range strings.Split(content, "\n") {
+		line := strings.TrimRight(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+
+		indent := len(line) - len(strings.TrimLeft(line, " \t"))
+		if indent == 0 {
+			key, _, hasColon := strings.Cut(stripInlineYAMLComment(trimmed), ":")
+			if !hasColon {
+				inGitHub = false
+				continue
+			}
+			host := strings.Trim(strings.TrimSpace(key), `"'`)
+			inGitHub = strings.EqualFold(host, "github.com")
+			hostChildIndent = -1
+			continue
+		}
+
+		if !inGitHub {
+			continue
+		}
+		if hostChildIndent < 0 {
+			hostChildIndent = indent
+		}
+		if indent != hostChildIndent {
+			continue
+		}
+
+		key, val, hasColon := strings.Cut(trimmed, ":")
+		if !hasColon || strings.TrimSpace(key) != "user" {
+			continue
+		}
+		login := strings.Trim(strings.TrimSpace(stripInlineYAMLComment(val)), `"'`)
+		if login != "" && isValidGitHubSlugPart(login) {
+			return login
+		}
+	}
+	return ""
+}
+
+func stripInlineYAMLComment(s string) string {
+	inSingle := false
+	inDouble := false
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\'':
+			if !inDouble {
+				inSingle = !inSingle
+			}
+		case '"':
+			if !inSingle {
+				inDouble = !inDouble
+			}
+		case '#':
+			if !inSingle && !inDouble {
+				return s[:i]
+			}
+		}
+	}
+	return s
 }
 
 func runProbeCommand(ctx context.Context, extraEnv []string, name string, args ...string) string {

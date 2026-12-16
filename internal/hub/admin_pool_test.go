@@ -1023,3 +1023,565 @@ func TestPutPoolProxiesAndResilienceRollbackOnPoolFailure(t *testing.T) {
 		t.Fatalf("handlePutSettings clobbered s.pool.Secrets() from redactor: %q", scrubbed)
 	}
 }
+
+func setPoolTestOpenCodeReload(srv *AdminServer) {
+	srv.providerAdmins["opencode"] = http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+}
+
+func TestHubPoolProxySyncWithOpenCode(t *testing.T) {
+	redactor := security.NewRedactor()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	store, err := SaveInitialConfig(cfgPath, RootConfig{
+		Hub: HubConfig{
+			Auth:          AuthConfig{Username: "admin", Password: "correct-horse-battery"},
+			GatewayListen: "127.0.0.1:18080",
+			WebUIListen:   "127.0.0.1:18081",
+			WebUIEnabled:  true,
+			SharedPool: &SharedPoolConfig{
+				Proxies: []SharedProxyConfig{
+					{ID: "px-existing", Name: "Existing", URL: "socks5://u:SecretOne@10.0.0.1:1080", Enabled: true},
+				},
+			},
+		},
+		Providers: map[ProviderID]ProviderEntry{
+			"opencode": {
+				Enabled: true,
+				Config:  json.RawMessage(`{"listen":"127.0.0.1:8080","proxies":["http://u2:SecretTwo@10.0.0.2:8080","direct","socks5://10.0.0.3:1080"]}`),
+			},
+		},
+	}, redactor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := &stubPoolBackend{}
+	srv, err := NewAdminServer(AdminServerOptions{
+		Store:    store,
+		Registry: NewRegistry(),
+		Auth:     NewAuthManager(store, nil),
+		Keys:     NewKeyStore(store),
+		Pool:     pool,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	cookie, csrf := loginPoolTestAdmin(t, h)
+
+	// Sync FROM opencode -> shared pool.
+	req := httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/sync/from-opencode", strings.NewReader(`{}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync from opencode = %d: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "SecretTwo") {
+		t.Fatalf("sync from opencode leaked secret: %s", rec.Body.String())
+	}
+	var syncFromResp struct {
+		Imported int             `json:"imported"`
+		Skipped  int             `json:"skipped"`
+		Proxies  []PoolProxyView `json:"proxies"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &syncFromResp); err != nil {
+		t.Fatal(err)
+	}
+	if syncFromResp.Imported != 2 || syncFromResp.Skipped != 1 || len(syncFromResp.Proxies) != 3 {
+		t.Fatalf("unexpected sync from opencode response: %+v", syncFromResp)
+	}
+
+	// Syncing again must count already-present URLs as skipped.
+	req = httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/sync/from-opencode", strings.NewReader(`{}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("second sync from opencode = %d: %s", rec.Code, rec.Body.String())
+	}
+	var syncAgainResp struct {
+		Imported int `json:"imported"`
+		Skipped  int `json:"skipped"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &syncAgainResp); err != nil {
+		t.Fatal(err)
+	}
+	if syncAgainResp.Imported != 0 || syncAgainResp.Skipped != 3 {
+		t.Fatalf("second sync from opencode = %+v, want imported 0 and skipped 3", syncAgainResp)
+	}
+
+	// Sync TO opencode -> shared pool (only enabled proxies).
+	setPoolTestOpenCodeReload(srv)
+	req = httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/sync/to-opencode", strings.NewReader(`{}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync to opencode = %d: %s", rec.Code, rec.Body.String())
+	}
+	var syncToResp struct {
+		Synced int `json:"synced"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &syncToResp); err != nil {
+		t.Fatal(err)
+	}
+	if syncToResp.Synced != 3 {
+		t.Fatalf("sync to opencode synced = %d, want 3", syncToResp.Synced)
+	}
+	entry, ok := store.ProviderEntry("opencode")
+	if !ok {
+		t.Fatal("opencode provider entry missing")
+	}
+	var rawCfg struct {
+		Listen  string   `json:"listen"`
+		Proxies []string `json:"proxies"`
+	}
+	if err := json.Unmarshal(entry.Config, &rawCfg); err != nil {
+		t.Fatal(err)
+	}
+	if rawCfg.Listen != "127.0.0.1:8080" {
+		t.Fatalf("sync to opencode lost unrelated field listen=%q", rawCfg.Listen)
+	}
+	if len(rawCfg.Proxies) != 3 || !strings.Contains(rawCfg.Proxies[0], "SecretOne") {
+		t.Fatalf("unexpected opencode proxies after sync: %+v", rawCfg.Proxies)
+	}
+}
+
+func TestRevealPoolProxiesRequiresPasswordAndReturnsRawURLs(t *testing.T) {
+	redactor := security.NewRedactor()
+	store, err := SaveInitialConfig(filepath.Join(t.TempDir(), "config.json"), RootConfig{
+		Hub: HubConfig{
+			Auth:          AuthConfig{Username: "admin", Password: "correct-horse-battery"},
+			GatewayListen: "127.0.0.1:18080",
+			WebUIListen:   "127.0.0.1:18081",
+			WebUIEnabled:  true,
+			SharedPool: &SharedPoolConfig{
+				Proxies: []SharedProxyConfig{{ID: "px-orig", Name: "Orig", URL: "http://orig:OrigSecret@10.0.0.1:8080", Enabled: true}},
+			},
+		},
+	}, redactor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewAdminServer(AdminServerOptions{
+		Store:    store,
+		Registry: NewRegistry(),
+		Auth:     NewAuthManager(store, nil),
+		Keys:     NewKeyStore(store),
+		Pool:     &stubPoolBackend{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	cookie, csrf := loginPoolTestAdmin(t, h)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/reveal", strings.NewReader(`{"password":"wrong","ids":["px-orig"]}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden || strings.Contains(rec.Body.String(), "OrigSecret") {
+		t.Fatalf("reveal with wrong password = %d body=%s, want 403 without secret", rec.Code, rec.Body.String())
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/reveal", strings.NewReader(`{"password":"correct-horse-battery","ids":["px-orig"]}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reveal with password = %d: %s", rec.Code, rec.Body.String())
+	}
+	if rec.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("reveal Cache-Control = %q, want no-store", rec.Header().Get("Cache-Control"))
+	}
+	var resp struct {
+		Proxies []struct {
+			ID  string `json:"id"`
+			URL string `json:"url"`
+		} `json:"proxies"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if len(resp.Proxies) != 1 || resp.Proxies[0].ID != "px-orig" || resp.Proxies[0].URL != "http://orig:OrigSecret@10.0.0.1:8080" {
+		t.Fatalf("unexpected reveal response: %+v", resp.Proxies)
+	}
+}
+
+func TestHubPoolProxySyncFromOpenCodeRollbackOnPoolFailure(t *testing.T) {
+	redactor := security.NewRedactor()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	store, err := SaveInitialConfig(cfgPath, RootConfig{
+		Hub: HubConfig{
+			Auth:          AuthConfig{Username: "admin", Password: "correct-horse-battery"},
+			GatewayListen: "127.0.0.1:18080",
+			WebUIListen:   "127.0.0.1:18081",
+			WebUIEnabled:  true,
+			SharedPool: &SharedPoolConfig{
+				Proxies: []SharedProxyConfig{
+					{ID: "px-existing", Name: "Existing", URL: "socks5://u:SecretOne@10.0.0.1:1080", Enabled: true},
+				},
+			},
+		},
+		Providers: map[ProviderID]ProviderEntry{
+			"opencode": {
+				Enabled: true,
+				Config:  json.RawMessage(`{"listen":"127.0.0.1:8080","proxies":["http://u2:SecretTwo@10.0.0.2:8080"]}`),
+			},
+		},
+	}, redactor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := &stubPoolBackend{updateProxiesErr: errors.New("pool rejected http://u2:SecretTwo@10.0.0.2:8080")}
+	srv, err := NewAdminServer(AdminServerOptions{
+		Store:    store,
+		Registry: NewRegistry(),
+		Auth:     NewAuthManager(store, nil),
+		Keys:     NewKeyStore(store),
+		Pool:     pool,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	cookie, csrf := loginPoolTestAdmin(t, h)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/sync/from-opencode", strings.NewReader(`{}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("sync from opencode on pool error = %d, want 400: %s", rec.Code, rec.Body.String())
+	}
+	if strings.Contains(rec.Body.String(), "SecretTwo") {
+		t.Fatalf("sync error leaked credential: %s", rec.Body.String())
+	}
+	snap := store.Snapshot()
+	if snap.Hub.SharedPool == nil || len(snap.Hub.SharedPool.Proxies) != 1 || snap.Hub.SharedPool.Proxies[0].ID != "px-existing" {
+		t.Fatalf("ConfigStore proxies did not roll back after pool error: %+v", snap.Hub.SharedPool)
+	}
+	if scrubbed := redactor.Scrub("leaked SecretTwo"); strings.Contains(scrubbed, "SecretTwo") {
+		t.Fatalf("redactor still contains rejected proxy secret after rollback: %q", scrubbed)
+	}
+}
+
+func TestHubPoolProxySyncWithOpenCodeAcceptsJSONCConfig(t *testing.T) {
+	redactor := security.NewRedactor()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	store, err := SaveInitialConfig(cfgPath, RootConfig{
+		Hub: HubConfig{
+			Auth:          AuthConfig{Username: "admin", Password: "correct-horse-battery"},
+			GatewayListen: "127.0.0.1:18080",
+			WebUIListen:   "127.0.0.1:18081",
+			WebUIEnabled:  true,
+		},
+		Providers: map[ProviderID]ProviderEntry{
+			"opencode": {
+				Enabled: true,
+				// JSONC comments both line and block style.
+				Config: json.RawMessage("{/* comment */\n  \"listen\": \"127.0.0.1:8080\",\n  // proxy list\n  \"proxies\": [\"http://u2:SecretTwo@10.0.0.2:8080\"]\n}"),
+			},
+		},
+	}, redactor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := &stubPoolBackend{}
+	srv, err := NewAdminServer(AdminServerOptions{
+		Store:    store,
+		Registry: NewRegistry(),
+		Auth:     NewAuthManager(store, nil),
+		Keys:     NewKeyStore(store),
+		Pool:     pool,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	cookie, csrf := loginPoolTestAdmin(t, h)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/sync/from-opencode", strings.NewReader(`{}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync from opencode with JSONC = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	setPoolTestOpenCodeReload(srv)
+	req = httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/sync/to-opencode", strings.NewReader(`{}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync to opencode with JSONC = %d, want 200: %s", rec.Code, rec.Body.String())
+	}
+	entry, ok := store.ProviderEntry("opencode")
+	if !ok {
+		t.Fatal("opencode provider entry missing")
+	}
+	var rawCfg struct {
+		Listen  string   `json:"listen"`
+		Proxies []string `json:"proxies"`
+	}
+	if err := json.Unmarshal(entry.Config, &rawCfg); err != nil {
+		t.Fatal(err)
+	}
+	if rawCfg.Listen != "127.0.0.1:8080" || len(rawCfg.Proxies) != 1 {
+		t.Fatalf("unexpected opencode config after JSONC sync: %+v", rawCfg)
+	}
+}
+
+func TestHubPoolProxySyncToOpenCodeSkipsPausedDisabledAndDuplicateURLs(t *testing.T) {
+	redactor := security.NewRedactor()
+	cfgPath := filepath.Join(t.TempDir(), "config.json")
+	store, err := SaveInitialConfig(cfgPath, RootConfig{
+		Hub: HubConfig{
+			Auth:          AuthConfig{Username: "admin", Password: "correct-horse-battery"},
+			GatewayListen: "127.0.0.1:18080",
+			WebUIListen:   "127.0.0.1:18081",
+			WebUIEnabled:  true,
+			SharedPool: &SharedPoolConfig{
+				Proxies: []SharedProxyConfig{
+					{ID: "px-enabled", URL: "http://u:SecretOn@10.0.0.1:8080", Enabled: true},
+					{ID: "px-dup", URL: "http://u:SecretOn@10.0.0.1:8080", Enabled: true},
+					{ID: "px-paused", URL: "http://u:SecretPaused@10.0.0.2:8080", Enabled: true, Paused: true},
+					{ID: "px-disabled", URL: "http://u:SecretOff@10.0.0.3:8080", Enabled: false},
+				},
+			},
+		},
+		Providers: map[ProviderID]ProviderEntry{
+			"opencode": {Enabled: true, Config: json.RawMessage(`{"listen":"127.0.0.1:8080"}`)},
+		},
+	}, redactor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewAdminServer(AdminServerOptions{
+		Store:    store,
+		Registry: NewRegistry(),
+		Auth:     NewAuthManager(store, nil),
+		Keys:     NewKeyStore(store),
+		Pool:     &stubPoolBackend{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setPoolTestOpenCodeReload(srv)
+	h := srv.Handler()
+	cookie, csrf := loginPoolTestAdmin(t, h)
+
+	req := httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/sync/to-opencode", strings.NewReader(`{}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync to opencode = %d: %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Synced  int `json:"synced"`
+		Skipped int `json:"skipped"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.Synced != 1 || resp.Skipped != 3 {
+		t.Fatalf("sync to opencode = %+v, want 1 synced and 3 skipped", resp)
+	}
+	if err := store.SaveProviderConfig("opencode", json.RawMessage(`null`)); err != nil {
+		t.Fatal(err)
+	}
+	req = httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/sync/to-opencode", strings.NewReader(`{}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync into null config = %d: %s", rec.Code, rec.Body.String())
+	}
+	entry, _ := store.ProviderEntry("opencode")
+	var got struct {
+		Proxies []string `json:"proxies"`
+	}
+	if err := json.Unmarshal(entry.Config, &got); err != nil || len(got.Proxies) != 1 {
+		t.Fatalf("expected one persisted proxy in initialized config; decode error: %v", err)
+	}
+	if len(got.Proxies) != 1 || got.Proxies[0] != "http://u:SecretOn@10.0.0.1:8080" {
+		t.Fatalf("expected deduplicated persisted proxy URL, got %+v", got.Proxies)
+	}
+}
+
+func TestHubPoolProxySyncToOpenCodeReportsReloadRejection(t *testing.T) {
+	store, err := SaveInitialConfig(filepath.Join(t.TempDir(), "config.json"), RootConfig{
+		Hub: HubConfig{
+			Auth:          AuthConfig{Username: "admin", Password: "correct-horse-battery"},
+			GatewayListen: "127.0.0.1:18080",
+			WebUIListen:   "127.0.0.1:18081",
+			WebUIEnabled:  true,
+			SharedPool:    &SharedPoolConfig{Proxies: []SharedProxyConfig{{ID: "px-one", URL: "http://127.0.0.1:8080", Enabled: true}}},
+		},
+		Providers: map[ProviderID]ProviderEntry{
+			"opencode": {Enabled: true, Config: json.RawMessage(`{"proxies":[]}`)},
+		},
+	}, security.NewRedactor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewAdminServer(AdminServerOptions{Store: store, Registry: NewRegistry(), Auth: NewAuthManager(store, nil), Keys: NewKeyStore(store), Pool: &stubPoolBackend{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv.providerAdmins["opencode"] = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost || r.URL.Path != "/api/providers/opencode/config/reload" {
+			t.Errorf("unexpected reload request: %s %s", r.Method, r.URL.Path)
+		}
+		http.Error(w, "reload rejected", http.StatusBadRequest)
+	})
+	h := srv.Handler()
+	cookie, csrf := loginPoolTestAdmin(t, h)
+	req := httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/sync/to-opencode", strings.NewReader(`{}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "configuration was saved") {
+		t.Fatalf("sync must report saved configuration and failed reload: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	entry, _ := store.ProviderEntry("opencode")
+	if !strings.Contains(string(entry.Config), "http://127.0.0.1:8080") {
+		t.Fatal("expected partial-success response to accurately describe saved configuration")
+	}
+}
+
+func TestHubPoolProxySyncToOpenCodeReportsMissingReloadHandler(t *testing.T) {
+	store, err := SaveInitialConfig(filepath.Join(t.TempDir(), "config.json"), RootConfig{
+		Hub: HubConfig{Auth: AuthConfig{Username: "admin", Password: "correct-horse-battery"}},
+		Providers: map[ProviderID]ProviderEntry{
+			"opencode": {Enabled: true, Config: json.RawMessage(`{"proxies":[]}`)},
+		},
+	}, security.NewRedactor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewAdminServer(AdminServerOptions{Store: store, Registry: NewRegistry(), Auth: NewAuthManager(store, nil), Keys: NewKeyStore(store)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	cookie, csrf := loginPoolTestAdmin(t, h)
+	req := httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/sync/to-opencode", strings.NewReader(`{}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadGateway || !strings.Contains(rec.Body.String(), "configuration was saved") {
+		t.Fatalf("missing reload handler must report partial success: status=%d body=%s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestHubConfigReloadSurfacesSanitizedPoolSyncWarning(t *testing.T) {
+	redactor := security.NewRedactor()
+	store, err := SaveInitialConfig(filepath.Join(t.TempDir(), "config.json"), RootConfig{
+		Hub: HubConfig{
+			Auth: AuthConfig{Username: "admin", Password: "correct-horse-battery"},
+			SharedPool: &SharedPoolConfig{
+				Proxies: []SharedProxyConfig{{ID: "px-1", Name: "Proxy 1", URL: "http://u:reload-secret-pw@10.0.0.1:8080", Enabled: true}},
+			},
+		},
+	}, redactor)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pool := &stubPoolBackend{updateProxiesErr: errors.New("sync failed for http://u:reload-secret-pw@10.0.0.1:8080")}
+	srv, err := NewAdminServer(AdminServerOptions{
+		Store:    store,
+		Registry: NewRegistry(),
+		Auth:     NewAuthManager(store, nil),
+		Keys:     NewKeyStore(store),
+		Pool:     pool,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	cookie, csrf := loginPoolTestAdmin(t, h)
+	req := httptest.NewRequest(http.MethodPost, "/api/hub/config/reload", strings.NewReader(`{}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reload status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var body map[string]any
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	warn, _ := body["pool_sync_warning"].(string)
+	if warn == "" {
+		t.Fatalf("expected non-empty pool_sync_warning, got body=%s", rec.Body.String())
+	}
+	if strings.Contains(warn, "reload-secret-pw") {
+		t.Fatalf("pool_sync_warning leaked proxy password: %q", warn)
+	}
+}
+
+func TestHubPoolProxySyncFromOpenCodeDeduplicatesSocks5AndSocks5h(t *testing.T) {
+	store, err := SaveInitialConfig(filepath.Join(t.TempDir(), "config.json"), RootConfig{
+		Hub: HubConfig{
+			Auth: AuthConfig{Username: "admin", Password: "correct-horse-battery"},
+			SharedPool: &SharedPoolConfig{
+				Proxies: []SharedProxyConfig{{ID: "px-1", Name: "Socks 1", URL: "socks5://127.0.0.1:1080", Enabled: true}},
+			},
+		},
+		Providers: map[ProviderID]ProviderEntry{
+			"opencode": {
+				Enabled: true,
+				Config:  json.RawMessage(`{"proxies":["socks5h://127.0.0.1:1080","pool+socks5://127.0.0.1:1080#pool","http://127.0.0.1:1081"]}`),
+			},
+		},
+	}, security.NewRedactor())
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv, err := NewAdminServer(AdminServerOptions{
+		Store:    store,
+		Registry: NewRegistry(),
+		Auth:     NewAuthManager(store, nil),
+		Keys:     NewKeyStore(store),
+		Pool:     &stubPoolBackend{},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := srv.Handler()
+	cookie, csrf := loginPoolTestAdmin(t, h)
+	req := httptest.NewRequest(http.MethodPost, "/api/hub/pool/proxies/sync/from-opencode", strings.NewReader(`{}`))
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("sync/from-opencode status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var body struct {
+		Imported int `json:"imported"`
+		Skipped  int `json:"skipped"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatal(err)
+	}
+	if body.Imported != 1 || body.Skipped != 2 {
+		t.Fatalf("got imported=%d skipped=%d, want imported=1 skipped=2 (%s)", body.Imported, body.Skipped, rec.Body.String())
+	}
+}

@@ -2,6 +2,7 @@ package hub
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -74,17 +75,17 @@ func (s *AdminServer) sanitizePoolError(text string) string {
 
 // PoolProxyView represents one redacted shared proxy entry returned by /api/hub/pool/proxies.
 type PoolProxyView struct {
-	ID                  string     `json:"id"`
-	Name                string     `json:"name"`
-	URL                 string     `json:"url"`
-	MaskedURL           string     `json:"masked_url"`
-	Kind                string     `json:"kind"`
-	Type                string     `json:"type"`
-	Enabled             bool       `json:"enabled"`
-	Paused              bool       `json:"paused"`
-	ConsecutiveFailures int        `json:"consecutive_failures"`
-	LatencyMS           int64      `json:"latency_ms"`
-	ExitIP              string     `json:"exit_ip,omitempty"`
+	ID                  string         `json:"id"`
+	Name                string         `json:"name"`
+	URL                 string         `json:"url"`
+	MaskedURL           string         `json:"masked_url"`
+	Kind                string         `json:"kind"`
+	Type                string         `json:"type"`
+	Enabled             bool           `json:"enabled"`
+	Paused              bool           `json:"paused"`
+	ConsecutiveFailures int            `json:"consecutive_failures"`
+	LatencyMS           int64          `json:"latency_ms"`
+	ExitIP              string         `json:"exit_ip,omitempty"`
 	LastProbedAt        *time.Time     `json:"last_probed_at,omitempty"`
 	LastCheckedAt       string         `json:"last_checked_at,omitempty"`
 	LastError           string         `json:"last_error,omitempty"`
@@ -155,18 +156,24 @@ func (s *AdminServer) refreshAllSecrets() {
 }
 
 func (s *AdminServer) handleReloadConfigWithPool(w http.ResponseWriter, _ *http.Request) {
+	s.poolUpdateMu.Lock()
+	defer s.poolUpdateMu.Unlock()
 	snap, err := s.store.Reload()
 	if err != nil {
 		writeAuthError(w, http.StatusBadRequest, "reload_failed", err.Error())
 		return
 	}
+	var poolSyncWarning string
 	if s.pool != nil {
 		if syncErr := s.pool.SyncFromConfig(snap.Hub.SharedPool); syncErr != nil {
 			s.logger.Warn("shared pool sync failed on reload", "error", syncErr)
+			poolSyncWarning = s.sanitizePoolError(syncErr.Error())
 		}
 	}
 	s.refreshAllSecrets()
-	writeAuthJSON(w, http.StatusOK, s.buildSettingsView())
+	view := s.buildSettingsView()
+	view.PoolSyncWarning = poolSyncWarning
+	writeAuthJSON(w, http.StatusOK, view)
 }
 
 func (s *AdminServer) handleGetPoolProxies(w http.ResponseWriter, _ *http.Request) {
@@ -174,6 +181,69 @@ func (s *AdminServer) handleGetPoolProxies(w http.ResponseWriter, _ *http.Reques
 	writeAuthJSON(w, http.StatusOK, map[string]any{
 		"proxies": s.maskedPoolProxies(),
 	})
+}
+
+func (s *AdminServer) handleRevealPoolProxies(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "no-store")
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Could not read proxy reveal payload.")
+		return
+	}
+	var input struct {
+		Password string   `json:"password"`
+		IDs      []string `json:"ids"`
+	}
+	if err := decodeStrictObject(body, &input); err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if input.Password == "" {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Password is required.")
+		return
+	}
+	if len(input.IDs) == 0 {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "At least one proxy ID is required.")
+		return
+	}
+	if len(input.IDs) > 1000 {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Too many proxy IDs requested.")
+		return
+	}
+	for _, rawID := range input.IDs {
+		if strings.TrimSpace(rawID) == "" {
+			writeAuthError(w, http.StatusBadRequest, "invalid_request", "Proxy ID must not be empty.")
+			return
+		}
+	}
+	if !s.verifyReauthRequest(w, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
+		return
+	}
+
+	rawByID := make(map[string]string)
+	if snap := s.store.Snapshot(); snap.Hub.SharedPool != nil {
+		for _, proxy := range snap.Hub.SharedPool.Proxies {
+			rawByID[proxy.ID] = proxy.URL
+		}
+	}
+	type revealedProxy struct {
+		ID  string `json:"id"`
+		URL string `json:"url"`
+	}
+	out := make([]revealedProxy, 0, len(input.IDs))
+	for _, rawID := range input.IDs {
+		id := strings.TrimSpace(rawID)
+		rawURL, ok := rawByID[id]
+		if !ok {
+			writeAuthError(w, http.StatusNotFound, "proxy_not_found", "Shared proxy not found: "+id)
+			return
+		}
+		out = append(out, revealedProxy{ID: id, URL: rawURL})
+	}
+	if s.logger != nil {
+		s.logger.Info("Shared pool proxies revealed", "event", "pool_proxies_revealed", "count", len(out))
+	}
+	writeAuthJSON(w, http.StatusOK, map[string]any{"proxies": out})
 }
 
 func (s *AdminServer) normalizePoolProxyViews(raw []PoolProxyView) []PoolProxyView {
@@ -244,6 +314,8 @@ func (s *AdminServer) handlePutPoolProxies(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	s.poolUpdateMu.Lock()
+	defer s.poolUpdateMu.Unlock()
 	existingByID := make(map[string]SharedProxyConfig)
 	if snap := s.store.Snapshot(); snap.Hub.SharedPool != nil {
 		for _, ex := range snap.Hub.SharedPool.Proxies {
@@ -420,6 +492,9 @@ func (s *AdminServer) handleAssignPoolProxies(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	s.poolUpdateMu.Lock()
+	defer s.poolUpdateMu.Unlock()
+
 	resp, err := s.pool.AssignProxies(r.Context(), req)
 	if err != nil {
 		msg := s.sanitizePoolError(err.Error())
@@ -494,6 +569,201 @@ func (s *AdminServer) handleClearPoolCooldowns(w http.ResponseWriter, r *http.Re
 	}
 	writeAuthJSON(w, http.StatusOK, map[string]any{
 		"cleared": cleared,
+	})
+}
+
+func (s *AdminServer) handleSyncPoolProxiesFromOpenCode(w http.ResponseWriter, r *http.Request) {
+	_ = r
+	s.poolUpdateMu.Lock()
+	defer s.poolUpdateMu.Unlock()
+	entry, ok := s.store.ProviderEntry("opencode")
+	if !ok || len(strings.TrimSpace(string(entry.Config))) == 0 {
+		writeAuthError(w, http.StatusBadRequest, "opencode_unconfigured", "OpenCode provider configuration is not available.")
+		return
+	}
+	var rawCfg struct {
+		Proxies []string `json:"proxies"`
+	}
+	if err := json.Unmarshal(entry.Config, &rawCfg); err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_opencode_config", s.sanitizePoolError(err.Error()))
+		return
+	}
+
+	existing := map[string]SharedProxyConfig{}
+	var nextProxies []SharedProxyConfig
+	if snap := s.store.Snapshot(); snap.Hub.SharedPool != nil {
+		nextProxies = slices.Clone(snap.Hub.SharedPool.Proxies)
+		for _, ex := range nextProxies {
+			existing[canonicalPoolProxyURL(ex.URL)] = ex
+		}
+	}
+	seenIDs := make(map[string]struct{}, len(nextProxies))
+	for _, ex := range nextProxies {
+		seenIDs[ex.ID] = struct{}{}
+	}
+
+	imported := 0
+	skipped := 0
+	for _, raw := range rawCfg.Proxies {
+		rawURL := strings.TrimSpace(raw)
+		if rawURL == "" {
+			skipped++
+			continue
+		}
+		lower := strings.ToLower(rawURL)
+		if lower == "direct" || lower == "direct4" || lower == "direct6" {
+			skipped++
+			continue
+		}
+		clean := stripPoolMarkers(rawURL)
+		u, err := url.Parse(clean)
+		if err != nil || u.Host == "" || u.Hostname() == "" {
+			skipped++
+			continue
+		}
+		switch strings.ToLower(u.Scheme) {
+		case "http", "https", "socks5", "socks5h":
+		default:
+			skipped++
+			continue
+		}
+		canonicalKey := canonicalPoolProxyURL(rawURL)
+		if _, dup := existing[canonicalKey]; dup {
+			skipped++
+			continue
+		}
+		id := "px-" + security.Fingerprint(rawURL)[:8]
+		if _, dup := seenIDs[id]; dup {
+			id = "px-" + security.Fingerprint(rawURL + rawURL)[:10]
+		}
+		seenIDs[id] = struct{}{}
+		name := security.RedactURL(rawURL)
+		entryCfg := SharedProxyConfig{
+			ID:      id,
+			Name:    name,
+			URL:     rawURL,
+			Enabled: true,
+		}
+		nextProxies = append(nextProxies, entryCfg)
+		existing[canonicalKey] = entryCfg
+		imported++
+	}
+
+	if imported > 0 {
+		if _, err := normalizeSharedPoolConfig(SharedPoolConfig{Proxies: slices.Clone(nextProxies)}); err != nil {
+			writeAuthError(w, http.StatusBadRequest, "invalid_proxy", s.sanitizePoolError(err.Error()))
+			return
+		}
+		var prevHadPool bool
+		var prevProxies []SharedProxyConfig
+		if _, err := s.store.UpdateHub(func(cfg *HubConfig) error {
+			if cfg.SharedPool != nil {
+				prevHadPool = true
+				prevProxies = slices.Clone(cfg.SharedPool.Proxies)
+			} else {
+				cfg.SharedPool = &SharedPoolConfig{}
+			}
+			cfg.SharedPool.Proxies = slices.Clone(nextProxies)
+			return nil
+		}); err != nil {
+			writeAuthError(w, http.StatusBadRequest, "update_proxies_failed", s.sanitizePoolError(err.Error()))
+			return
+		}
+		if s.pool != nil {
+			if err := s.pool.UpdateProxies(nextProxies); err != nil {
+				if _, rbErr := s.store.UpdateHub(func(cfg *HubConfig) error {
+					if !prevHadPool && (cfg.SharedPool == nil || cfg.SharedPool.Resilience == nil) {
+						cfg.SharedPool = nil
+						return nil
+					}
+					if cfg.SharedPool == nil {
+						cfg.SharedPool = &SharedPoolConfig{}
+					}
+					cfg.SharedPool.Proxies = slices.Clone(prevProxies)
+					return nil
+				}); rbErr != nil && s.logger != nil {
+					s.logger.Warn("failed to roll back shared pool proxies after live sync error", "error", rbErr)
+				}
+				s.refreshAllSecrets()
+				writeAuthError(w, http.StatusBadRequest, "pool_update_failed", s.sanitizePoolError(err.Error()))
+				return
+			}
+		}
+		s.refreshAllSecrets()
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	writeAuthJSON(w, http.StatusOK, map[string]any{
+		"proxies":  s.maskedPoolProxies(),
+		"imported": imported,
+		"skipped":  skipped,
+	})
+}
+
+func (s *AdminServer) handleSyncPoolProxiesToOpenCode(w http.ResponseWriter, _ *http.Request) {
+	s.poolUpdateMu.Lock()
+	defer s.poolUpdateMu.Unlock()
+	var shared []SharedProxyConfig
+	if snap := s.store.Snapshot(); snap.Hub.SharedPool != nil {
+		shared = slices.Clone(snap.Hub.SharedPool.Proxies)
+	}
+	synced := make([]string, 0, len(shared))
+	seen := make(map[string]struct{}, len(shared))
+	for _, p := range shared {
+		if !p.Enabled || p.Paused {
+			continue
+		}
+		u := strings.TrimSpace(p.URL)
+		if u == "" {
+			continue
+		}
+		if _, dup := seen[u]; dup {
+			continue
+		}
+		seen[u] = struct{}{}
+		synced = append(synced, u)
+	}
+
+	entry, ok := s.store.ProviderEntry("opencode")
+	var rawMap map[string]json.RawMessage
+	if ok && len(entry.Config) > 0 {
+		if err := json.Unmarshal(entry.Config, &rawMap); err != nil {
+			writeAuthError(w, http.StatusBadRequest, "invalid_opencode_config", s.sanitizePoolError(err.Error()))
+			return
+		}
+	}
+	if rawMap == nil {
+		rawMap = make(map[string]json.RawMessage)
+	}
+	encodedProxies, err := json.Marshal(synced)
+	if err != nil {
+		writeAuthError(w, http.StatusInternalServerError, "encode_failed", err.Error())
+		return
+	}
+	rawMap["proxies"] = encodedProxies
+	nextCfg, err := json.Marshal(rawMap)
+	if err != nil {
+		writeAuthError(w, http.StatusInternalServerError, "encode_failed", err.Error())
+		return
+	}
+	if err := s.store.SaveProviderConfig("opencode", nextCfg); err != nil {
+		writeAuthError(w, http.StatusBadRequest, "save_opencode_failed", s.sanitizePoolError(err.Error()))
+		return
+	}
+
+	// Config persistence and runtime reload are separate operations; report partial success honestly.
+	status, _, reloadErr := s.callProviderAdminJSON(context.Background(), "opencode", http.MethodPost, "/config/reload", map[string]any{})
+	s.refreshAllSecrets()
+	if reloadErr != nil || status < http.StatusOK || status >= http.StatusMultipleChoices {
+		writeAuthError(w, http.StatusBadGateway, "opencode_reload_failed", "OpenCode configuration was saved, but the runtime could not be reloaded. Check OpenCode configuration and retry.")
+		return
+	}
+
+	w.Header().Set("Cache-Control", "no-store")
+	writeAuthJSON(w, http.StatusOK, map[string]any{
+		"synced":  len(synced),
+		"skipped": len(shared) - len(synced),
+		"proxies": s.maskedPoolProxies(),
 	})
 }
 
@@ -574,6 +844,8 @@ func (s *AdminServer) handlePutPoolResilience(w http.ResponseWriter, r *http.Req
 		return
 	}
 
+	s.poolUpdateMu.Lock()
+	defer s.poolUpdateMu.Unlock()
 	next := s.effectiveResilienceConfig()
 	if patch.BaseCooldownSec != nil {
 		next.BaseCooldownSec = *patch.BaseCooldownSec
@@ -662,4 +934,21 @@ func (s *AdminServer) handlePutPoolResilience(w http.ResponseWriter, r *http.Req
 	s.refreshAllSecrets()
 	w.Header().Set("Cache-Control", "no-store")
 	writeAuthJSON(w, http.StatusOK, next)
+}
+
+func canonicalPoolProxyURL(raw string) string {
+	clean := strings.TrimSpace(stripPoolMarkers(raw))
+	if clean == "" {
+		return ""
+	}
+	parsed, err := url.Parse(clean)
+	if err != nil || parsed.Scheme == "" || parsed.Host == "" {
+		return clean
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	if scheme == "socks" || scheme == "socks5" {
+		scheme = "socks5h"
+	}
+	parsed.Scheme = scheme
+	return parsed.String()
 }

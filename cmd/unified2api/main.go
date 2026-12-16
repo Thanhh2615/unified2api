@@ -91,6 +91,8 @@ func run(args []string) error {
 		importForce    bool
 		importOnly     bool
 		showVersion    bool
+		checkUpdate    bool
+		applyUpdate    bool
 	)
 
 	fs.StringVar(&configPath, "config", "./config.json", "Path to unified2api config.json")
@@ -107,6 +109,8 @@ func run(args []string) error {
 	fs.BoolVar(&importForce, "import-force", false, "Overwrite existing config/database targets during import")
 	fs.BoolVar(&importOnly, "import-only", false, "Run import and exit without starting servers")
 	fs.BoolVar(&showVersion, "version", false, "Print version and exit")
+	fs.BoolVar(&checkUpdate, "check-update", false, "Check latest GitHub release and exit")
+	fs.BoolVar(&applyUpdate, "update", false, "Download, verify SHA-256, and apply latest GitHub release, then exit")
 
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -114,6 +118,10 @@ func run(args []string) error {
 	if showVersion {
 		fmt.Printf("unified2api %s\n", buildinfo.Version)
 		return nil
+	}
+
+	if checkUpdate && applyUpdate {
+		return errors.New("-check-update and -update cannot be combined")
 	}
 
 	absConfigPath, err := filepath.Abs(strings.TrimSpace(configPath))
@@ -130,6 +138,15 @@ func run(args []string) error {
 	sources, err := collectImportSources(importOpenCode, importClaude, importCmdCode, importPairs)
 	if err != nil {
 		return err
+	}
+	if checkUpdate || applyUpdate {
+		if len(sources) > 0 || strings.TrimSpace(importBackup) != "" || importOnly || importForce {
+			return errors.New("-check-update and -update cannot be combined with import options")
+		}
+		if (checkUpdate && fs.NArg() != 0) || fs.NArg() > 1 {
+			return errors.New("usage: -check-update or -update [version]")
+		}
+		return runCLIUpdateCommand(context.Background(), absConfigPath, releaseChannel, releaseRepo, checkUpdate, fs.Arg(0))
 	}
 	if strings.TrimSpace(importBackup) != "" && len(sources) > 0 {
 		return errors.New("-import-backup cannot be combined with legacy provider -import flags")
@@ -191,8 +208,15 @@ func run(args []string) error {
 	if err := os.MkdirAll(store.DataDir(), 0o755); err != nil {
 		return fmt.Errorf("create data directory %q: %w", store.DataDir(), err)
 	}
-	if exePath := hub.ResolveCurrentExecutablePath(); exePath != "" {
+	exePath := hub.ResolveCurrentExecutablePath()
+	if exePath != "" {
 		hub.CleanupStaleUpdateArtifacts(exePath, filepath.Join(store.DataDir(), "updates"))
+	}
+
+	snap := store.Snapshot()
+	channelRes, effectiveReleaseRepo, err := resolveAppUpdates(context.Background(), releaseChannel, releaseRepo, snap.Hub.Updates)
+	if err != nil {
+		return err
 	}
 
 	sharedHub, err := buildSharedHubFromConfig(store.Snapshot().Hub.SharedPool)
@@ -215,24 +239,6 @@ func run(args []string) error {
 	secrets := append(registry.AllSecrets(), sharedHub.Secrets()...)
 	store.RefreshRedactor(secrets...)
 
-	snap := store.Snapshot()
-	explicitChannel, effectiveReleaseRepo, err := resolveEffectiveUpdatesInputs(releaseChannel, releaseRepo, snap.Hub.Updates)
-	if err != nil {
-		return fmt.Errorf("resolve update settings: %w", err)
-	}
-	cfgChannel := ""
-	if snap.Hub.Updates != nil {
-		cfgChannel = snap.Hub.Updates.Channel
-	}
-	channelRes, err := hub.ResolveReleaseChannelWithOptions(context.Background(), hub.ChannelResolveOptions{
-		Explicit:      explicitChannel,
-		ConfigChannel: cfgChannel,
-		BuildChannel:  buildinfo.Channel,
-		ReleaseRepo:   effectiveReleaseRepo,
-	})
-	if err != nil {
-		return fmt.Errorf("resolve release channel: %w", err)
-	}
 	if channelRes.Source == hub.ChannelSourceOwnerGitHub {
 		logger.Info("[Updates] owner workstation detected, channel=dev", "source", channelRes.Source, "owner", channelRes.Owner, "repo", effectiveReleaseRepo)
 	} else {
@@ -369,10 +375,10 @@ func run(args []string) error {
 		Updates:        updates,
 		ReleaseApplier: releaseApplier,
 		Mirror:         mirrorBroker,
-		Tunnel:   tunnelSvc,
-		Gateway:  gatewayHandler,
-		Pool:     poolBackend,
-		Logger:   logger,
+		Tunnel:         tunnelSvc,
+		Gateway:        gatewayHandler,
+		Pool:           poolBackend,
+		Logger:         logger,
 		Effective: hub.EffectiveListeners{
 			GatewayListen: effectiveGateway,
 			WebUIListen:   effectiveWebUI,
@@ -458,6 +464,106 @@ func run(args []string) error {
 	}
 	shutdownHTTPServers(servers)
 	return serveErr
+}
+
+type cliUpdateConfig struct {
+	CurrentVersion          string
+	Repo                    string
+	APIBaseURL              string
+	DataDir                 string
+	ExecutablePath          string
+	GOOS                    string
+	GOARCH                  string
+	AllowInsecureURLForTest bool
+}
+
+func runCLIUpdateCommand(ctx context.Context, configPath, flagChannel, flagRepo string, check bool, requestedVersion string) error {
+	cfg, channel, err := resolveCLIUpdateConfig(ctx, configPath, flagChannel, flagRepo)
+	if err != nil {
+		return err
+	}
+	if channel != hub.ChannelProduction {
+		return fmt.Errorf("GitHub release commands require the production channel (resolved %s); use -release-channel production to opt in", channel)
+	}
+	if check {
+		snap, err := runCLIUpdateCheck(ctx, cfg)
+		if err != nil {
+			return err
+		}
+		if len(snap.Items) == 0 {
+			fmt.Printf("Current=%s Channel=%s Latest=none UpdateAvailable=false\n", cfg.CurrentVersion, channel)
+			return nil
+		}
+		item := snap.Items[0]
+		fmt.Printf("Current=%s Channel=%s Latest=%s UpdateAvailable=%t ReleaseURL=%s\n",
+			cfg.CurrentVersion, channel, item.LatestVersion, item.UpdateAvailable, item.ReleaseURL)
+		return nil
+	}
+	cfg.ExecutablePath = hub.ResolveCurrentExecutablePath()
+	res, err := runCLIUpdateApply(ctx, cfg, strings.TrimSpace(requestedVersion))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Channel=%s Applied=%t Version=%s Manual=%t Reason=%s\n", channel, res.Applied, res.Version, res.Manual, res.Reason)
+	return nil
+}
+
+func resolveCLIUpdateConfig(ctx context.Context, configPath, flagChannel, flagRepo string) (cliUpdateConfig, hub.ReleaseChannel, error) {
+	root, err := hub.ReadConfig(configPath)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return cliUpdateConfig{}, "", fmt.Errorf("load config %q: %w", configPath, err)
+	}
+	channel, repo, err := resolveAppUpdates(ctx, flagChannel, flagRepo, root.Hub.Updates)
+	if err != nil {
+		return cliUpdateConfig{}, "", err
+	}
+	dataDir := root.Hub.DataDir
+	if !filepath.IsAbs(dataDir) {
+		dataDir = filepath.Join(filepath.Dir(configPath), dataDir)
+	}
+	return cliUpdateConfig{CurrentVersion: buildinfo.Version, Repo: repo, DataDir: filepath.Clean(dataDir)}, channel.Channel, nil
+}
+
+func resolveAppUpdates(ctx context.Context, flagChannel, flagRepo string, cfg *hub.UpdatesConfig) (hub.ChannelResolution, string, error) {
+	explicit, repo, err := resolveEffectiveUpdatesInputs(flagChannel, flagRepo, cfg)
+	if err != nil {
+		return hub.ChannelResolution{}, "", fmt.Errorf("resolve update settings: %w", err)
+	}
+	opts := hub.ChannelResolveOptions{Explicit: explicit, BuildChannel: buildinfo.Channel, ReleaseRepo: repo}
+	if cfg != nil {
+		opts.ConfigChannel = cfg.Channel
+	}
+	channel, err := hub.ResolveReleaseChannelWithOptions(ctx, opts)
+	if err != nil {
+		return hub.ChannelResolution{}, "", fmt.Errorf("resolve release channel: %w", err)
+	}
+	return channel, repo, nil
+}
+
+func runCLIUpdateCheck(ctx context.Context, cfg cliUpdateConfig) (hub.UpstreamUpdatesSnapshot, error) {
+	checker := hub.NewReleaseUpdateChecker(hub.ReleaseUpdateOptions{
+		Repo:           cfg.Repo,
+		CurrentVersion: cfg.CurrentVersion,
+		APIBaseURL:     cfg.APIBaseURL,
+	})
+	return checker.FetchLatestFresh(ctx)
+}
+
+func runCLIUpdateApply(ctx context.Context, cfg cliUpdateConfig, requestedVersion string) (hub.ApplyResult, error) {
+	checker := hub.NewReleaseUpdateChecker(hub.ReleaseUpdateOptions{
+		Repo:           cfg.Repo,
+		CurrentVersion: cfg.CurrentVersion,
+		APIBaseURL:     cfg.APIBaseURL,
+	})
+	applier := hub.NewReleaseApplier(hub.ReleaseApplierOptions{
+		Checker:                 checker,
+		DataDir:                 cfg.DataDir,
+		ExecutablePath:          cfg.ExecutablePath,
+		GOOS:                    cfg.GOOS,
+		GOARCH:                  cfg.GOARCH,
+		AllowInsecureURLForTest: cfg.AllowInsecureURLForTest,
+	})
+	return applier.Apply(ctx, requestedVersion)
 }
 
 func resolveEffectiveUpdatesInputs(flagChannel, flagRepo string, cfg *hub.UpdatesConfig) (explicitChannel, releaseRepo string, err error) {
@@ -621,6 +727,7 @@ func registerAllProviders(store *hub.ConfigStore, sharedHub *freekit.SharedHub, 
 		_ = registry.ShutdownAll(context.Background())
 		return nil, nil, fmt.Errorf("initialize codebuddy provider: %w", err)
 	}
+	codebuddyProv.SetLogger(logger)
 	if err := registry.Register(codebuddyProv); err != nil {
 		_ = registry.ShutdownAll(context.Background())
 		return nil, nil, err
@@ -756,6 +863,12 @@ func normalizePoolProxyURL(rawURL string) string {
 	}
 	if len(clean) >= 5 && strings.EqualFold(clean[len(clean)-5:], "#pool") {
 		clean = strings.TrimSpace(clean[:len(clean)-5])
+	}
+	lower := strings.ToLower(clean)
+	if strings.HasPrefix(lower, "socks://") {
+		clean = "socks5h://" + clean[len("socks://"):]
+	} else if strings.HasPrefix(lower, "socks5://") {
+		clean = "socks5h://" + clean[len("socks5://"):]
 	}
 	return clean
 }
@@ -1143,7 +1256,7 @@ func (a *poolAdminAdapter) AssignProxies(_ context.Context, req hub.ProxyAssignR
 	// Group planned mutations by provider.
 	freekitUpdates := make(map[string]map[string]string)
 	claudeUpdates := make(map[string]string)
-	geminiPending := make(map[int64]string)    // accountID -> sharedProxyID ("" for unassign)
+	geminiPending := make(map[int64]string)     // accountID -> sharedProxyID ("" for unassign)
 	chatgptPending := make(map[string]string)   // accountID -> sharedProxyID ("" for unassign)
 	codebuddyPending := make(map[string]string) // accountID -> sharedProxyID ("" for unassign)
 

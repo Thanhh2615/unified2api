@@ -17,6 +17,8 @@ import (
 
 const maxAPIKeys = 200
 
+var errAPIKeyNotFound = errors.New("API key not found")
+
 type APIKeyUsage struct {
 	Requests   int64                `json:"requests"`
 	ByProvider map[ProviderID]int64 `json:"by_provider"`
@@ -175,7 +177,7 @@ func (s *KeyStore) Update(id string, patch APIKeyPatch) (APIKeyView, error) {
 	_, err := s.store.UpdateHub(func(cfg *HubConfig) error {
 		index := slices.IndexFunc(cfg.APIKeys, func(key APIKeyRecord) bool { return key.ID == id })
 		if index < 0 {
-			return errors.New("API key not found")
+			return errAPIKeyNotFound
 		}
 		rec := &cfg.APIKeys[index]
 		if patch.Name != nil {
@@ -218,7 +220,7 @@ func (s *KeyStore) Delete(id string) error {
 	_, err := s.store.UpdateHub(func(cfg *HubConfig) error {
 		index := slices.IndexFunc(cfg.APIKeys, func(key APIKeyRecord) bool { return key.ID == id })
 		if index < 0 {
-			return errors.New("API key not found")
+			return errAPIKeyNotFound
 		}
 		cfg.APIKeys = slices.Delete(cfg.APIKeys, index, index+1)
 		return nil
@@ -229,6 +231,18 @@ func (s *KeyStore) Delete(id string) error {
 		s.mu.Unlock()
 	}
 	return err
+}
+
+func (s *KeyStore) Reveal(id string) (APIKeyRecord, error) {
+	records := s.store.readOnlySnapshot().Hub.APIKeys
+	for _, rec := range records {
+		if rec.ID == id {
+			rec.Scopes = slices.Clone(rec.Scopes)
+			rec.ProviderScopes = cloneProviderKeyScopes(rec.ProviderScopes)
+			return rec, nil
+		}
+	}
+	return APIKeyRecord{}, errAPIKeyNotFound
 }
 
 func normalizeKeyScopes(scopes []string) ([]string, error) {

@@ -71,7 +71,7 @@ func TestDataBackupExportStageAndPreBootApply(t *testing.T) {
 			},
 		},
 		Providers: map[ProviderID]ProviderEntry{
-			"claude":   {Enabled: true, Config: json.RawMessage(`{"retry_count":2}`)},
+			"claude":     {Enabled: true, Config: json.RawMessage(`{"retry_count":2}`)},
 			"openrouter": {Enabled: true, Config: json.RawMessage(`{"keys":[{"name":"or-1","key":"sk-or-secret"}]}`)},
 		},
 	}

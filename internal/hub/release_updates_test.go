@@ -129,11 +129,11 @@ func TestReleaseUpdateCheckerVersionComparisonMatrix(t *testing.T) {
 	defer srv.Close()
 
 	cases := []struct {
-		name           string
-		current        string
-		goos           string
-		wantUpdate     bool
-		wantApply      bool
+		name       string
+		current    string
+		goos       string
+		wantUpdate bool
+		wantApply  bool
 	}{
 		{name: "older stable updates", current: "v1.0.5", goos: "windows", wantUpdate: true, wantApply: true},
 		{name: "prerelease updates to matching stable", current: "v1.1.0-test", goos: "windows", wantUpdate: true, wantApply: true},

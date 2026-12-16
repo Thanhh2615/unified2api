@@ -23,10 +23,12 @@ import (
 const AdminCookieName = "unified2api_session"
 
 const (
-	loginWindow      = 5 * time.Minute
-	maxLoginTries    = 5
-	maxLoginPeers    = 4096
-	maxAdminSessions = 2048
+	loginWindow       = 5 * time.Minute
+	maxLoginTries     = 5
+	maxLoginPeers     = 4096
+	maxAdminSessions  = 2048
+	reauthWindow      = 5 * time.Minute
+	maxReauthFailures = 5
 )
 
 type SessionInfo struct {
@@ -37,14 +39,15 @@ type SessionInfo struct {
 }
 
 type AuthManager struct {
-	store      *ConfigStore
-	logger     *slog.Logger
-	mu         sync.Mutex
-	sessions   map[[sha256.Size]byte]SessionInfo
-	attempts   map[string][]time.Time
-	nextPrune  time.Time
-	generation uint64
-	argonSlots chan struct{}
+	store          *ConfigStore
+	logger         *slog.Logger
+	mu             sync.Mutex
+	sessions       map[[sha256.Size]byte]SessionInfo
+	attempts       map[string][]time.Time
+	reauthFailures []time.Time
+	nextPrune      time.Time
+	generation     uint64
+	argonSlots     chan struct{}
 }
 
 func NewAuthManager(store *ConfigStore, logger *slog.Logger) *AuthManager {
@@ -235,11 +238,80 @@ func (a *AuthManager) RequireCSRF(next http.Handler) http.Handler {
 	})
 }
 
-func (a *AuthManager) VerifyAdminPassword(password string) bool {
+func (a *AuthManager) pruneReauthFailuresLocked(now time.Time) []time.Time {
+	cutoff := now.Add(-reauthWindow)
+	failures := a.reauthFailures
+	for len(failures) > 0 && !failures[0].After(cutoff) {
+		failures = failures[1:]
+	}
+	if len(failures) == 0 {
+		a.reauthFailures = nil
+		return nil
+	}
+	a.reauthFailures = failures
+	return failures
+}
+
+// ReauthRateLimitStatus reports whether admin re-authentication is currently
+// locked out across all reveal/export/account routes and the retry delay in seconds.
+func (a *AuthManager) ReauthRateLimitStatus() (bool, int) {
+	if a == nil {
+		return false, 0
+	}
+	now := time.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	failures := a.pruneReauthFailuresLocked(now)
+	if len(failures) < maxReauthFailures {
+		return false, 0
+	}
+	remaining := failures[0].Add(reauthWindow).Sub(now)
+	if remaining < time.Second {
+		remaining = time.Second
+	}
+	secs := int((remaining + time.Second - 1) / time.Second)
+	return true, secs
+}
+
+// VerifyAdminPasswordChecked enforces a shared sliding-window failure budget
+// before executing expensive Argon2id verification.
+func (a *AuthManager) VerifyAdminPasswordChecked(password string) (bool, bool) {
+	if a == nil || a.store == nil {
+		return false, false
+	}
+	now := time.Now()
+	a.mu.Lock()
+	failures := a.pruneReauthFailuresLocked(now)
+	if len(failures) >= maxReauthFailures {
+		a.mu.Unlock()
+		return false, true
+	}
+	a.mu.Unlock()
+
 	a.argonSlots <- struct{}{}
 	defer func() { <-a.argonSlots }()
 	cfg := a.store.authConfig()
-	return security.VerifyPassword(cfg.PasswordHash, password) && cfg == a.store.authConfig()
+	ok := security.VerifyPassword(cfg.PasswordHash, password) && cfg == a.store.authConfig()
+
+	now = time.Now()
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if ok {
+		a.reauthFailures = nil
+		return true, false
+	}
+	failures = a.pruneReauthFailuresLocked(now)
+	failures = append(failures, now)
+	if len(failures) > maxReauthFailures {
+		failures = failures[len(failures)-maxReauthFailures:]
+	}
+	a.reauthFailures = failures
+	return false, false
+}
+
+func (a *AuthManager) VerifyAdminPassword(password string) bool {
+	ok, _ := a.VerifyAdminPasswordChecked(password)
+	return ok
 }
 
 func (a *AuthManager) InvalidateAll() {

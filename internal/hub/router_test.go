@@ -787,3 +787,41 @@ func TestGatewayRouterNilRegistryDoesNotPanic(t *testing.T) {
 		t.Fatalf("inline prefixed provider with nil registry = %d: %s, want 404 provider_not_found", inlineRec.Code, inlineRec.Body.String())
 	}
 }
+
+func TestEncodeGatewayModelEntryDropsImpossibleOutputLimits(t *testing.T) {
+	impossibleCodeBuddy := encodeGatewayModelEntry("codebuddy/deepseek-v4.1-flash", ProviderModel{
+		ID:       "deepseek-v4.1-flash",
+		Provider: "codebuddy",
+		Raw: map[string]any{
+			"context_window":    300000,
+			"max_output_tokens": 393216,
+		},
+	})
+	if _, exists := impossibleCodeBuddy["max_output_tokens"]; exists {
+		t.Fatalf("expected max_output_tokens >= context_window to be omitted, got %v", impossibleCodeBuddy["max_output_tokens"])
+	}
+
+	impossibleFreekit := encodeGatewayModelEntry("openrouter/bad", ProviderModel{
+		ID:       "bad",
+		Provider: "openrouter",
+		Raw: map[string]any{
+			"context_window": 256000,
+			"max_output":     256000,
+		},
+	})
+	if _, exists := impossibleFreekit["max_output"]; exists {
+		t.Fatalf("expected max_output >= context_window to be omitted, got %v", impossibleFreekit["max_output"])
+	}
+
+	valid := encodeGatewayModelEntry("codebuddy/deepseek-v4.1-flash-sg", ProviderModel{
+		ID:       "deepseek-v4.1-flash-sg",
+		Provider: "codebuddy",
+		Raw: map[string]any{
+			"context_window":    300000,
+			"max_output_tokens": 128000,
+		},
+	})
+	if valid["max_output_tokens"] != 128000 {
+		t.Fatalf("expected valid max_output_tokens=128000 to be preserved, got %v", valid["max_output_tokens"])
+	}
+}

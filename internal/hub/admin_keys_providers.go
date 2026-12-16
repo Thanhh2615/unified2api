@@ -112,7 +112,7 @@ func (s *AdminServer) handlePatchKey(w http.ResponseWriter, r *http.Request) {
 	view, err := s.keys.Update(id, patch)
 	if err != nil {
 		status := http.StatusBadRequest
-		if strings.Contains(err.Error(), "not found") {
+		if errors.Is(err, errAPIKeyNotFound) {
 			status = http.StatusNotFound
 		}
 		writeAuthError(w, status, "update_key_failed", err.Error())
@@ -129,7 +129,7 @@ func (s *AdminServer) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.keys.Delete(id); err != nil {
 		status := http.StatusBadRequest
-		if strings.Contains(err.Error(), "not found") {
+		if errors.Is(err, errAPIKeyNotFound) {
 			status = http.StatusNotFound
 		}
 		writeAuthError(w, status, "delete_key_failed", err.Error())
@@ -137,6 +137,50 @@ func (s *AdminServer) handleDeleteKey(w http.ResponseWriter, r *http.Request) {
 	}
 	s.refreshAllSecrets()
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *AdminServer) handleRevealKey(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "API key ID is required.")
+		return
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 64<<10))
+	if err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Could not read API key reveal payload.")
+		return
+	}
+	var input struct {
+		Password string `json:"password"`
+	}
+	if err := decodeStrictObject(body, &input); err != nil {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", err.Error())
+		return
+	}
+	if input.Password == "" {
+		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Password is required.")
+		return
+	}
+	if !s.verifyReauthRequest(w, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
+		return
+	}
+	rec, err := s.keys.Reveal(id)
+	if err != nil {
+		status := http.StatusBadRequest
+		if errors.Is(err, errAPIKeyNotFound) {
+			status = http.StatusNotFound
+		}
+		writeAuthError(w, status, "reveal_key_failed", err.Error())
+		return
+	}
+	if s.logger != nil {
+		s.logger.Info("API key revealed", "event", "api_key_revealed", "key_id", rec.ID)
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeAuthJSON(w, http.StatusOK, map[string]any{
+		"id":      rec.ID,
+		"raw_key": rec.Key,
+	})
 }
 
 func (s *AdminServer) handleAdminHealthz(w http.ResponseWriter, _ *http.Request) {
@@ -242,6 +286,21 @@ func (s *AdminServer) handleApplyUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
+func isProviderReauthSubPath(subPath string) bool {
+	trimmed := strings.Trim(strings.TrimSpace(subPath), "/")
+	return trimmed == "reveal" || strings.HasSuffix(trimmed, "/reveal") ||
+		trimmed == "export" || strings.HasSuffix(trimmed, "/export")
+}
+
+func shouldSerializeProviderWithPool(providerID ProviderID, method, subPath string) bool {
+	if providerID != "opencode" || method == http.MethodGet || method == http.MethodHead {
+		return false
+	}
+	trimmed := strings.Trim(strings.TrimSpace(subPath), "/")
+	return trimmed == "config" || strings.HasPrefix(trimmed, "config/") ||
+		trimmed == "proxies" || strings.HasPrefix(trimmed, "proxies/")
+}
+
 func (s *AdminServer) handleProviderAdmin(w http.ResponseWriter, r *http.Request) {
 	rest := strings.TrimPrefix(r.URL.Path, "/api/providers/")
 	idStr, subPath, _ := strings.Cut(rest, "/")
@@ -254,6 +313,16 @@ func (s *AdminServer) handleProviderAdmin(w http.ResponseWriter, r *http.Request
 	if !ok {
 		writeAuthError(w, http.StatusNotFound, "provider_not_found", "Unknown provider: "+idStr)
 		return
+	}
+	if r.Method == http.MethodPost && isProviderReauthSubPath(subPath) {
+		if limited, _ := s.auth.ReauthRateLimitStatus(); limited {
+			s.writeReauthRateLimited(w)
+			return
+		}
+	}
+	if shouldSerializeProviderWithPool(providerID, r.Method, subPath) {
+		s.poolUpdateMu.Lock()
+		defer s.poolUpdateMu.Unlock()
 	}
 	if _, hasStartupMirror := s.startupMirrors[providerID]; hasStartupMirror && subPath == "config" && (r.Method == http.MethodPut || r.Method == http.MethodGet) {
 		s.serveMirrorProviderConfig(w, r, providerID, handler)

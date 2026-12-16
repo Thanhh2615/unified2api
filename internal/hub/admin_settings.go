@@ -103,6 +103,41 @@ func (s *AdminServer) buildProviderSummaries(r *http.Request) []providerSummaryV
 
 func (s *AdminServer) handleModels(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Cache-Control", "no-store")
+	targetProvider := strings.TrimSpace(r.URL.Query().Get("provider"))
+	if targetProvider != "" && !strings.EqualFold(targetProvider, "auto") {
+		p, ok := s.registry.Get(ProviderID(targetProvider))
+		if !ok || !p.Enabled() {
+			writeAuthJSON(w, http.StatusOK, map[string]any{"models": []unifiedModelView{}})
+			return
+		}
+		models, err := p.Models(r.Context())
+		if err != nil {
+			writeAuthJSON(w, http.StatusOK, map[string]any{"models": []unifiedModelView{}})
+			return
+		}
+		pid := string(p.ID())
+		seen := make(map[string]struct{}, len(models))
+		out := make([]unifiedModelView, 0, len(models))
+		for _, m := range models {
+			if m.ID == "" {
+				continue
+			}
+			if _, dup := seen[m.ID]; dup {
+				continue
+			}
+			seen[m.ID] = struct{}{}
+			out = append(out, unifiedModelView{
+				ID:        m.ID,
+				Name:      m.Name,
+				OwnedBy:   m.OwnedBy,
+				Provider:  pid,
+				Providers: []string{pid},
+			})
+		}
+		writeAuthJSON(w, http.StatusOK, map[string]any{"models": out})
+		return
+	}
+
 	snap := s.store.Snapshot()
 	ordered := orderedRegisteredProviders(s.registry, snap.Hub.Routing)
 

@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -64,8 +66,8 @@ type ReleaseApplierOptions struct {
 // ReleaseApplier downloads, SHA-256 verifies, and atomically swaps a Windows release binary.
 type ReleaseApplier struct {
 	checker                 *ReleaseUpdateChecker
-	dataDir                 string
 	executablePath          string
+	initialSHA              string
 	httpClient              *http.Client
 	goos                    string
 	goarch                  string
@@ -96,6 +98,12 @@ func NewReleaseApplier(opts ReleaseApplierOptions) *ReleaseApplier {
 	if exePath == "" {
 		exePath = ResolveCurrentExecutablePath()
 	}
+	var initialSHA string
+	if exePath != "" {
+		if info, err := os.Stat(exePath); err == nil && info.Mode().IsRegular() {
+			initialSHA, _ = sha256File(exePath)
+		}
+	}
 	client := opts.HTTPClient
 	if client == nil {
 		client = &http.Client{Timeout: releaseDownloadTimeout}
@@ -106,8 +114,8 @@ func NewReleaseApplier(opts ReleaseApplierOptions) *ReleaseApplier {
 	}
 	return &ReleaseApplier{
 		checker:                 opts.Checker,
-		dataDir:                 strings.TrimSpace(opts.DataDir),
 		executablePath:          exePath,
+		initialSHA:              initialSHA,
 		httpClient:              buildReleaseDownloadClient(client, expectedRepo, opts.AllowInsecureURLForTest),
 		goos:                    goos,
 		goarch:                  goarch,
@@ -262,6 +270,34 @@ func (a *ReleaseApplier) Apply(ctx context.Context, requestedVersion string) (Ap
 		}, nil
 	}
 
+	unlock, locked, lockErr := tryReleaseUpdateLock(a.executablePath)
+	if lockErr != nil {
+		return ApplyResult{}, &ReleaseApplyError{StatusCode: http.StatusInternalServerError, Code: "update_lock_failed", Message: "Could not acquire the update installation lock."}
+	}
+	if !locked {
+		return ApplyResult{}, &ReleaseApplyError{StatusCode: http.StatusConflict, Code: "update_apply_in_progress", Message: "An update installation is already in progress."}
+	}
+	defer unlock()
+
+	currentSHA, hashErr := sha256File(a.executablePath)
+	if hashErr != nil {
+		return ApplyResult{}, &ReleaseApplyError{
+			StatusCode: http.StatusInternalServerError,
+			Code:       "executable_unreadable",
+			Message:    "Could not read target executable for version verification.",
+		}
+	}
+	if err := verifyInstalledExecutableMarker(a.executablePath, currentSHA, currentVersion); err != nil {
+		return ApplyResult{}, err
+	}
+	if a.initialSHA != "" && subtle.ConstantTimeCompare([]byte(a.initialSHA), []byte(currentSHA)) != 1 {
+		return ApplyResult{}, &ReleaseApplyError{
+			StatusCode: http.StatusConflict,
+			Code:       "stale_updater",
+			Message:    "Executable on disk changed after startup; restart Unified2API before applying updates.",
+		}
+	}
+
 	if asset.Size > a.maxBytes {
 		return ApplyResult{}, &ReleaseApplyError{
 			StatusCode: http.StatusBadGateway,
@@ -282,23 +318,16 @@ func (a *ReleaseApplier) Apply(ctx context.Context, requestedVersion string) (Ap
 		return ApplyResult{}, err
 	}
 
-	updatesDir := filepath.Join(a.dataDir, "updates")
-	if a.dataDir == "" {
-		updatesDir = filepath.Join(filepath.Dir(a.executablePath), "updates")
+	stageFile, err := os.CreateTemp(filepath.Dir(a.executablePath), filepath.Base(a.executablePath)+".download-*.part")
+	if err != nil {
+		return ApplyResult{}, &ReleaseApplyError{StatusCode: http.StatusInternalServerError, Code: "staging_write_failed", Message: "Could not create a unique staging file."}
 	}
-	if err := os.MkdirAll(updatesDir, 0o755); err != nil {
-		return ApplyResult{}, &ReleaseApplyError{
-			StatusCode: http.StatusInternalServerError,
-			Code:       "staging_dir_failed",
-			Message:    fmt.Sprintf("Could not prepare updates directory: %v", err),
-		}
-	}
-
-	safeName := filepath.Base(asset.Name)
-	partPath := filepath.Join(updatesDir, safeName+".part")
-	defer func() {
+	partPath := stageFile.Name()
+	if err := stageFile.Close(); err != nil {
 		_ = os.Remove(partPath)
-	}()
+		return ApplyResult{}, &ReleaseApplyError{StatusCode: http.StatusInternalServerError, Code: "staging_write_failed", Message: "Could not prepare the staging file."}
+	}
+	defer func() { _ = os.Remove(partPath) }()
 
 	actualSHA, err := a.downloadToPart(ctx, asset.URL, partPath)
 	if err != nil {
@@ -321,8 +350,31 @@ func (a *ReleaseApplier) Apply(ctx context.Context, requestedVersion string) (Ap
 			Message:    fmt.Sprintf("Could not stage replacement binary: %v", err),
 		}
 	}
+	stagedSHA, err := sha256File(stagedNew)
+	if err != nil || subtle.ConstantTimeCompare([]byte(stagedSHA), []byte(expectedSHA)) != 1 {
+		_ = os.Remove(stagedNew)
+		return ApplyResult{}, &ReleaseApplyError{StatusCode: http.StatusBadGateway, Code: "checksum_mismatch", Message: "Staged release binary failed SHA-256 verification."}
+	}
+	if subtle.ConstantTimeCompare([]byte(stagedSHA), []byte(currentSHA)) == 1 {
+		_ = os.Remove(stagedNew)
+		return ApplyResult{}, &ReleaseApplyError{
+			StatusCode: http.StatusConflict,
+			Code:       "binary_unchanged",
+			Message:    "Staged release binary matches the executable already installed on disk.",
+		}
+	}
+	markerCreated, err := ensureReleaseVersionMarker(a.executablePath, stagedSHA, latestTag)
+	if err != nil {
+		_ = os.Remove(stagedNew)
+		return ApplyResult{}, err
+	}
 	if err := swapBinaryAtomic(a.executablePath, stagedNew); err != nil {
 		_ = os.Remove(stagedNew)
+		if markerCreated {
+			if _, statErr := os.Stat(a.executablePath); statErr == nil {
+				_ = os.Remove(releaseVersionMarkerPath(a.executablePath, stagedSHA))
+			}
+		}
 		return ApplyResult{}, &ReleaseApplyError{
 			StatusCode: http.StatusInternalServerError,
 			Code:       "binary_swap_failed",
@@ -702,6 +754,19 @@ func isExecutableDirWritable(dir string) bool {
 	return true
 }
 
+func sha256File(path string) (string, error) {
+	file, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer file.Close()
+	hasher := sha256.New()
+	if _, err := io.Copy(hasher, file); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hasher.Sum(nil)), nil
+}
+
 func copyFileSync(src, dst string, mode os.FileMode) error {
 	in, err := os.Open(src)
 	if err != nil {
@@ -724,6 +789,150 @@ func copyFileSync(src, dst string, mode os.FileMode) error {
 	return out.Close()
 }
 
+type releaseVersionMarker struct {
+	Version string `json:"version"`
+	SHA256  string `json:"sha256"`
+}
+
+func releaseVersionMarkerPath(exePath, shaHex string) string {
+	return exePath + ".version-" + strings.ToLower(strings.TrimSpace(shaHex))
+}
+
+func readReleaseVersionMarker(exePath, shaHex string) (*releaseVersionMarker, bool, error) {
+	markerPath := releaseVersionMarkerPath(exePath, shaHex)
+	info, err := os.Lstat(markerPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || info.Size() == 0 || info.Size() > 4096 {
+		return nil, true, errors.New("invalid installed version marker file")
+	}
+	raw, err := os.ReadFile(markerPath)
+	if err != nil {
+		return nil, true, err
+	}
+	if !utf8.Valid(raw) {
+		return nil, true, errors.New("non-UTF8 installed version marker")
+	}
+	var marker releaseVersionMarker
+	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&marker); err != nil {
+		return nil, true, err
+	}
+	var extra any
+	if err := dec.Decode(&extra); err != io.EOF {
+		return nil, true, errors.New("trailing data in installed version marker")
+	}
+	normSHA, ok := normalizeSHA256Hex(marker.SHA256)
+	marker.Version = strings.TrimSpace(marker.Version)
+	if !ok || normSHA != strings.ToLower(strings.TrimSpace(shaHex)) || marker.Version == "" {
+		return nil, true, errors.New("installed version marker metadata mismatch")
+	}
+	marker.SHA256 = normSHA
+	return &marker, true, nil
+}
+
+func verifyInstalledExecutableMarker(exePath, currentSHA, runningVersion string) error {
+	marker, exists, err := readReleaseVersionMarker(exePath, currentSHA)
+	if err != nil {
+		return &ReleaseApplyError{
+			StatusCode: http.StatusConflict,
+			Code:       "update_marker_corrupt",
+			Message:    "Installed release version marker is corrupted or unreadable; refusing to overwrite executable.",
+		}
+	}
+	if !exists {
+		return nil
+	}
+	// Canonical string equality prevents SemVer equivalence (e.g. build metadata differences) from aliasing.
+	if marker.Version != strings.TrimSpace(runningVersion) {
+		return &ReleaseApplyError{
+			StatusCode: http.StatusConflict,
+			Code:       "stale_updater",
+			Message:    fmt.Sprintf("Executable on disk belongs to version %s while this process reports %s; restart before applying updates.", marker.Version, strings.TrimSpace(runningVersion)),
+		}
+	}
+	return nil
+}
+
+func ensureReleaseVersionMarker(exePath, targetSHA, targetVersion string) (bool, error) {
+	trimmedVer := strings.TrimSpace(targetVersion)
+	normTargetSHA, ok := normalizeSHA256Hex(targetSHA)
+	if !ok || trimmedVer == "" {
+		return false, &ReleaseApplyError{
+			StatusCode: http.StatusInternalServerError,
+			Code:       "update_marker_write_failed",
+			Message:    "Cannot record release version marker without valid digest and version.",
+		}
+	}
+	existing, exists, err := readReleaseVersionMarker(exePath, normTargetSHA)
+	if err != nil {
+		return false, &ReleaseApplyError{
+			StatusCode: http.StatusConflict,
+			Code:       "update_marker_corrupt",
+			Message:    "Existing target release version marker is corrupted; refusing update.",
+		}
+	}
+	if exists {
+		if existing.Version != trimmedVer {
+			return false, &ReleaseApplyError{
+				StatusCode: http.StatusConflict,
+				Code:       "update_marker_conflict",
+				Message:    fmt.Sprintf("Target release digest already recorded for version %s, conflicts with %s.", existing.Version, trimmedVer),
+			}
+		}
+		return false, nil
+	}
+	payload, err := json.Marshal(releaseVersionMarker{Version: trimmedVer, SHA256: normTargetSHA})
+	if err != nil {
+		return false, &ReleaseApplyError{
+			StatusCode: http.StatusInternalServerError,
+			Code:       "update_marker_write_failed",
+			Message:    "Could not serialize release version marker.",
+		}
+	}
+	markerPath := releaseVersionMarkerPath(exePath, normTargetSHA)
+	f, err := os.OpenFile(markerPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return false, &ReleaseApplyError{
+			StatusCode: http.StatusInternalServerError,
+			Code:       "update_marker_write_failed",
+			Message:    fmt.Sprintf("Could not create release version marker: %v", err),
+		}
+	}
+	if _, err := f.Write(payload); err != nil {
+		_ = f.Close()
+		_ = os.Remove(markerPath)
+		return false, &ReleaseApplyError{
+			StatusCode: http.StatusInternalServerError,
+			Code:       "update_marker_write_failed",
+			Message:    fmt.Sprintf("Could not write release version marker: %v", err),
+		}
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(markerPath)
+		return false, &ReleaseApplyError{
+			StatusCode: http.StatusInternalServerError,
+			Code:       "update_marker_write_failed",
+			Message:    fmt.Sprintf("Could not flush release version marker: %v", err),
+		}
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(markerPath)
+		return false, &ReleaseApplyError{
+			StatusCode: http.StatusInternalServerError,
+			Code:       "update_marker_write_failed",
+			Message:    fmt.Sprintf("Could not close release version marker: %v", err),
+		}
+	}
+	return true, nil
+}
+
 // oldBinaryRetentionWindow keeps the last-good .old binary on disk across a
 // fresh self-update restart so operators can roll back if the new build fails
 // after early startup, while still pruning expired backups cleanly.
@@ -739,7 +948,9 @@ func swapBinaryAtomic(exePath, stagedNew string) error {
 		return fmt.Errorf("move current binary aside: %w", err)
 	}
 	if err := os.Rename(stagedNew, exePath); err != nil {
-		_ = os.Rename(oldPath, exePath)
+		if rbErr := os.Rename(oldPath, exePath); rbErr != nil {
+			return fmt.Errorf("promote new binary: %w (rollback failed: %v)", err, rbErr)
+		}
 		return fmt.Errorf("promote new binary: %w", err)
 	}
 	now := time.Now()
@@ -747,29 +958,41 @@ func swapBinaryAtomic(exePath, stagedNew string) error {
 	return nil
 }
 
-// CleanupStaleUpdateArtifacts removes leftover .new and *.part staging files
-// immediately on startup, and prunes .old rollback binaries only once they
-// exceed oldBinaryRetentionWindow so fresh updates retain a local rollback copy.
-func CleanupStaleUpdateArtifacts(exePath, updatesDir string) {
-	if trimmed := strings.TrimSpace(exePath); trimmed != "" {
-		oldPath := trimmed + ".old"
-		if info, err := os.Stat(oldPath); err == nil && !info.IsDir() && time.Since(info.ModTime()) >= oldBinaryRetentionWindow {
-			_ = os.Remove(oldPath)
-		}
-		_ = os.Remove(trimmed + ".new")
+// CleanupStaleUpdateArtifacts removes only staging files belonging to this executable.
+// A platform lock prevents cleanup from interrupting an active updater.
+func CleanupStaleUpdateArtifacts(exePath, _ string) {
+	exePath = strings.TrimSpace(exePath)
+	if exePath == "" {
+		return
 	}
-	if trimmed := strings.TrimSpace(updatesDir); trimmed != "" {
-		entries, err := os.ReadDir(trimmed)
-		if err == nil {
-			for _, entry := range entries {
-				if entry.IsDir() {
-					continue
-				}
-				name := strings.ToLower(entry.Name())
-				if strings.HasSuffix(name, ".part") || strings.HasSuffix(name, ".new") {
-					_ = os.Remove(filepath.Join(trimmed, entry.Name()))
-				}
-			}
+	unlock, locked, err := tryReleaseUpdateLock(exePath)
+	if err != nil || !locked {
+		return
+	}
+	defer unlock()
+	info, err := os.Stat(exePath)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	oldPath := exePath + ".old"
+	if info, err := os.Stat(oldPath); err == nil && !info.IsDir() && time.Since(info.ModTime()) >= oldBinaryRetentionWindow {
+		_ = os.Remove(oldPath)
+	}
+	_ = os.Remove(exePath + ".new")
+	entries, err := os.ReadDir(filepath.Dir(exePath))
+	if err != nil {
+		return
+	}
+	prefix := strings.ToLower(filepath.Base(exePath) + ".download-")
+	for _, entry := range entries {
+		name := strings.ToLower(entry.Name())
+		if entry.IsDir() || !strings.HasPrefix(name, prefix) || !strings.HasSuffix(name, ".part") {
+			continue
 		}
+		id := strings.TrimSuffix(strings.TrimPrefix(name, prefix), ".part")
+		if len(id) == 0 || len(id) > 10 || strings.Trim(id, "0123456789") != "" {
+			continue
+		}
+		_ = os.Remove(filepath.Join(filepath.Dir(exePath), entry.Name()))
 	}
 }

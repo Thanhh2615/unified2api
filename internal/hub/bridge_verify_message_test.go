@@ -27,7 +27,7 @@ func TestBridgeGeminiVerifyMessage(t *testing.T) {
 			detail: "检测失败：dial tcp 10.0.0.1:8080: connect: connection refused",
 			want:   []string{"Đã lưu cookie", "dial tcp 10.0.0.1:8080"},
 			deny:   []string{"检测失败"},
-		},		{
+		}, {
 			name:   "login redirect",
 			detail: "cookie 无效：被重定向到登录页",
 			want:   []string{"Đã lưu cookie", "chuyển hướng về trang đăng nhập"},

@@ -279,7 +279,30 @@ func (s *ConfigStore) updateProvider(id ProviderID, update func(*ProviderEntry))
 func (s *ConfigStore) Reload() (RootConfig, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	data, err := os.ReadFile(s.path)
+	next, err := readRootConfig(s.path)
+	if err != nil {
+		return RootConfig{}, err
+	}
+	if err := s.publish(next, false); err != nil {
+		return RootConfig{}, err
+	}
+	return cloneRoot(s.current), nil
+}
+
+// ReadConfig validates a configuration without publishing it or migrating credentials.
+func ReadConfig(path string) (RootConfig, error) {
+	next, err := readRootConfig(path)
+	if err != nil {
+		return RootConfig{}, err
+	}
+	if err := normalizeRoot(&next); err != nil {
+		return RootConfig{}, err
+	}
+	return next, nil
+}
+
+func readRootConfig(path string) (RootConfig, error) {
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return RootConfig{}, err
 	}
@@ -291,10 +314,7 @@ func (s *ConfigStore) Reload() (RootConfig, error) {
 	if err := decodeStrictObject(data, &next); err != nil {
 		return RootConfig{}, err
 	}
-	if err := s.publish(next, false); err != nil {
-		return RootConfig{}, err
-	}
-	return cloneRoot(s.current), nil
+	return next, nil
 }
 
 // publish validates and persists an isolated candidate before replacing live state.
@@ -430,11 +450,17 @@ func normalizeRoot(cfg *RootConfig) error {
 		if len(entry.Config) == 0 {
 			continue
 		}
-		decoder := json.NewDecoder(bytes.NewReader(entry.Config))
-		decoder.UseNumber()
-		if !utf8.Valid(entry.Config) || !json.Valid(entry.Config) || scanJSON(decoder) != nil {
+		configJSON, stripErr := stripJSONC(entry.Config)
+		if stripErr != nil {
 			return errors.New("invalid provider configuration JSON")
 		}
+		decoder := json.NewDecoder(bytes.NewReader(configJSON))
+		decoder.UseNumber()
+		if !utf8.Valid(entry.Config) || !json.Valid(configJSON) || scanJSON(decoder) != nil {
+			return errors.New("invalid provider configuration JSON")
+		}
+		entry.Config = json.RawMessage(configJSON)
+		cfg.Providers[id] = entry
 	}
 	return nil
 }

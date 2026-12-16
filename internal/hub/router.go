@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	"path"
 	"regexp"
@@ -290,6 +291,28 @@ func (g *gatewayRouter) handleModels(w http.ResponseWriter, r *http.Request) {
 	_ = json.NewEncoder(w).Encode(map[string]any{"object": "list", "data": data})
 }
 
+func gatewayPositiveInt(v any) int {
+	switch n := v.(type) {
+	case int:
+		if n > 0 {
+			return n
+		}
+	case int64:
+		if n > 0 {
+			return int(n)
+		}
+	case float64:
+		if !math.IsNaN(n) && !math.IsInf(n, 0) && n >= 1 && n <= float64(math.MaxInt) {
+			return int(n)
+		}
+	case json.Number:
+		if parsed, err := n.Int64(); err == nil && parsed > 0 {
+			return int(parsed)
+		}
+	}
+	return 0
+}
+
 func encodeGatewayModelEntry(id string, m ProviderModel) map[string]any {
 	ownedBy := m.OwnedBy
 	if ownedBy == "" {
@@ -307,6 +330,17 @@ func encodeGatewayModelEntry(id string, m ProviderModel) map[string]any {
 	for k, v := range m.Raw {
 		if _, exists := entry[k]; !exists {
 			entry[k] = v
+		}
+	}
+	cw := gatewayPositiveInt(entry["context_window"])
+	if cw == 0 {
+		cw = gatewayPositiveInt(entry["context_length"])
+	}
+	if cw > 0 {
+		for _, key := range []string{"max_output_tokens", "max_output", "max_completion_tokens"} {
+			if mo := gatewayPositiveInt(entry[key]); mo >= cw {
+				delete(entry, key)
+			}
 		}
 	}
 	return entry

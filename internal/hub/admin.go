@@ -16,7 +16,9 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -60,6 +62,7 @@ type AdminServer struct {
 	mirror         *MirrorBroker
 	tunnel         *TunnelService
 	pool           PoolAdminBackend
+	poolUpdateMu   sync.Mutex
 	bridge         *BridgeBroker
 	localScanner   *LocalKeyScanner
 	playground     *PlaygroundHandler
@@ -134,7 +137,30 @@ type hubSettingsView struct {
 	Effective        EffectiveListeners        `json:"effective"`
 	RestartRequired  bool                      `json:"restart_required"`
 	RestartFields    []string                  `json:"restart_fields"`
+	PoolSyncWarning  string                    `json:"pool_sync_warning,omitempty"`
 	Providers        []providerSettingsSummary `json:"providers"`
+}
+
+func (s *AdminServer) writeReauthRateLimited(w http.ResponseWriter) {
+	_, retryAfter := s.auth.ReauthRateLimitStatus()
+	if retryAfter <= 0 {
+		retryAfter = int(reauthWindow / time.Second)
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
+	writeAuthError(w, http.StatusTooManyRequests, "rate_limited", "Too many failed admin password attempts.")
+}
+
+func (s *AdminServer) verifyReauthRequest(w http.ResponseWriter, password string, failStatus int, failCode, failMessage string) bool {
+	ok, limited := s.auth.VerifyAdminPasswordChecked(password)
+	if limited {
+		s.writeReauthRateLimited(w)
+		return false
+	}
+	if !ok {
+		writeAuthError(w, failStatus, failCode, failMessage)
+		return false
+	}
+	return true
 }
 
 // searchSettingsView exposes search configuration without echoing stored keys.
@@ -335,7 +361,10 @@ func (s *AdminServer) buildHandler() http.Handler {
 	mux.Handle("GET /api/hub/pool/proxies", withAuth(s.handleGetPoolProxies))
 	mux.Handle("PUT /api/hub/pool/proxies", withCSRF(s.handlePutPoolProxies))
 	mux.Handle("POST /api/hub/pool/proxies/probe", withCSRF(s.handleProbePoolProxies))
+	mux.Handle("POST /api/hub/pool/proxies/reveal", withCSRF(s.handleRevealPoolProxies))
 	mux.Handle("POST /api/hub/pool/proxies/assign", withCSRF(s.handleAssignPoolProxies))
+	mux.Handle("POST /api/hub/pool/proxies/sync/from-opencode", withCSRF(s.handleSyncPoolProxiesFromOpenCode))
+	mux.Handle("POST /api/hub/pool/proxies/sync/to-opencode", withCSRF(s.handleSyncPoolProxiesToOpenCode))
 	mux.Handle("GET /api/hub/pool/cooldowns", withAuth(s.handleGetPoolCooldowns))
 	mux.Handle("POST /api/hub/pool/cooldowns/clear", withCSRF(s.handleClearPoolCooldowns))
 	mux.Handle("GET /api/hub/pool/resilience", withAuth(s.handleGetPoolResilience))
@@ -344,6 +373,7 @@ func (s *AdminServer) buildHandler() http.Handler {
 	mux.Handle("POST /api/hub/api-keys", withCSRF(s.handleCreateKey))
 	mux.Handle("PATCH /api/hub/api-keys/{id}", withCSRF(s.handlePatchKey))
 	mux.Handle("DELETE /api/hub/api-keys/{id}", withCSRF(s.handleDeleteKey))
+	mux.Handle("POST /api/hub/api-keys/{id}/reveal", withCSRF(s.handleRevealKey))
 	mux.Handle("POST /api/hub/playground/inference", withCSRF(s.playground.HandleInference))
 	mux.HandleFunc("GET /api/hub/healthz", s.handleAdminHealthz)
 	mux.Handle("GET /api/hub/updates", withAuth(s.handleGetUpdates))
@@ -534,8 +564,7 @@ func (s *AdminServer) handleAccount(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusBadRequest, "weak_password", "New password must contain at least 10 characters.")
 		return
 	}
-	if !s.auth.VerifyAdminPassword(input.CurrentPassword) {
-		writeAuthError(w, http.StatusUnauthorized, "invalid_credentials", "Current password is incorrect.")
+	if !s.verifyReauthRequest(w, input.CurrentPassword, http.StatusUnauthorized, "invalid_credentials", "Current password is incorrect.") {
 		return
 	}
 

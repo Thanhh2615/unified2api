@@ -1,13 +1,13 @@
 package hub
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"bufio"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -247,9 +247,12 @@ func TestReleaseApplierSucceedsWithDigestAndSwapsBinary(t *testing.T) {
 		t.Fatalf("backup .old executable content mismatch: err=%v got=%q", err, gotOld)
 	}
 
-	// Verify startup cleanup removes .new and leftover .part files immediately while
-	// preserving a fresh .old rollback binary until its retention window expires.
+	// Cleanup removes this installation's staging files while preserving shared data.
 	if err := os.WriteFile(exePath+".new", []byte("stale"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ownPart := exePath + ".download-1234567890.part"
+	if err := os.WriteFile(ownPart, []byte("part"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	updatesDir := filepath.Join(dataDir, "updates")
@@ -263,10 +266,13 @@ func TestReleaseApplierSucceedsWithDigestAndSwapsBinary(t *testing.T) {
 
 	CleanupStaleUpdateArtifacts(exePath, updatesDir)
 
-	for _, p := range []string{exePath + ".new", partFile} {
+	for _, p := range []string{exePath + ".new", ownPart} {
 		if _, err := os.Stat(p); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expected %s to be removed by startup cleanup, stat err=%v", p, err)
 		}
+	}
+	if _, err := os.Stat(partFile); err != nil {
+		t.Fatalf("expected unrelated shared staging file to be preserved: %v", err)
 	}
 	if _, err := os.Stat(exePath + ".old"); err != nil {
 		t.Fatalf("expected fresh .old rollback binary to be preserved on first boot, stat err=%v", err)
@@ -554,7 +560,7 @@ func TestReleaseApplierSHA256SumsFallbackAndFailures(t *testing.T) {
 		}
 	})
 
-	t.Run("rejects checksum mismatch and leaves no files in data/updates", func(t *testing.T) {
+	t.Run("rejects checksum mismatch and removes staging files", func(t *testing.T) {
 		var srv *httptest.Server
 		srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch r.URL.Path {
@@ -605,9 +611,12 @@ func TestReleaseApplierSHA256SumsFallbackAndFailures(t *testing.T) {
 		if string(gotExe) != "original-exe" {
 			t.Fatalf("original exe was modified after checksum mismatch: %q", gotExe)
 		}
-		entries, _ := os.ReadDir(filepath.Join(dataDir, "updates"))
-		if len(entries) != 0 {
-			t.Fatalf("expected data/updates to be clean after mismatch, found %d entries", len(entries))
+		entries, err := filepath.Glob(exe + ".download-*.part")
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("unexpected staging files after checksum mismatch: files=%v err=%v", entries, err)
+		}
+		if _, err := os.Stat(exe + ".new"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected staged binary after checksum mismatch: %v", err)
 		}
 	})
 
@@ -899,9 +908,16 @@ func TestReleaseApplierGuardsManualConcurrencyAndRollback(t *testing.T) {
 		if !errors.As(err, &applyErr) || applyErr.Code != "asset_too_large" {
 			t.Fatalf("expected asset_too_large on streamed overflow, got %v", err)
 		}
-		entries, _ := os.ReadDir(filepath.Join(dataDir, "updates"))
-		if len(entries) != 0 {
-			t.Fatalf("expected data/updates to be clean after streamed overflow, found %d entries", len(entries))
+		entries, err := filepath.Glob(exe + ".download-*.part")
+		if err != nil || len(entries) != 0 {
+			t.Fatalf("unexpected staging files after streamed overflow: files=%v err=%v", entries, err)
+		}
+		if _, err := os.Stat(exe + ".new"); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected staged binary after streamed overflow: %v", err)
+		}
+		gotExe, err := os.ReadFile(exe)
+		if err != nil || string(gotExe) != "old" {
+			t.Fatalf("original executable changed after streamed overflow: content=%q err=%v", gotExe, err)
 		}
 	})
 }
@@ -1002,4 +1018,206 @@ func TestSwapBinaryAtomicWhileExeRunningOnWindows(t *testing.T) {
 	if _, err := os.Stat(liveExe + ".old"); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected expired .old to be deleted after retention window, stat err=%v", err)
 	}
+}
+
+type blockedReleaseBody struct {
+	io.Reader
+	closed chan struct{}
+	resume chan struct{}
+}
+
+func (b *blockedReleaseBody) Close() error {
+	close(b.closed)
+	<-b.resume
+	return nil
+}
+
+type releaseRaceTransport struct {
+	payload []byte
+	body    *blockedReleaseBody
+}
+
+func (tr *releaseRaceTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	var body io.ReadCloser
+	if strings.HasSuffix(req.URL.Path, "/releases/latest") {
+		metadata, err := json.Marshal(map[string]any{
+			"tag_name": "v1.2.0",
+			"html_url": "https://github.com/Thanhh2615/unified2api/releases/tag/v1.2.0",
+			"assets": []map[string]any{{
+				"name":                 "unified2api-windows-amd64.exe",
+				"browser_download_url": "http://127.0.0.1/download/unified2api-windows-amd64.exe",
+				"size":                 len(tr.payload), "digest": "sha256:" + testSHA256Hex(tr.payload),
+			}},
+		})
+		if err != nil {
+			return nil, err
+		}
+		body = io.NopCloser(bytes.NewReader(metadata))
+	} else {
+		body = tr.body
+	}
+	return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: body, ContentLength: -1, Request: req}, nil
+}
+
+func TestReleaseAppliersDoNotInstallAnotherDownloadsBytes(t *testing.T) {
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "app.exe")
+	if err := os.WriteFile(exePath, []byte("old-version"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	makeApplier := func(payload string) (*ReleaseApplier, *blockedReleaseBody) {
+		body := &blockedReleaseBody{Reader: strings.NewReader(payload), closed: make(chan struct{}), resume: make(chan struct{})}
+		client := &http.Client{Transport: &releaseRaceTransport{payload: []byte(payload), body: body}}
+		checker := NewReleaseUpdateChecker(ReleaseUpdateOptions{Repo: DefaultReleaseRepo, CurrentVersion: "v1.1.0", HTTPClient: client, APIBaseURL: "http://127.0.0.1", GOOS: "windows", GOARCH: "amd64"})
+		return NewReleaseApplier(ReleaseApplierOptions{Checker: checker, DataDir: dir, ExecutablePath: exePath, HTTPClient: client, GOOS: "windows", GOARCH: "amd64", AllowInsecureURLForTest: true}), body
+	}
+	first, firstBody := makeApplier("verified-version-A")
+	second, secondBody := makeApplier("verified-version-B")
+	firstDone := make(chan error, 1)
+	secondDone := make(chan error, 1)
+	go func() { _, err := first.Apply(context.Background(), ""); firstDone <- err }()
+	select {
+	case <-firstBody.closed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("first download did not finish")
+	}
+	go func() { _, err := second.Apply(context.Background(), ""); secondDone <- err }()
+	var secondErr error
+	select {
+	case secondErr = <-secondDone:
+	case <-secondBody.closed:
+		close(secondBody.resume)
+		close(firstBody.resume)
+		<-secondDone
+		<-firstDone
+		t.Fatal("second updater started downloading while the first held the lock")
+	case <-time.After(5 * time.Second):
+		close(secondBody.resume)
+		close(firstBody.resume)
+		t.Fatal("second updater did not finish while the lock was held")
+	}
+	close(secondBody.resume)
+	close(firstBody.resume)
+	firstErr := <-firstDone
+	var applyErr *ReleaseApplyError
+	if !errors.As(secondErr, &applyErr) || applyErr.StatusCode != http.StatusConflict || applyErr.Code != "update_apply_in_progress" {
+		t.Fatalf("second update error = %v, want 409 update_apply_in_progress", secondErr)
+	}
+	installed, readErr := os.ReadFile(exePath)
+	if firstErr != nil || readErr != nil {
+		t.Fatalf("first update failed: apply=%v read=%v", firstErr, readErr)
+	}
+	if string(installed) != "verified-version-A" {
+		t.Fatalf("first update installed bytes from a different download: %q", installed)
+	}
+	backup, err := os.ReadFile(exePath + ".old")
+	if err != nil || string(backup) != "old-version" {
+		t.Fatalf("original backup changed: content=%q err=%v", backup, err)
+	}
+}
+
+func TestReleaseCleanupPreservesActiveDownload(t *testing.T) {
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "app.exe")
+	if err := os.WriteFile(exePath, []byte("old-version"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	payload := "verified-version-A"
+	body := &blockedReleaseBody{Reader: strings.NewReader(payload), closed: make(chan struct{}), resume: make(chan struct{})}
+	client := &http.Client{Transport: &releaseRaceTransport{payload: []byte(payload), body: body}}
+	checker := NewReleaseUpdateChecker(ReleaseUpdateOptions{Repo: DefaultReleaseRepo, CurrentVersion: "v1.1.0", HTTPClient: client, APIBaseURL: "http://127.0.0.1", GOOS: "windows", GOARCH: "amd64"})
+	applier := NewReleaseApplier(ReleaseApplierOptions{Checker: checker, DataDir: dir, ExecutablePath: exePath, HTTPClient: client, GOOS: "windows", GOARCH: "amd64", AllowInsecureURLForTest: true})
+	done := make(chan error, 1)
+	go func() { _, err := applier.Apply(context.Background(), ""); done <- err }()
+	select {
+	case <-body.closed:
+	case <-time.After(5 * time.Second):
+		close(body.resume)
+		t.Fatal("download did not finish")
+	}
+	CleanupStaleUpdateArtifacts(exePath, filepath.Join(dir, "updates"))
+	close(body.resume)
+	if err := <-done; err != nil {
+		t.Fatalf("startup cleanup interrupted an active update: %v", err)
+	}
+	installed, err := os.ReadFile(exePath)
+	if err != nil || string(installed) != payload {
+		t.Fatalf("expected active update to install verified bytes, got %q, err=%v", installed, err)
+	}
+}
+
+func TestReleaseCleanupPreservesOtherInstallationsDownload(t *testing.T) {
+	dir := t.TempDir()
+	sharedData := filepath.Join(dir, "shared-data")
+	if err := os.MkdirAll(sharedData, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	firstExe := filepath.Join(dir, "first.exe")
+	secondExe := filepath.Join(dir, "second.exe")
+	for _, exe := range []string{firstExe, secondExe} {
+		if err := os.WriteFile(exe, []byte("old-version"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	payload := "verified-version-A"
+	body := &blockedReleaseBody{Reader: strings.NewReader(payload), closed: make(chan struct{}), resume: make(chan struct{})}
+	client := &http.Client{Transport: &releaseRaceTransport{payload: []byte(payload), body: body}}
+	checker := NewReleaseUpdateChecker(ReleaseUpdateOptions{Repo: DefaultReleaseRepo, CurrentVersion: "v1.1.0", HTTPClient: client, APIBaseURL: "http://127.0.0.1", GOOS: "windows", GOARCH: "amd64"})
+	applier := NewReleaseApplier(ReleaseApplierOptions{Checker: checker, DataDir: sharedData, ExecutablePath: firstExe, HTTPClient: client, GOOS: "windows", GOARCH: "amd64", AllowInsecureURLForTest: true})
+	done := make(chan error, 1)
+	go func() { _, err := applier.Apply(context.Background(), ""); done <- err }()
+	select {
+	case <-body.closed:
+	case <-time.After(5 * time.Second):
+		close(body.resume)
+		t.Fatal("download did not finish")
+	}
+	CleanupStaleUpdateArtifacts(secondExe, filepath.Join(sharedData, "updates"))
+	close(body.resume)
+	if err := <-done; err != nil {
+		t.Fatalf("cleanup for a different installation interrupted update: %v", err)
+	}
+}
+
+func TestReleaseUpdateLockCoordinatesProcesses(t *testing.T) {
+	dir := t.TempDir()
+	exePath := filepath.Join(dir, "app.exe")
+	unlock, locked, err := tryReleaseUpdateLock(exePath)
+	if err != nil || !locked {
+		t.Fatalf("parent could not acquire lock: locked=%v err=%v", locked, err)
+	}
+	probe := func() string {
+		cmd := exec.Command(os.Args[0], "-test.run=^TestReleaseUpdateLockProcessHelper$")
+		cmd.Env = append(os.Environ(), "U2A_TEST_LOCK_PATH="+exePath)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("child lock probe failed: %v %s", err, out)
+		}
+		return string(out)
+	}
+	if out := probe(); !strings.Contains(out, "LOCK_BUSY") {
+		unlock()
+		t.Fatalf("child should observe the parent lock: %s", out)
+	}
+	unlock()
+	if out := probe(); !strings.Contains(out, "LOCK_ACQUIRED") {
+		t.Fatalf("child should acquire lock after release: %s", out)
+	}
+}
+
+func TestReleaseUpdateLockProcessHelper(t *testing.T) {
+	exePath := os.Getenv("U2A_TEST_LOCK_PATH")
+	if exePath == "" {
+		return
+	}
+	unlock, locked, err := tryReleaseUpdateLock(exePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !locked {
+		_, _ = io.WriteString(os.Stdout, "LOCK_BUSY\n")
+		return
+	}
+	defer unlock()
+	_, _ = io.WriteString(os.Stdout, "LOCK_ACQUIRED\n")
 }

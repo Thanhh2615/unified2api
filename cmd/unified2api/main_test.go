@@ -3,6 +3,8 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -535,5 +537,146 @@ func TestMainImportBackupFlagRestoresBeforeBoot(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(dstData, "bridge_tokens.json")); err != nil {
 		t.Fatalf("expected bridge_tokens.json restored: %v", err)
+	}
+}
+
+func TestCLIUpdateDoesNotMutateStartupState(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	missingPath := filepath.Join(dir, "absent", "config.json")
+	dataPath := filepath.Join(dir, "unused-data")
+	config := []byte(`{
+		// A normal JSONC config with a password still pending migration.
+		"hub": {"data_dir":"unused-data","auth":{"password":"legacy-test-password"},"updates":{"channel":"dev","release_repo":"test-owner/test-repo"}}
+	}`)
+	if err := os.WriteFile(cfgPath, config, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("UNIFIED2API_CHANNEL", "")
+	t.Setenv("UNIFIED2API_RELEASE_REPO", "")
+	for _, tc := range []struct {
+		name string
+		args []string
+		want string
+	}{
+		{"conflicting flags", []string{"-config", missingPath, "-check-update", "-update"}, "cannot be combined"},
+		{"missing config", []string{"-config", missingPath, "-check-update", "-release-channel", "dev"}, "production channel"},
+		{"config dev channel", []string{"-config", cfgPath, "-check-update"}, "production channel"},
+		{"dev apply", []string{"-config", cfgPath, "-update"}, "production channel"},
+		{"incompatible import", []string{"-config", cfgPath, "-check-update", "-import-backup", "not-read.zip"}, "cannot be combined"},
+		{"invalid config path", []string{"-config", dir, "-check-update", "-release-channel", "dev"}, "load config"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := run(tc.args)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Errorf("run error = %v, want %q", err, tc.want)
+			}
+		})
+	}
+	got, err := os.ReadFile(cfgPath)
+	if err != nil || !bytes.Equal(got, config) {
+		t.Errorf("update CLI modified the existing configuration (read error: %v)", err)
+	}
+	for _, path := range []string{dataPath, filepath.Dir(missingPath)} {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("update CLI must not create %s: %v", path, err)
+		}
+	}
+}
+
+func TestRunCLIUpdateCheckAndApply(t *testing.T) {
+	const latestTag = "v1.1.0"
+	assetBytes := []byte("new-binary-payload-v1.1.0")
+	sum := sha256.Sum256(assetBytes)
+	sha := hex.EncodeToString(sum[:])
+
+	var serverURL string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case strings.HasSuffix(r.URL.Path, "/releases/latest"):
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name":     latestTag,
+				"name":         "Release " + latestTag,
+				"html_url":     "https://github.com/Thanhh2615/unified2api/releases/tag/" + latestTag,
+				"published_at": "2026-12-15T10:00:00Z",
+				"assets": []map[string]any{
+					{
+						"name":                 "unified2api-windows-amd64.exe",
+						"browser_download_url": serverURL + "/download/unified2api-windows-amd64.exe",
+						"size":                 len(assetBytes),
+						"digest":               "sha256:" + sha,
+					},
+				},
+			})
+		case strings.HasSuffix(r.URL.Path, "/unified2api-windows-amd64.exe"):
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(assetBytes)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	serverURL = srv.URL
+
+	// 1. Check update reports newer version available.
+	checkOut := t.TempDir()
+	checkSnap, err := runCLIUpdateCheck(context.Background(), cliUpdateConfig{
+		CurrentVersion: "v1.0.0",
+		Repo:           hub.DefaultReleaseRepo,
+		APIBaseURL:     srv.URL,
+	})
+	if err != nil {
+		t.Fatalf("runCLIUpdateCheck: %v", err)
+	}
+	if !checkSnap.AnyUpdate || len(checkSnap.Items) != 1 || checkSnap.Items[0].LatestVersion != latestTag {
+		t.Fatalf("unexpected check snapshot: %+v", checkSnap)
+	}
+
+	// 2. Apply update stages/swaps binary using temp paths and test hooks.
+	exeDir := t.TempDir()
+	fakeExe := filepath.Join(exeDir, "unified2api.exe")
+	if err := os.WriteFile(fakeExe, []byte("old-binary-v1.0.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	res, err := runCLIUpdateApply(context.Background(), cliUpdateConfig{
+		CurrentVersion:          "v1.0.0",
+		Repo:                    hub.DefaultReleaseRepo,
+		APIBaseURL:              srv.URL,
+		DataDir:                 checkOut,
+		ExecutablePath:          fakeExe,
+		GOOS:                    "windows",
+		GOARCH:                  "amd64",
+		AllowInsecureURLForTest: true,
+	}, latestTag)
+	if err != nil {
+		t.Fatalf("runCLIUpdateApply: %v", err)
+	}
+	if !res.Applied || res.Version != latestTag {
+		t.Fatalf("unexpected apply result: %+v", res)
+	}
+	gotBytes, err := os.ReadFile(fakeExe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(gotBytes) != string(assetBytes) {
+		t.Fatalf("replaced binary mismatch: got %q want %q", gotBytes, assetBytes)
+	}
+
+	// 3. Apply rejects unsupported OS with manual guidance instead of failing.
+	manualRes, err := runCLIUpdateApply(context.Background(), cliUpdateConfig{
+		CurrentVersion:          "v1.0.0",
+		Repo:                    hub.DefaultReleaseRepo,
+		APIBaseURL:              srv.URL,
+		DataDir:                 t.TempDir(),
+		ExecutablePath:          fakeExe,
+		GOOS:                    "linux",
+		GOARCH:                  "amd64",
+		AllowInsecureURLForTest: true,
+	}, latestTag)
+	if err != nil {
+		t.Fatalf("runCLIUpdateApply linux: %v", err)
+	}
+	if !manualRes.Manual || manualRes.Applied {
+		t.Fatalf("expected manual result on linux, got %+v", manualRes)
 	}
 }
