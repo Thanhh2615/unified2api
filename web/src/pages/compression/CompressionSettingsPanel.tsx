@@ -20,18 +20,23 @@ import {
   applyEngineIntensityChange,
   applyEngineToggle,
   buildOutputStylePreview,
+  BUILTIN_COMBO_NAME_KEYS,
   CACHE_IMPACT_LABEL_KEYS,
   cacheImpactTone,
   CAVEMAN_INTENSITIES,
   cloneCompressionConfig,
   coerceEngineIntensity,
   COMPRESSION_MODE_LABEL_KEYS,
+  ENGINE_DESC_KEYS,
+  ENGINE_LABEL_KEYS,
   engineHasIntensity,
   FALLBACK_ENGINES,
   FALLBACK_OUTPUT_STYLES,
   formatExclusionsText,
   hasCompressionSettingsUnsavedChanges,
   INTENSITY_LABEL_KEYS,
+  OUTPUT_STYLE_DESC_KEYS,
+  OUTPUT_STYLE_LABEL_KEYS,
   OUTPUT_STYLE_LEVELS,
   parseClampedFloat,
   parseExclusionsText,
@@ -85,9 +90,19 @@ export function CompressionSettingsPanel({
   );
 
   const engineLabelMap = useMemo(
-    () => new Map(engines.map((e) => [e.id, e.label])),
-    [engines],
+    () =>
+      new Map(
+        engines.map((e) => [
+          e.id,
+          ENGINE_LABEL_KEYS[e.id] ? t(ENGINE_LABEL_KEYS[e.id]) : e.label,
+        ]),
+      ),
+    [engines, t],
   );
+  const comboDisplayName = (combo: { id: string; name: string; is_builtin?: boolean }) => {
+    const k = combo.is_builtin ? BUILTIN_COMBO_NAME_KEYS[combo.id] : undefined;
+    return k ? t(k) : combo.name;
+  };
 
   const hasUnsavedChanges = useMemo(
     () => hasCompressionSettingsUnsavedChanges(settingsView?.config ?? null, draft),
@@ -322,7 +337,7 @@ export function CompressionSettingsPanel({
                 </option>
                 {combos.map((combo) => (
                   <option key={combo.id} value={combo.id}>
-                    {t("hub.compression.settings.pipelineSourceCombo", combo.name)}
+                    {t("hub.compression.settings.pipelineSourceCombo", comboDisplayName(combo))}
                   </option>
                 ))}
               </select>
@@ -354,7 +369,16 @@ export function CompressionSettingsPanel({
                     <span className="font-mono tabular-nums">{index + 1}.</span>
                     <span>{engineLabelMap.get(step.engine) ?? step.engine}</span>
                     {step.intensity && (
-                      <span className="opacity-80">:{step.intensity}</span>
+                      <span className="opacity-80">
+                        :
+                        {step.intensity in INTENSITY_LABEL_KEYS
+                          ? t(
+                              INTENSITY_LABEL_KEYS[
+                                step.intensity as keyof typeof INTENSITY_LABEL_KEYS
+                              ],
+                            )
+                          : step.intensity}
+                      </span>
                     )}
                   </StatusTag>
                   {index < effectivePipeline.length - 1 && (
@@ -386,7 +410,7 @@ export function CompressionSettingsPanel({
 
             {activeCombo && (
               <div className="rounded-[var(--r-md)] border border-[var(--accent-border)] bg-[var(--accent-soft)] px-2.5 py-1.5 text-xs text-[var(--accent-text)]">
-                {t("hub.compression.settings.engineActiveComboNote", activeCombo.name)}
+                {t("hub.compression.settings.engineActiveComboNote", comboDisplayName(activeCombo))}
               </div>
             )}
 
@@ -433,14 +457,16 @@ export function CompressionSettingsPanel({
                             <span className="min-w-0">
                               <span className="flex flex-wrap items-center gap-1.5">
                                 <span className="font-medium text-[var(--text-1)]">
-                                  {engine.label}
+                                  {engineLabelMap.get(engine.id) ?? engine.label}
                                 </span>
                                 <code className="font-mono text-[10.5px] text-[var(--text-3)]">
                                   {engine.id}
                                 </code>
                               </span>
                               <span className="mt-0.5 block text-[11px] leading-snug text-[var(--text-3)]">
-                                {engine.description}
+                                {ENGINE_DESC_KEYS[engine.id]
+                                  ? t(ENGINE_DESC_KEYS[engine.id])
+                                  : engine.description}
                               </span>
                             </span>
                           </label>
@@ -563,6 +589,10 @@ export function CompressionSettingsPanel({
               {outputStyleCatalog.map((style) => {
                 const selectedLevel = outputStyleSelectionMap.get(style.id);
                 const checked = selectedLevel !== undefined;
+                const styleLabelKey = OUTPUT_STYLE_LABEL_KEYS[style.id];
+                const styleDescKey = OUTPUT_STYLE_DESC_KEYS[style.id];
+                const styleLabel = styleLabelKey ? t(styleLabelKey) : style.label;
+                const styleDesc = styleDescKey ? t(styleDescKey) : style.description;
                 return (
                   <div
                     key={style.id}
@@ -580,20 +610,20 @@ export function CompressionSettingsPanel({
                       <span className="min-w-0">
                         <span className="flex flex-wrap items-center gap-1.5">
                           <span className="text-xs font-medium text-[var(--text-1)]">
-                            {style.label}
+                            {styleLabel}
                           </span>
                           <code className="font-mono text-[10px] text-[var(--text-3)]">
                             {style.id}
                           </code>
                         </span>
                         <span className="mt-0.5 block text-[11px] leading-snug text-[var(--text-3)]">
-                          {style.description}
+                          {styleDesc}
                         </span>
                       </span>
                     </label>
                     <div className="flex items-center justify-end">
                       <select
-                        aria-label={t("hub.compression.settings.styleLevelAria", style.label)}
+                        aria-label={t("hub.compression.settings.styleLevelAria", styleLabel)}
                         disabled={!checked}
                         value={selectedLevel ?? "full"}
                         onChange={(e) =>

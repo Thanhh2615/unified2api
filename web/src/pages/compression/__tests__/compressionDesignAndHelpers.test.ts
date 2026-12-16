@@ -2,6 +2,12 @@
 import { describe, expect, it } from "vitest";
 import type { DiffSegment, RtkFilterSummary } from "../../../types/compression";
 import {
+  localizeCavemanRuleDescription,
+  localizeCompressionReason,
+  localizeLanguagePackName,
+  localizeRtkFilterDescription,
+} from "../catalogI18n";
+import {
   formatSavingsPct,
   groupRtkFiltersByCategory,
   parsePreservePatternsText,
@@ -139,5 +145,59 @@ describe("diff segment summarization and text list helpers", () => {
     expect(toggleStringListItem(["user", "assistant"], "user", 1)).toEqual(["assistant"]);
     expect(formatSavingsPct(23.456)).toBe("23.5%");
     expect(formatSavingsPct(Number.NaN)).toBe("0.0%");
+  });
+});
+
+describe("compression catalog VI localization coverage", () => {
+  it("translates every embedded Caveman rule (49 EN + 30 VI) and every embedded RTK filter (56) into Vietnamese", () => {
+    const rulePacks = import.meta.glob<{
+      language: string;
+      rules: Array<{ name: string; description: string }>;
+    }>("../../../../../internal/compression/rules/*/*.json", {
+      eager: true,
+      import: "default",
+    });
+
+    const missingRules: string[] = [];
+    let totalRules = 0;
+    for (const [path, pack] of Object.entries(rulePacks)) {
+      for (const rule of pack.rules) {
+        totalRules += 1;
+        const viDesc = localizeCavemanRuleDescription(rule.name, "__MISSING__", "vi");
+        if (viDesc === "__MISSING__" || !viDesc.trim()) {
+          missingRules.push(`${path}:${rule.name}`);
+        }
+        expect(localizeCavemanRuleDescription(rule.name, rule.description, "en")).toBe(
+          rule.description,
+        );
+      }
+    }
+
+    expect(totalRules).toBe(79);
+    expect(missingRules).toEqual([]);
+
+    const rtkFilters = import.meta.glob<{ id: string; description: string }>(
+      "../../../../../internal/compression/rtk_filters/*.json",
+      { eager: true, import: "default" },
+    );
+
+    const missingFilters: string[] = [];
+    let totalFilters = 0;
+    for (const spec of Object.values(rtkFilters)) {
+      totalFilters += 1;
+      const viDesc = localizeRtkFilterDescription(spec.id, "__MISSING__", "vi");
+      if (viDesc === "__MISSING__" || !viDesc.trim()) {
+        missingFilters.push(spec.id);
+      }
+      expect(localizeRtkFilterDescription(spec.id, spec.description, "en")).toBe(
+        spec.description,
+      );
+    }
+
+    expect(totalFilters).toBe(56);
+    expect(missingFilters).toEqual([]);
+    expect(localizeLanguagePackName("en", "EN", "vi")).toBe("Tiếng Anh");
+    expect(localizeLanguagePackName("vi", "VI", "vi")).toBe("Tiếng Việt");
+    expect(localizeCompressionReason("fidelity_gate", "vi")).toBe("Không đạt ngưỡng bảo toàn");
   });
 });

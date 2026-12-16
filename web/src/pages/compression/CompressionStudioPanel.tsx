@@ -41,11 +41,18 @@ import type {
   RawOutputPointer,
 } from "../../types/compression";
 import type { CompressionPanelCommonProps } from "./HubCompressionPage";
+import { localizeCompressionReason } from "./catalogI18n";
 import {
+  BUILTIN_COMBO_NAME_KEYS,
   cloneCompressionConfig,
+  COMPRESSION_MODE_LABEL_KEYS,
+  ENGINE_LABEL_KEYS,
   FALLBACK_ENGINES,
   formatCompressionBytes,
   formatSavingsPct,
+  OUTPUT_STYLE_LABEL_KEYS,
+  PLAN_SOURCE_LABEL_KEYS,
+  PRESERVED_BLOCK_KIND_KEYS,
   summarizeDiffSegments,
 } from "./helpers";
 
@@ -188,7 +195,7 @@ export function CompressionStudioPanel({
   settingsView,
   combos,
 }: CompressionPanelCommonProps) {
-  const { t, locale } = useI18n();
+  const { t, lang, locale } = useI18n();
   const tRef = useRef(t);
   tRef.current = t;
   const { pushToast } = useToast();
@@ -239,9 +246,27 @@ export function CompressionStudioPanel({
     [settingsView?.engines],
   );
   const engineLabelMap = useMemo(
-    () => new Map(engines.map((e) => [e.id, e.label])),
-    [engines],
+    () =>
+      new Map(
+        engines.map((e) => [
+          e.id,
+          ENGINE_LABEL_KEYS[e.id] ? t(ENGINE_LABEL_KEYS[e.id]) : e.label,
+        ]),
+      ),
+    [engines, t],
   );
+  const localizedMode = (mode: string) => {
+    const k = COMPRESSION_MODE_LABEL_KEYS[mode as keyof typeof COMPRESSION_MODE_LABEL_KEYS];
+    return k ? t(k) : mode;
+  };
+  const localizedSource = (source: string) => {
+    const k = PLAN_SOURCE_LABEL_KEYS[source];
+    return k ? t(k) : source;
+  };
+  const localizedComboName = (id: string, fallback: string, isBuiltin?: boolean) => {
+    const k = isBuiltin ? BUILTIN_COMBO_NAME_KEYS[id] : undefined;
+    return k ? t(k) : fallback;
+  };
 
   const loadAnalyticsAndLogs = useCallback(
     async (windowRange: AnalyticsWindow) => {
@@ -559,7 +584,7 @@ export function CompressionStudioPanel({
                     <optgroup label={t("hub.compression.studio.targetComboGroup")}>
                       {combos.map((c) => (
                         <option key={c.id} value={`combo:${c.id}`}>
-                          {c.name} ({c.id})
+                          {localizedComboName(c.id, c.name, c.is_builtin)}
                         </option>
                       ))}
                     </optgroup>
@@ -567,7 +592,7 @@ export function CompressionStudioPanel({
                   <optgroup label={t("hub.compression.studio.targetEngineGroup")}>
                     {engines.map((eng) => (
                       <option key={eng.id} value={`engine:${eng.id}`}>
-                        {eng.label} ({eng.id})
+                        {engineLabelMap.get(eng.id) ?? eng.label}
                       </option>
                     ))}
                   </optgroup>
@@ -706,7 +731,7 @@ export function CompressionStudioPanel({
               {/* Guardrail & Output Style Tags */}
               <div className="panel-surface px-3 py-2 flex flex-wrap items-center gap-1.5">
                 <StatusTag tone="ink">
-                  {previewResult.mode} · {previewResult.source}
+                  {localizedMode(previewResult.mode)} · {localizedSource(previewResult.source)}
                 </StatusTag>
                 <StatusTag tone={previewResult.risk_masked_count > 0 ? "warn" : "ok"}>
                   {t("hub.compression.studio.riskMasked", previewResult.risk_masked_count)}
@@ -728,7 +753,12 @@ export function CompressionStudioPanel({
                   <StatusTag tone="ink">
                     {t(
                       "hub.compression.studio.outputStylesApplied",
-                      (previewResult.output_styles_applied ?? []).join(", "),
+                      (previewResult.output_styles_applied ?? [])
+                        .map((id) => {
+                          const k = OUTPUT_STYLE_LABEL_KEYS[id];
+                          return k ? t(k) : id;
+                        })
+                        .join(", "),
                     )}
                   </StatusTag>
                 )}
@@ -736,7 +766,7 @@ export function CompressionStudioPanel({
                   <StatusTag tone="neutral">
                     {t(
                       "hub.compression.studio.outputStyleBypass",
-                      previewResult.output_style_bypass,
+                      localizeCompressionReason(previewResult.output_style_bypass, lang),
                     )}
                   </StatusTag>
                 )}
@@ -790,7 +820,10 @@ export function CompressionStudioPanel({
                             #{idx + 1}
                           </span>
                           <StatusTag tone="ink" className="shrink-0">
-                            {block.kind || "block"}
+                            {(() => {
+                              const k = PRESERVED_BLOCK_KIND_KEYS[block.kind];
+                              return k ? t(k) : block.kind || "block";
+                            })()}
                           </StatusTag>
                           <code className="min-w-0 flex-1 font-mono text-[11px] leading-snug text-[var(--text-1)] tabular-nums break-all whitespace-pre-wrap">
                             {block.preview}
@@ -836,7 +869,10 @@ export function CompressionStudioPanel({
                                   <StatusTag tone="warn">
                                     {t(
                                       "hub.compression.studio.stepRejected",
-                                      step.reject_reason || "fidelity",
+                                      localizeCompressionReason(
+                                        step.reject_reason || "fidelity",
+                                        lang,
+                                      ),
                                     )}
                                   </StatusTag>
                                 )}
@@ -997,7 +1033,11 @@ export function CompressionStudioPanel({
                           </StatusTag>
                         </td>
                         <td className="px-2.5 py-2">
-                          <span className="font-medium text-[var(--text-1)]">{row.label}</span>{" "}
+                          <span className="font-medium text-[var(--text-1)]">
+                            {row.kind === "combo"
+                              ? localizedComboName(row.id, row.label, row.id in BUILTIN_COMBO_NAME_KEYS)
+                              : (engineLabelMap.get(row.id as CompressionEngineId) ?? row.label)}
+                          </span>{" "}
                           <code className="font-mono text-[10.5px] text-[var(--text-3)]">
                             {row.id}
                           </code>
@@ -1285,10 +1325,10 @@ export function CompressionStudioPanel({
                         </td>
                         <td className="px-2.5 py-2">
                           <div className="flex flex-wrap items-center gap-1">
-                            <StatusTag tone="neutral">{row.mode}</StatusTag>
+                            <StatusTag tone="neutral">{localizedMode(row.mode)}</StatusTag>
                             {row.source && (
-                              <span className="font-mono text-[10.5px] text-[var(--text-3)]">
-                                {row.source}
+                              <span className="text-[10.5px] text-[var(--text-3)]">
+                                {localizedSource(row.source)}
                               </span>
                             )}
                           </div>
@@ -1315,7 +1355,8 @@ export function CompressionStudioPanel({
                               </StatusTag>
                             ) : row.skip_reason ? (
                               <StatusTag tone="neutral">
-                                {t("hub.compression.analytics.skipped")}: {row.skip_reason}
+                                {t("hub.compression.analytics.skipped")}:{" "}
+                                {localizeCompressionReason(row.skip_reason, lang)}
                               </StatusTag>
                             ) : (
                               <StatusTag tone="ok">

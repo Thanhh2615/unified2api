@@ -45,6 +45,7 @@ import type {
   RtkTestResponse,
 } from "../../types/compression";
 import type { CompressionPanelCommonProps } from "./HubCompressionPage";
+import { localizeRtkFilterDescription } from "./catalogI18n";
 import {
   applyEngineIntensityChange,
   applyEngineToggle,
@@ -56,6 +57,7 @@ import {
   hasCompressionSettingsUnsavedChanges,
   INTENSITY_LABEL_KEYS,
   parseNonNegativeInt,
+  RTK_CATEGORY_LABEL_KEYS,
   RTK_CATEGORY_ORDER,
   RTK_INTENSITIES,
   toggleDisabledFilter,
@@ -115,7 +117,7 @@ export function RtkPanel({
   onSettingsUpdated,
   onNavigateTab,
 }: CompressionPanelCommonProps) {
-  const { t, locale } = useI18n();
+  const { t, lang, locale } = useI18n();
   const tRef = useRef(t);
   tRef.current = t;
   const { pushToast } = useToast();
@@ -1012,16 +1014,17 @@ export function RtkPanel({
                 {RTK_CATEGORY_ORDER.map((cat) => {
                   const count = categoryCounts.get(cat) ?? 0;
                   if (count === 0) return null;
+                  const catKey = RTK_CATEGORY_LABEL_KEYS[cat];
                   return (
                     <button
                       key={cat}
                       type="button"
                       onClick={() => setSelectedCategory(cat)}
-                      className={`inline-flex h-7 items-center rounded-[var(--r-sm)] px-2 font-mono text-xs tabular-nums ${
+                      className={`inline-flex h-7 items-center rounded-[var(--r-sm)] px-2 text-xs tabular-nums ${
                         selectedCategory === cat ? "btn-soft-blue font-semibold" : "btn-secondary"
                       }`}
                     >
-                      {cat} ({count})
+                      {catKey ? t(catKey) : cat} ({count})
                     </button>
                   );
                 })}
@@ -1034,11 +1037,13 @@ export function RtkPanel({
               </div>
             ) : (
               <div className="max-h-[420px] overflow-y-auto space-y-3 pr-1">
-                {groupedFilters.map((group) => (
+                {groupedFilters.map((group) => {
+                  const groupCatKey = RTK_CATEGORY_LABEL_KEYS[group.category];
+                  return (
                   <div key={group.category} className="space-y-1.5">
                     <div className="flex items-center justify-between gap-2 border-b border-[var(--border-1)] pb-1">
-                      <span className="font-mono text-xs font-semibold text-[var(--text-1)]">
-                        {group.category}
+                      <span className="text-xs font-semibold text-[var(--text-1)]">
+                        {groupCatKey ? t(groupCatKey) : group.category}
                       </span>
                       <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
                         {group.filters.length}
@@ -1090,7 +1095,11 @@ export function RtkPanel({
                               </span>
                               {item.description && (
                                 <span className="mt-0.5 block text-[11px] leading-snug text-[var(--text-3)]">
-                                  {item.description}
+                                  {localizeRtkFilterDescription(
+                                    item.id,
+                                    item.description,
+                                    lang,
+                                  )}
                                 </span>
                               )}
                             </span>
@@ -1099,7 +1108,8 @@ export function RtkPanel({
                       })}
                     </div>
                   </div>
-                ))}
+                  );
+                })}
               </div>
             )}
           </div>

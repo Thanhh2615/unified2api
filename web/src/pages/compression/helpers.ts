@@ -100,6 +100,94 @@ export const CACHE_IMPACT_LABEL_KEYS: Record<CacheImpact, HubTranslationKey> = {
   high: "hub.compression.settings.cacheImpact.high",
 };
 
+export const ENGINE_LABEL_KEYS: Record<CompressionEngineId, HubTranslationKey> = {
+  "session-dedup": "hub.compression.engineName.session-dedup",
+  "read-lifecycle": "hub.compression.engineName.read-lifecycle",
+  lite: "hub.compression.engineName.lite",
+  rtk: "hub.compression.engineName.rtk",
+  headroom: "hub.compression.engineName.headroom",
+  "tool-desc": "hub.compression.engineName.tool-desc",
+  caveman: "hub.compression.engineName.caveman",
+  aggressive: "hub.compression.engineName.aggressive",
+};
+
+export const ENGINE_DESC_KEYS: Record<CompressionEngineId, HubTranslationKey> = {
+  "session-dedup": "hub.compression.engineDesc.session-dedup",
+  "read-lifecycle": "hub.compression.engineDesc.read-lifecycle",
+  lite: "hub.compression.engineDesc.lite",
+  rtk: "hub.compression.engineDesc.rtk",
+  headroom: "hub.compression.engineDesc.headroom",
+  "tool-desc": "hub.compression.engineDesc.tool-desc",
+  caveman: "hub.compression.engineDesc.caveman",
+  aggressive: "hub.compression.engineDesc.aggressive",
+};
+
+export const BUILTIN_COMBO_NAME_KEYS: Record<string, HubTranslationKey> = {
+  "safe-lossless": "hub.compression.comboName.safe-lossless",
+  "coding-agent": "hub.compression.comboName.coding-agent",
+  "maximum-savings": "hub.compression.comboName.maximum-savings",
+};
+
+export const PRESERVED_BLOCK_KIND_KEYS: Record<string, HubTranslationKey> = {
+  code_fence: "hub.compression.blockKind.code_fence",
+  inline_code: "hub.compression.blockKind.inline_code",
+  url: "hub.compression.blockKind.url",
+  file_path: "hub.compression.blockKind.file_path",
+  markdown_table: "hub.compression.blockKind.markdown_table",
+  latex: "hub.compression.blockKind.latex",
+  json_block: "hub.compression.blockKind.json_block",
+  custom_regex: "hub.compression.blockKind.custom_regex",
+};
+
+export const PLAN_SOURCE_LABEL_KEYS: Record<string, HubTranslationKey> = {
+  off: "hub.compression.source.off",
+  excluded: "hub.compression.source.excluded",
+  "api-key": "hub.compression.source.api-key",
+  "request-header": "hub.compression.source.request-header",
+  "active-combo": "hub.compression.source.active-combo",
+  "global-engines": "hub.compression.source.global-engines",
+  adaptive: "hub.compression.source.adaptive",
+  "auto-trigger": "hub.compression.source.auto-trigger",
+  preview: "hub.compression.source.preview",
+  compare: "hub.compression.source.compare",
+};
+
+export const OUTPUT_STYLE_LABEL_KEYS: Record<string, HubTranslationKey> = {
+  "terse-prose": "hub.compression.style.terse-prose.label",
+  "less-code": "hub.compression.style.less-code.label",
+  ponytail: "hub.compression.style.ponytail.label",
+  "i-have-adhd": "hub.compression.style.i-have-adhd.label",
+  "antislop-ui": "hub.compression.style.antislop-ui.label",
+  "antislop-copy": "hub.compression.style.antislop-copy.label",
+};
+
+export const OUTPUT_STYLE_DESC_KEYS: Record<string, HubTranslationKey> = {
+  "terse-prose": "hub.compression.style.terse-prose.desc",
+  "less-code": "hub.compression.style.less-code.desc",
+  ponytail: "hub.compression.style.ponytail.desc",
+  "i-have-adhd": "hub.compression.style.i-have-adhd.desc",
+  "antislop-ui": "hub.compression.style.antislop-ui.desc",
+  "antislop-copy": "hub.compression.style.antislop-copy.desc",
+};
+
+export const BUILTIN_COMBO_DESC_KEYS: Record<string, HubTranslationKey> = {
+  "safe-lossless": "hub.compression.comboDesc.safe-lossless",
+  "coding-agent": "hub.compression.comboDesc.coding-agent",
+  "maximum-savings": "hub.compression.comboDesc.maximum-savings",
+};
+
+export const RTK_CATEGORY_LABEL_KEYS: Record<string, HubTranslationKey> = {
+  git: "hub.compression.rtk.cat.git",
+  test: "hub.compression.rtk.cat.test",
+  build: "hub.compression.rtk.cat.build",
+  docker: "hub.compression.rtk.cat.docker",
+  package: "hub.compression.rtk.cat.package",
+  cloud: "hub.compression.rtk.cat.cloud",
+  infra: "hub.compression.rtk.cat.infra",
+  shell: "hub.compression.rtk.cat.shell",
+  generic: "hub.compression.rtk.cat.generic",
+};
+
 export const COMPRESSION_MODE_LABEL_KEYS: Record<
   "off" | "lite" | "standard" | "rtk" | "aggressive" | "stacked",
   HubTranslationKey

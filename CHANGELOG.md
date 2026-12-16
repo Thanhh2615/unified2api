@@ -2,6 +2,15 @@
 
 All notable changes to `unified2api` are documented in this file.
 
+## v1.1.2 · 2026-12-16
+
+### Fixed
+
+- **Complete VI / EN Localization Across Context Compression WebUI (`web/src/pages/compression/`, `web/src/i18n/`):**
+  - Localized all 8 compression engine names & descriptions, 6 Output Style labels & descriptions, 3 built-in combo names & descriptions, 9 RTK filter categories, status/fidelity badges (`ĐANG BẬT`/`ĐANG TẮT`, `Nguyên vẹn`/`Rút gọn`), role labels, intensity levels, preserved-block kinds, and pipeline mode/source labels across both Vietnamese (`VI`) and English (`EN`), removing mixed-language parenthetical suffixes.
+  - Added dedicated catalog localization (`web/src/pages/compression/catalogI18n.ts`) translating all **79/79 embedded Caveman rules** (49 EN + 30 VI), all **56/56 embedded RTK filters**, language-pack names (`Tiếng Anh`/`Tiếng Việt`), and rejection/skip/bypass reasons, with Vietnamese search support in `CavemanPanel` and `RtkPanel`.
+  - Added automated Vitest catalog coverage test (`compressionDesignAndHelpers.test.ts`) verifying 100% Vietnamese translation coverage across every JSON file in `internal/compression/rules/*/*.json` and `internal/compression/rtk_filters/*.json`.
+
 ## v1.1.1 · 2026-12-16
 
 ### Added

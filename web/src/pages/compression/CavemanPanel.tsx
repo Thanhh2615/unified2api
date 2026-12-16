@@ -30,6 +30,10 @@ import type {
 } from "../../types/compression";
 import type { CompressionPanelCommonProps } from "./HubCompressionPage";
 import {
+  localizeCavemanRuleDescription,
+  localizeLanguagePackName,
+} from "./catalogI18n";
+import {
   applyEngineIntensityChange,
   applyEngineToggle,
   buildOutputStylePreview,
@@ -42,6 +46,7 @@ import {
   formatSavingsPct,
   hasCompressionSettingsUnsavedChanges,
   INTENSITY_LABEL_KEYS,
+  OUTPUT_STYLE_LABEL_KEYS,
   parseNonNegativeInt,
   parsePreservePatternsText,
   SUPPORTED_LANGUAGE_PACKS,
@@ -162,6 +167,9 @@ export function CavemanPanel({
           (r) =>
             r.name.toLowerCase().includes(q) ||
             r.description.toLowerCase().includes(q) ||
+            localizeCavemanRuleDescription(r.name, r.description, lang)
+              .toLowerCase()
+              .includes(q) ||
             r.category.toLowerCase().includes(q),
         )
       : currentLangRules;
@@ -503,8 +511,8 @@ export function CavemanPanel({
                     }
                     className="w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 py-1.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
                   >
-                    <option value="en">EN</option>
-                    <option value="vi">VI</option>
+                    <option value="en">{localizeLanguagePackName("en", "EN", lang)}</option>
+                    <option value="vi">{localizeLanguagePackName("vi", "VI", lang)}</option>
                   </select>
                 </label>
 
@@ -536,8 +544,8 @@ export function CavemanPanel({
                             }))
                           }
                         />
-                        <span className="font-mono font-medium uppercase text-[var(--text-1)]">
-                          {code}
+                        <span className="font-medium text-[var(--text-1)]">
+                          {localizeLanguagePackName(code, code.toUpperCase(), lang)}
                         </span>
                         <StatusTag tone="neutral">
                           {t("hub.compression.caveman.ruleCount", ruleCount)}
@@ -635,12 +643,20 @@ export function CavemanPanel({
                   {t("hub.compression.caveman.noActiveStyles")}
                 </span>
               ) : (
-                (draft.output_styles.styles ?? []).map((sel) => (
-                  <StatusTag key={sel.id} tone="ink">
-                    <span>{outputStyleLabelMap.get(sel.id) ?? sel.id}</span>
-                    <span className="opacity-75">:{sel.level}</span>
-                  </StatusTag>
-                ))
+                (draft.output_styles.styles ?? []).map((sel) => {
+                  const styleLabelKey = OUTPUT_STYLE_LABEL_KEYS[sel.id];
+                  const styleLabel = styleLabelKey
+                    ? t(styleLabelKey)
+                    : (outputStyleLabelMap.get(sel.id) ?? sel.id);
+                  return (
+                    <StatusTag key={sel.id} tone="ink">
+                      <span>{styleLabel}</span>
+                      <span className="opacity-75">
+                        :{t(INTENSITY_LABEL_KEYS[sel.level])}
+                      </span>
+                    </StatusTag>
+                  );
+                })
               )}
             </div>
 
@@ -774,12 +790,22 @@ export function CavemanPanel({
                                             : "ok"
                                       }
                                     >
-                                      {rule.min_intensity}
+                                      {rule.min_intensity in INTENSITY_LABEL_KEYS
+                                        ? t(
+                                            INTENSITY_LABEL_KEYS[
+                                              rule.min_intensity as keyof typeof INTENSITY_LABEL_KEYS
+                                            ],
+                                          )
+                                        : rule.min_intensity}
                                     </StatusTag>
                                   </span>
                                   {rule.description && (
                                     <span className="mt-0.5 block text-[11px] leading-snug text-[var(--text-3)]">
-                                      {rule.description}
+                                      {localizeCavemanRuleDescription(
+                                        rule.name,
+                                        rule.description,
+                                        lang,
+                                      )}
                                     </span>
                                   )}
                                 </span>

@@ -29,13 +29,17 @@ import type {
 import type { CompressionPanelCommonProps } from "./HubCompressionPage";
 import {
   addPipelineStep,
+  BUILTIN_COMBO_DESC_KEYS,
+  BUILTIN_COMBO_NAME_KEYS,
   CAVEMAN_INTENSITIES,
   coerceEngineIntensity,
+  ENGINE_LABEL_KEYS,
   engineHasIntensity,
   FALLBACK_ENGINES,
   FALLBACK_OUTPUT_STYLES,
   getComboCardStatus,
   INTENSITY_LABEL_KEYS,
+  OUTPUT_STYLE_LABEL_KEYS,
   OUTPUT_STYLE_LEVELS,
   removePipelineStep,
   reorderPipelineSteps,
@@ -124,9 +128,19 @@ export function CompressionCombosPanel({
     [settingsView?.output_styles],
   );
   const engineLabelMap = useMemo(
-    () => new Map(engines.map((e) => [e.id, e.label])),
-    [engines],
+    () =>
+      new Map(
+        engines.map((e) => [
+          e.id,
+          ENGINE_LABEL_KEYS[e.id] ? t(ENGINE_LABEL_KEYS[e.id]) : e.label,
+        ]),
+      ),
+    [engines, t],
   );
+  const comboDisplayName = (combo: CompressionCombo) => {
+    const k = combo.is_builtin ? BUILTIN_COMBO_NAME_KEYS[combo.id] : undefined;
+    return k ? t(k) : combo.name;
+  };
 
   const selectedStyleMap = useMemo(() => {
     const map = new Map<string, OutputStyleLevel>();
@@ -345,7 +359,7 @@ export function CompressionCombosPanel({
                     <div className="min-w-0 space-y-1">
                       <div className="flex flex-wrap items-center gap-1.5">
                         <h3 className="text-sm font-semibold text-[var(--text-1)]">
-                          {combo.name}
+                          {comboDisplayName(combo)}
                         </h3>
                         <code className="font-mono text-[11px] text-[var(--text-3)]">
                           {combo.id}
@@ -361,11 +375,17 @@ export function CompressionCombosPanel({
                             : t("hub.compression.combos.custom")}
                         </StatusTag>
                       </div>
-                      {combo.description && (
-                        <p className="text-xs text-[var(--text-2)] leading-relaxed">
-                          {combo.description}
-                        </p>
-                      )}
+                      {(() => {
+                        const builtinDescKey = combo.is_builtin
+                          ? BUILTIN_COMBO_DESC_KEYS[combo.id]
+                          : undefined;
+                        const desc = builtinDescKey ? t(builtinDescKey) : combo.description;
+                        return desc ? (
+                          <p className="text-xs text-[var(--text-2)] leading-relaxed">
+                            {desc}
+                          </p>
+                        ) : null;
+                      })()}
                     </div>
 
                     <div className="flex flex-wrap items-center gap-1.5 shrink-0">
@@ -415,7 +435,16 @@ export function CompressionCombosPanel({
                           <span className="font-mono tabular-nums">{idx + 1}.</span>
                           <span>{engineLabelMap.get(step.engine) ?? step.engine}</span>
                           {step.intensity && (
-                            <span className="opacity-80">:{step.intensity}</span>
+                            <span className="opacity-80">
+                              :
+                              {step.intensity in INTENSITY_LABEL_KEYS
+                                ? t(
+                                    INTENSITY_LABEL_KEYS[
+                                      step.intensity as keyof typeof INTENSITY_LABEL_KEYS
+                                    ],
+                                  )
+                                : step.intensity}
+                            </span>
                           )}
                         </StatusTag>
                         {idx < combo.pipeline.length - 1 && (
@@ -732,6 +761,8 @@ export function CompressionCombosPanel({
                 {outputStyleCatalog.map((style) => {
                   const lvl = selectedStyleMap.get(style.id);
                   const checked = lvl !== undefined;
+                  const styleLabelKey = OUTPUT_STYLE_LABEL_KEYS[style.id];
+                  const styleLabel = styleLabelKey ? t(styleLabelKey) : style.label;
                   return (
                     <div
                       key={style.id}
@@ -747,11 +778,11 @@ export function CompressionCombosPanel({
                           }
                         />
                         <span className="text-xs text-[var(--text-1)] truncate">
-                          {style.label}
+                          {styleLabel}
                         </span>
                       </label>
                       <select
-                        aria-label={t("hub.compression.settings.styleLevelAria", style.label)}
+                        aria-label={t("hub.compression.settings.styleLevelAria", styleLabel)}
                         disabled={!checked}
                         value={lvl ?? "full"}
                         onChange={(e) =>
