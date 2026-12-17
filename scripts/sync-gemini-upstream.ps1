@@ -49,7 +49,7 @@ param(
     [switch]$CheckOnly,
     [switch]$Apply,
     [switch]$NoFetch,
-    [string]$EmbeddedCommit = "579d5d666378bcf4bf2747de8889b91d8995b698",
+    [string]$EmbeddedCommit = "5403f8acefb9413930d49c1d9e6affdba3fc916d",
     [string[]]$ProtectedFiles = @(
         "embedded.go",
         "db.go",
@@ -57,7 +57,23 @@ param(
         "tokenizer.go",
         "scheduler.go",
         "main_test.go",
-        "client.go"
+        "client.go",
+        "config.go",
+        "runtime.go",
+        "gemini.go",
+        "conversation.go",
+        "server.go",
+        "proxy.go",
+        "admin.go",
+        "cookie_pool.go",
+        "ratelimit.go",
+        "rotate.go",
+        "strict_model.go",
+        "webchannel.go",
+        "tier.go",
+        "media.go",
+        "thinking_param.go",
+        "image_fallback.go"
     )
 )
 

@@ -14,6 +14,7 @@ import {
 } from "../api";
 import { applyGeminiChatSSEEvent, parseGeminiMediaSegments } from "../pages/ChatPage";
 import { GeminiMirrorPage } from "../pages/MirrorPage";
+import { classifyGeminiModel } from "../pages/ModelsPage";
 import { GEMINI_RUNTIME_CONFIG_KEYS, type GeminiRuntimeConfig } from "../types";
 
 const CJK_RE = /[\u4E00-\u9FFF\u3400-\u4DBF]/;
@@ -84,8 +85,15 @@ describe("Gemini standalone provider module", () => {
               needs_login: true,
               available: true,
             },
+            {
+              id: "gemini-gif",
+              name: "Gemini GIF",
+              capability: "gif",
+              needs_login: true,
+              available: true,
+            },
           ],
-          total: 2,
+          total: 3,
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       ),
@@ -93,13 +101,26 @@ describe("Gemini standalone provider module", () => {
     vi.stubGlobal("fetch", fetchMock);
 
     const res = await listGeminiModels();
-    expect(res.total).toBe(2);
-    expect(res.data).toHaveLength(2);
+    expect(res.total).toBe(3);
+    expect(res.data).toHaveLength(3);
     expect(res.data[1]).toMatchObject({
       id: "gemini-image",
       capability: "image",
       needs_login: true,
     });
+    expect(res.data[2]).toMatchObject({
+      id: "gemini-gif",
+      capability: "gif",
+      needs_login: true,
+    });
+    const [flashModel, imageModel, gifModel] = res.data;
+    if (!flashModel || !imageModel || !gifModel) {
+      throw new Error("expected 3 Gemini models in test fixture");
+    }
+    expect(classifyGeminiModel(flashModel)).toBe("text");
+    expect(classifyGeminiModel(imageModel)).toBe("media");
+    expect(classifyGeminiModel(gifModel)).toBe("media");
+    expect(classifyGeminiModel({ id: "gemini-gif" })).toBe("media");
 
     expect(isGeminiRequestOk(200)).toBe(true);
     expect(isGeminiRequestOk("200")).toBe(true);
@@ -110,8 +131,8 @@ describe("Gemini standalone provider module", () => {
     expect(isGeminiRequestOk("fail")).toBe(false);
   });
 
-  it("preserves all 31 RuntimeConfig fields when saving partial UI edits", () => {
-    expect(GEMINI_RUNTIME_CONFIG_KEYS).toHaveLength(31);
+  it("preserves all 32 RuntimeConfig fields when saving partial UI edits", () => {
+    expect(GEMINI_RUNTIME_CONFIG_KEYS).toHaveLength(32);
 
     const loaded: GeminiRuntimeConfig = {
       retry_attempts: 3,
@@ -145,6 +166,7 @@ describe("Gemini standalone provider module", () => {
       retry_on_timeout: true,
       stream_keepalive_sec: 15,
       stream_idle_timeout_sec: 90,
+      image_fallback_models: "gemini-4-carbon,gemini-4-neon",
     };
 
     const merged = mergeGeminiRuntimeConfig(
@@ -160,6 +182,7 @@ describe("Gemini standalone provider module", () => {
     expect(merged.strict_model).toBe(false);
     expect(merged.per_ip_rph).toBe(600);
     expect(merged.temporary_chat).toBe(true);
+    expect(merged.image_fallback_models).toBe("gemini-4-carbon,gemini-4-neon");
     expect(merged.future_backend_flag).toBe("preserve-me");
   });
 

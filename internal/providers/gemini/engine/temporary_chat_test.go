@@ -37,14 +37,20 @@ func TestTemporaryChatForSkipsHistoryTools(t *testing.T) {
 	rtVal.MultiTurn = false
 	rtMu.Unlock()
 	for tool, want := range map[int]bool{0: true, toolImage: true, toolVideo: false, toolMusic: false} {
-		if got := temporaryChatFor(tool); got != want {
-			t.Errorf("tool=%d => %v, 期望 %v", tool, got, want)
+		if got := temporaryChatFor(ModelConfig{Tool: tool}); got != want {
+			t.Errorf("tool=%d => %v, want %v", tool, got, want)
 		}
+	}
+	if temporaryChatFor(Models["gemini-gif"]) {
+		t.Error("gemini-gif must not use temporary_chat")
+	}
+	if !temporaryChatFor(Models["gemini-image"]) {
+		t.Error("gemini-image should keep using temporary_chat")
 	}
 	rtMu.Lock()
 	rtVal.TemporaryChat = false
 	rtMu.Unlock()
-	if temporaryChatFor(0) {
-		t.Error("temporary_chat 关着时不该走临时对话")
+	if temporaryChatFor(ModelConfig{}) {
+		t.Error("temporary_chat disabled must return false")
 	}
 }

@@ -243,6 +243,7 @@ export interface GeminiRuntimeConfig {
   retry_on_timeout: boolean;
   stream_keepalive_sec: number;
   stream_idle_timeout_sec: number;
+  image_fallback_models: string;
 }
 
 export const GEMINI_RUNTIME_CONFIG_KEYS: readonly (keyof GeminiRuntimeConfig)[] = [
@@ -277,6 +278,7 @@ export const GEMINI_RUNTIME_CONFIG_KEYS: readonly (keyof GeminiRuntimeConfig)[] 
   "retry_on_timeout",
   "stream_keepalive_sec",
   "stream_idle_timeout_sec",
+  "image_fallback_models",
 ] as const;
 
 export interface GeminiDeployInfo {

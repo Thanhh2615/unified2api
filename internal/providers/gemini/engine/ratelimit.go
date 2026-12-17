@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"errors"
 	"sort"
 	"sync"
 	"time"
@@ -245,4 +246,20 @@ func resetAccountSlotsForTest() {
 	acctSlotsMu.Lock()
 	acctSlots = map[int64]*accountSlot{}
 	acctSlotsMu.Unlock()
+}
+
+const maxAccountPacingWait = 15 * time.Second
+
+// accountPacingSleepFn is the seam for sleeping through intra-request account_pacing windows.
+var accountPacingSleepFn = time.Sleep
+
+// waitForAccountPacing sleeps once when err is a bounded per-account pacing rejection
+// so intra-request retries on the same account respect PerAccountMinIntervalSec without failing fast.
+func waitForAccountPacing(err error) bool {
+	var rle *RateLimitError
+	if !errors.As(err, &rle) || rle.Reason != "account_pacing" || rle.RetryAfter <= 0 || rle.RetryAfter > maxAccountPacingWait {
+		return false
+	}
+	accountPacingSleepFn(rle.RetryAfter)
+	return true
 }

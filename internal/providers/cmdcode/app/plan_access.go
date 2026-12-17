@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// Official command-code@1.95.0 plan rank order.
+// Official command-code@1.96.2 plan rank order.
 var planRankOrder = []string{
 	"individual-go",
 	"individual-go-v1",
@@ -95,7 +95,7 @@ func PlanMatchesScope(planID, scopePlan string) bool {
 	return false
 }
 
-// ModelAllowedForQuota implements official command-code@1.95.0 evaluateModelAccess
+// ModelAllowedForQuota implements official command-code@1.96.2 evaluateModelAccess
 // against an account's cached QuotaSnapshot.
 func ModelAllowedForQuota(m ModelInfo, snap *QuotaSnapshot) bool {
 	if snap != nil && ((snap.PurchasedCredits != nil && *snap.PurchasedCredits > 0) ||

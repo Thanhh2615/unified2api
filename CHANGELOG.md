@@ -2,6 +2,23 @@
 
 All notable changes to `unified2api` are documented in this file.
 
+## v1.1.3 · 2026-12-17
+
+### Added
+
+- **Gemini Upstream `v4.36.0` Sync (`zexadev/gemini-web2api-go` @ `5403f8a`):**
+  - **Client Thinking-Effort Routing (`#131`) & Anthropic Bridge Support:** reads `reasoning_effort` (OpenAI Chat), `reasoning.effort` (OpenAI Responses), `generationConfig.thinkingConfig.{thinkingLevel,thinkingBudget}` (Google Gemini native), and Anthropic `thinking` (`disabled` → `none`, `enabled` with `budget_tokens > 0` → `high`) in `anthropic_bridge.go` to switch between plain and `-thinking` model variants automatically without changing model names.
+  - **Animated GIF Model (`gemini-gif`) & Async GIF Polling:** adds the `gemini-gif` model (`capability: "gif"`, classified under Media in `ModelsPage.tsx`), polls `hNvQHb` history for `GIF89a`/`GIF87a` artifacts, excludes `gemini-gif` from `temporary_chat`, fails fast when `gemini-image` turns into an async GIF under active `temporary_chat`, and prevents `mediaReply` from swallowing `MediaErr` when preamble text accompanies a failed GIF job.
+  - **Image Fallback Text Models (`image_fallback_models`, `#134`, default off):** adds optional comma-separated text-model fallback for paid accounts when `gemini-image` hits upstream failure replies, with fail-closed `resolveTierProxyURL` / `accountIsPaid` proxy checks, intra-request `account_pacing` waiting (`waitForAccountPacing`), and full React WebUI exposure across `ConfigPage.tsx`, `types.ts` (32 runtime config keys), and VI/EN `i18n.ts`.
+  - **Sync Script Protection:** updates `scripts/sync-gemini-upstream.ps1` to commit `5403f8a` and expands `$ProtectedFiles` to 23 locally adapted engine files so future upstream syncs preserve fail-closed proxy routing, anti-ban pacing, and English-only logs.
+
+### Fixed
+
+- **Command Code Upstream `v0.4.2` Alignment (`peach0x33a/cmdcode2api` @ `3a81ae3`):**
+  - Bumps reported `x-command-code-version` from `1.95.0` to `1.96.2` to satisfy Command Code's upstream minimum CLI version requirement (`>= 1.96.0`).
+  - Parses `upgrade_required` / `minVersion` (top-level, nested `error.minVersion`, and bare HTTP `426`), prevents pointless cross-account failover and false account failure increments on `426`/`403`/`400` `upgrade_required`, short-circuits `fetchQuotaSnapshot` at `/v1/whoami` without marking keys as rejected, and routes sanitized `[CmdCode] [WARN]` logs cleanly through `LogRing` (eliminating CR/LF log injection and duplicate 426 log lines across Chat, Responses, and Anthropic handlers).
+- **Gemini Multi-Turn Tool-Call JSON Repair Retry (`#149`):** when `multi_turn` returns only an unparseable `tool_call` block, retries once on the same conversation with the post-repair JSON error detail (preserving `Reasoning`/`EmittedReasoning` and accumulating `TotalMs`) while respecting `PerAccountMinIntervalSec` via bounded `waitForAccountPacing` sleep.
+
 ## v1.1.2 · 2026-12-16
 
 ### Fixed

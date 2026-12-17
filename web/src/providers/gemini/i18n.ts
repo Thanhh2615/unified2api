@@ -261,7 +261,7 @@ export const geminiVi = {
   "gemini.proxies.empty": "Chưa có proxy nào (đang chạy Direct).",
 
   "gemini.config.title": "Cấu hình Runtime Gemini",
-  "gemini.config.subtitle": "Toàn bộ 31 tham số RuntimeConfig được giữ nguyên vẹn khi lưu để tránh ghi đè giá trị mặc định.",
+  "gemini.config.subtitle": "Toàn bộ 32 tham số RuntimeConfig được giữ nguyên vẹn khi lưu để tránh ghi đè giá trị mặc định.",
   "gemini.config.hubToggle": "Bật provider Gemini trên Gateway",
   "gemini.config.deployTitle": "Thông tin Deploy",
   "gemini.config.groupCore": "Model, Retry & Timeout",
@@ -299,6 +299,8 @@ export const geminiVi = {
   "gemini.config.retry_on_timeout": "Thử lại khi gặp timeout",
   "gemini.config.stream_keepalive_sec": "Khoảng keepalive SSE (giây)",
   "gemini.config.stream_idle_timeout_sec": "Timeout nhàn rỗi SSE (giây)",
+  "gemini.config.image_fallback_models": "Model text dự phòng khi sinh ảnh lỗi (image_fallback_models)",
+  "gemini.config.image_fallback_modelsHint": "Danh sách model text phân tách bằng dấu phẩy (ví dụ: gemini-4-carbon,gemini-4-neon). Chỉ dùng trên tài khoản trả phí khi gemini-image lỗi upstream; để trống để tắt.",
 
   "gemini.logs.title": "Nhật ký & Lịch sử Request",
   "gemini.logs.subtitle": "Theo dõi lịch sử request kèm upstream_model và nhật ký hệ thống thời gian thực.",
@@ -591,7 +593,7 @@ export const geminiEn: Record<keyof typeof geminiVi, string> = {
   "gemini.proxies.empty": "No proxies configured (Direct mode active).",
 
   "gemini.config.title": "Gemini Runtime Configuration",
-  "gemini.config.subtitle": "Preserves all 31 RuntimeConfig fields on save so unedited options never reset to zero.",
+  "gemini.config.subtitle": "Preserves all 32 RuntimeConfig fields on save so unedited options never reset to zero.",
   "gemini.config.hubToggle": "Enable Gemini provider on Gateway",
   "gemini.config.deployTitle": "Deployment Info",
   "gemini.config.groupCore": "Model, Retries & Timeouts",
@@ -629,6 +631,8 @@ export const geminiEn: Record<keyof typeof geminiVi, string> = {
   "gemini.config.retry_on_timeout": "Retry on upstream timeout",
   "gemini.config.stream_keepalive_sec": "SSE keepalive interval (sec)",
   "gemini.config.stream_idle_timeout_sec": "SSE idle timeout (sec)",
+  "gemini.config.image_fallback_models": "Image fallback text models (image_fallback_models)",
+  "gemini.config.image_fallback_modelsHint": "Comma-separated text models (e.g. gemini-4-carbon,gemini-4-neon) retried on the same paid account when gemini-image fails upstream; leave empty to disable.",
 
   "gemini.logs.title": "Request History & System Logs",
   "gemini.logs.subtitle": "Inspect recent requests with upstream_model audit alongside live system logs.",

@@ -651,6 +651,38 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		text = appendArtifactMarkdown(text, res.Artifacts)
 	}
 	if text == "" && len(toolCalls) == 0 && dropped != "" {
+		logf("[conv] unparseable tool_call (%s); retrying once on same conversation", dropped)
+		repairPrompt := fmt.Sprintf(
+			"Your previous ```tool_call``` block was not valid JSON (%s). "+
+				"Output ONLY a single valid ```tool_call``` JSON block with properly escaped strings, and no other text.",
+			dropped,
+		)
+		retryRes, retryErr := runConversationTurn(repairPrompt, mc, conv, nil, nil)
+		if retryErr != nil && waitForAccountPacing(retryErr) {
+			retryRes, retryErr = runConversationTurn(repairPrompt, mc, conv, nil, nil)
+		}
+		if retryErr == nil {
+			retryText := extractResponseText(retryRes.Raw)
+			retryText, retryCalls, retryDropped := parseToolCallsDiag(retryText)
+			if len(retryRes.Artifacts) > 0 {
+				retryText = appendArtifactMarkdown(retryText, retryRes.Artifacts)
+			}
+			if retryText != "" || len(retryCalls) > 0 {
+				if res.EmittedReasoning != "" {
+					retryRes.Reasoning = res.Reasoning
+					retryRes.EmittedReasoning = res.EmittedReasoning
+				}
+				retryRes.TotalMs += res.TotalMs
+				text, toolCalls, dropped, res = retryText, retryCalls, retryDropped, retryRes
+			} else if retryDropped != "" {
+				dropped = retryDropped
+				res = retryRes
+			}
+		} else {
+			logf("[conv] tool_call repair retry failed: %v", retryErr)
+		}
+	}
+	if text == "" && len(toolCalls) == 0 && dropped != "" {
 		return "", nil, res, fmt.Errorf("upstream reply had only an unparseable tool_call block (%s; raw %d bytes)", dropped, len(res.Raw))
 	}
 	if text == "" && len(toolCalls) == 0 {

@@ -79,6 +79,8 @@ type Config struct {
 	// 重试。0 = 关（默认）。总超时（request_timeout_sec）管不到"首字节到了但之后挂着"，
 	// 这个补那个缺口。只老协议（StreamGenerate）生效，见 gemini.go 的 readBodyWithIdle。
 	StreamIdleTimeoutSec int `json:"stream_idle_timeout_sec"`
+	// Comma-separated text models used as fallback when gemini-image fails upstream (#134).
+	ImageFallbackModels string `json:"image_fallback_models"`
 }
 
 var (

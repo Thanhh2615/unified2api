@@ -1,4 +1,4 @@
-// Package gemini embeds zexadev/gemini-web2api-go (MIT, v4.35.0) as a unified2api
+// Package gemini embeds zexadev/gemini-web2api-go (MIT, v4.36.0) as a unified2api
 // provider named "Gemini". It replaces the previous Google AI Studio (API key)
 // integration: the upstream engine signs into gemini.google.com with a cookie
 // pool and speaks the web protocol, the Hub owns authentication and routing.
@@ -25,7 +25,7 @@ const (
 	upstreamRepo   = "zexadev/gemini-web2api-go"
 	upstreamRepoUL = "https://github.com/zexadev/gemini-web2api-go"
 	upstreamBranch = "main"
-	embeddedCommit = "325faba1732658d86664843c525b43b1d0677639"
+	embeddedCommit = "5403f8acefb9413930d49c1d9e6affdba3fc916d"
 
 	// maxBodyBytes is much larger than the free-tier providers' 8 MiB because
 	// vision and file inputs travel inline as base64 data URLs.

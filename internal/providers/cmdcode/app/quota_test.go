@@ -2,11 +2,13 @@ package app
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -165,5 +167,30 @@ func TestQuotaSnapshotBlockedAtRespectsResetAtAndLimited(t *testing.T) {
 	}
 	if blocked, resetAt := snapBoth.BlockedAt(now); !blocked || !resetAt.Equal(futureWeekly) {
 		t.Fatalf("multiple exceeded windows: got (%v, %v), want (true, %v)", blocked, resetAt, futureWeekly)
+	}
+}
+
+func TestFetchQuotaSnapshotShortCircuitsOnUpgradeRequired(t *testing.T) {
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusUpgradeRequired)
+		_, _ = fmt.Fprint(w, `{"error":{"code":"upgrade_required","message":"CLI version too old","minVersion":"1.97.0"}}`)
+	}))
+	defer srv.Close()
+
+	_, err := fetchQuotaSnapshot(context.Background(), srv.Client(), srv.URL, "cc-key")
+	if err == nil {
+		t.Fatal("expected error on 426 upgrade_required")
+	}
+	if hits.Load() != 1 {
+		t.Fatalf("hits = %d, want 1 (should short-circuit without calling billing endpoints)", hits.Load())
+	}
+	var upErr *upstreamAPIError
+	if !errors.As(err, &upErr) || upErr.Code != "upgrade_required" || upErr.MinVersion != "1.97.0" {
+		t.Fatalf("err = %v, want *upstreamAPIError with upgrade_required and minVersion=1.97.0", err)
+	}
+	if strings.Contains(strings.ToLower(err.Error()), "api key rejected") {
+		t.Fatalf("426 upgrade_required must not be reported as API key rejected: %v", err)
 	}
 }

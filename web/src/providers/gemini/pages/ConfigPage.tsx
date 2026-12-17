@@ -552,6 +552,21 @@ export function ConfigPage({
                     onChange={(v) => setBool("image_upscale", v)}
                   />
                 </div>
+                <label className="block space-y-1 sm:col-span-2">
+                  <span className="block text-xs font-medium text-[var(--text-2)]">
+                    {t("gemini.config.image_fallback_models")}
+                  </span>
+                  <input
+                    type="text"
+                    value={draft.image_fallback_models ?? ""}
+                    placeholder="gemini-4-carbon,gemini-4-neon"
+                    onChange={(e) => setStr("image_fallback_models", e.target.value)}
+                    className="h-8 w-full rounded-[var(--r-md)] border border-[var(--border-2)] bg-[var(--input-bg)] px-2.5 font-mono text-xs text-[var(--text-1)] outline-none focus:border-[var(--accent-border)]"
+                  />
+                  <span className="block text-[11px] leading-relaxed text-[var(--text-3)]">
+                    {t("gemini.config.image_fallback_modelsHint")}
+                  </span>
+                </label>
               </div>
             </section>
           )}

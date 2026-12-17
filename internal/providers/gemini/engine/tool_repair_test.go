@@ -96,3 +96,14 @@ func TestParseToolCallsDiagReportsDropReason(t *testing.T) {
 		t.Errorf("正常围栏：why=%q calls=%d", why, len(calls))
 	}
 }
+
+func TestParseToolCallsDiagIncludesRepairErrorWhenDifferent(t *testing.T) {
+	_, _, why := parseToolCallsDiag("```tool_call\n{\"name\":\"a\",\"args\":\"\\`x\" \"secret\"}\n```")
+	if !strings.Contains(why, "after repair:") || !strings.Contains(why, "at offset") || strings.Contains(why, "secret") {
+		t.Errorf("missing after-repair detail or leaked body: %q", why)
+	}
+	_, _, sameWhy := parseToolCallsDiag("```tool_call\n{\"name\":\"a\" \"secret\"}\n```")
+	if strings.Contains(sameWhy, "after repair:") {
+		t.Errorf("identical repair error should not repeat after repair: %q", sameWhy)
+	}
+}

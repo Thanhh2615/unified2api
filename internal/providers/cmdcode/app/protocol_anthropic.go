@@ -104,7 +104,9 @@ func (rt *Runtime) writeAnthropicSendError(w http.ResponseWriter, err error) {
 	}
 	var upstreamErr *upstreamAPIError
 	if errors.As(err, &upstreamErr) {
-		rt.logf("[CmdCode] Anthropic bridge upstream failed: %v", upstreamErr)
+		if !isUpgradeRequiredError(upstreamErr) {
+			rt.logf("[CmdCode] Anthropic bridge upstream failed: %s", formatUpstreamErrorForLog(upstreamErr))
+		}
 		if upstreamErr.RetryAfter != "" {
 			w.Header().Set("Retry-After", upstreamErr.RetryAfter)
 		}
@@ -114,7 +116,7 @@ func (rt *Runtime) writeAnthropicSendError(w http.ResponseWriter, err error) {
 		writeAnthropicError(w, upstreamErr.Status, mapAnthropicErrorType(upstreamErr.Status), upstreamErr.Message)
 		return
 	}
-	rt.logf("[CmdCode] Anthropic bridge upstream failed: %v", err)
+	rt.logf("[CmdCode] Anthropic bridge upstream failed: %s", sanitizeLogField(err.Error()))
 	writeAnthropicError(w, http.StatusBadGateway, "api_error", "upstream error: "+err.Error())
 }
 

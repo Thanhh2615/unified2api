@@ -155,6 +155,7 @@ func (c *CCClient) sendWebTool(ctx context.Context, path string, body []byte, sc
 			return respBody, nil
 		}
 		if !shouldFailover(err) {
+			logUpgradeRequired(c.logf, err)
 			return nil, err
 		}
 		acct.RecordFailure(err)

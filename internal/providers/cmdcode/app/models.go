@@ -299,6 +299,7 @@ func (s *CatalogStore) fetchWithErr(ctx context.Context, baseURL, apiKey string)
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 		upErr := normalizeUpstreamError(resp.StatusCode, errBody, resp.Header)
 		s.setError(upErr)
+		logUpgradeRequired(s.logf, upErr)
 		s.logf("[CmdCode] Fetch models unexpected status %d (keeping existing catalog)", resp.StatusCode)
 		return len(s.Get()), upErr
 	}

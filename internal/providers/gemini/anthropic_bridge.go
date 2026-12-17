@@ -237,7 +237,27 @@ func buildOpenAIChatRequest(in *anthropicRequest, model string) (map[string]any,
 	if user := metadataUser(in.Metadata); user != "" {
 		req["user"] = user
 	}
+	if effort := anthropicThinkingEffort(in.Thinking); effort != "" {
+		req["reasoning_effort"] = effort
+	}
 	return req, nil
+}
+
+func anthropicThinkingEffort(th *anthropicThinking) string {
+	if th == nil {
+		return ""
+	}
+	switch strings.ToLower(strings.TrimSpace(th.Type)) {
+	case "disabled":
+		return "none"
+	case "enabled":
+		if th.BudgetTokens > 0 {
+			return "high"
+		}
+		return ""
+	default:
+		return ""
+	}
 }
 
 func metadataUser(meta map[string]any) string {

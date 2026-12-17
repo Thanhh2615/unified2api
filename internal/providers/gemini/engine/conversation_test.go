@@ -518,3 +518,112 @@ func TestParseConvIDsCandidateInWrappedPayload(t *testing.T) {
 		t.Fatalf("got %q, %q, %q", cid, rid, rcid)
 	}
 }
+
+func TestCallGeminiConvRetriesUnparseableToolCallOnceAndSucceeds(t *testing.T) {
+	resetConversationTestState(t)
+	mc := Models["gemini-4-neon-thinking"]
+	tools := []map[string]interface{}{{"type": "function", "function": map[string]interface{}{"name": "eval"}}}
+	var prompts []string
+	stubConversationTestTurn(t, func(prompt string, _ ModelConfig, st *convState) (*StreamResult, error) {
+		prompts = append(prompts, prompt)
+		st.cid = "conv-repair-ok"
+		st.turn++
+		if len(prompts) == 1 {
+			return &StreamResult{
+				Raw:              conversationTestRaw(t, "```tool_call\n{\"name\":\"eval\",\"arguments\":{\"code\":\"a\"%\"b\"}}\n```"),
+				Reasoning:        "thinking...",
+				EmittedReasoning: "thinking...",
+				TotalMs:          1200,
+			}, nil
+		}
+		return &StreamResult{
+			Raw:     conversationTestRaw(t, "```tool_call\n{\"name\":\"eval\",\"arguments\":{\"code\":\"ok\"}}\n```"),
+			TotalMs: 800,
+		}, nil
+	})
+	msgs := []map[string]interface{}{{"role": "user", "content": "run eval"}}
+	text, calls, res, err := callGeminiConv(msgs, mc, tools, "auto", nil, nil)
+	if err != nil {
+		t.Fatalf("expected retry to succeed, got err=%v", err)
+	}
+	if len(prompts) != 2 {
+		t.Fatalf("expected 2 upstream turns, got %d", len(prompts))
+	}
+	if !strings.Contains(prompts[1], "not valid JSON") {
+		t.Fatalf("expected repair prompt to describe JSON error, got %q", prompts[1])
+	}
+	if text != "" || len(calls) != 1 || calls[0].Function.Name != "eval" {
+		t.Fatalf("unexpected result: text=%q calls=%+v", text, calls)
+	}
+	if res.EmittedReasoning != "thinking..." || res.Reasoning != "thinking..." || res.TotalMs != 2000 {
+		t.Fatalf("expected reasoning and TotalMs preserved, got %+v", res)
+	}
+}
+
+func TestCallGeminiConvRetriesUnparseableToolCallOnceThenFails(t *testing.T) {
+	resetConversationTestState(t)
+	mc := Models["gemini-4-neon-thinking"]
+	tools := []map[string]interface{}{{"type": "function", "function": map[string]interface{}{"name": "eval"}}}
+	callsCount := 0
+	stubConversationTestTurn(t, func(_ string, _ ModelConfig, st *convState) (*StreamResult, error) {
+		callsCount++
+		st.cid = "conv-repair-fail"
+		st.turn++
+		return &StreamResult{
+			Raw: conversationTestRaw(t, "```tool_call\n{\"name\":\"eval\",\"arguments\":{\"code\":\"a\"%\"b\"}}\n```"),
+		}, nil
+	})
+	msgs := []map[string]interface{}{{"role": "user", "content": "run eval"}}
+	_, _, _, err := callGeminiConv(msgs, mc, tools, "auto", nil, nil)
+	if err == nil || !strings.Contains(err.Error(), "unparseable tool_call block") {
+		t.Fatalf("expected unparseable tool_call block error, got %v", err)
+	}
+	if callsCount != 2 {
+		t.Fatalf("expected exactly 1 retry (2 total turns), got %d", callsCount)
+	}
+}
+
+func TestCallGeminiConvRepairRetryWaitsForAccountPacing(t *testing.T) {
+	resetConversationTestState(t)
+	var slept time.Duration
+	oldSleep := accountPacingSleepFn
+	t.Cleanup(func() { accountPacingSleepFn = oldSleep })
+	accountPacingSleepFn = func(d time.Duration) { slept += d }
+
+	mc := Models["gemini-4-neon-thinking"]
+	tools := []map[string]interface{}{{"type": "function", "function": map[string]interface{}{"name": "eval"}}}
+	turns := 0
+	stubConversationTestTurn(t, func(_ string, _ ModelConfig, st *convState) (*StreamResult, error) {
+		turns++
+		st.cid = "conv-repair-pacing"
+		st.turn++
+		switch turns {
+		case 1:
+			return &StreamResult{
+				Raw:     conversationTestRaw(t, "```tool_call\n{\"name\":\"eval\",\"arguments\":{\"code\":\"a\"%\"b\"}}\n```"),
+				TotalMs: 500,
+			}, nil
+		case 2:
+			return &StreamResult{AccountID: 7}, &RateLimitError{Reason: "account_pacing", ProxyID: -1, RetryAfter: 2 * time.Second}
+		default:
+			return &StreamResult{
+				Raw:     conversationTestRaw(t, "```tool_call\n{\"name\":\"eval\",\"arguments\":{\"code\":\"ok\"}}\n```"),
+				TotalMs: 400,
+			}, nil
+		}
+	})
+	msgs := []map[string]interface{}{{"role": "user", "content": "run eval"}}
+	_, calls, res, err := callGeminiConv(msgs, mc, tools, "auto", nil, nil)
+	if err != nil {
+		t.Fatalf("expected repair retry after pacing sleep to succeed, got err=%v", err)
+	}
+	if slept != 2*time.Second {
+		t.Fatalf("slept = %v, want 2s", slept)
+	}
+	if turns != 3 {
+		t.Fatalf("turns = %d, want 3 (initial + pacing reject + post-sleep retry)", turns)
+	}
+	if len(calls) != 1 || calls[0].Function.Name != "eval" || res.TotalMs != 900 {
+		t.Fatalf("unexpected result: calls=%+v res=%+v", calls, res)
+	}
+}

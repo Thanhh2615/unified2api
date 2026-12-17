@@ -61,9 +61,9 @@ SOFTWARE.
 
 ## cmdcode2api
 
-- Source: [`peach0x33a/cmdcode2api`](https://github.com/peach0x33a/cmdcode2api) (version `v0.4.1`, commit `da1ed1d0e3afcf6b41ddd9e1bc0d1f245d304d02`)
+- Source: [`peach0x33a/cmdcode2api`](https://github.com/peach0x33a/cmdcode2api) (version `v0.4.2`, commit `3a81ae3adf278b44df9bc321970615249ccfd916`)
 - Adapted location: `internal/providers/cmdcode` (including `internal/providers/cmdcode/app/allowances.json`, vendored by upstream from `peach0x33a/commandcode-catalog`)
-- Upstream License Status: **No license file or SPDX identifier declared (all rights reserved upstream; excluded from the root GPL-3.0 license grant).** At commit `da1ed1d0e3afcf6b41ddd9e1bc0d1f245d304d02` (`v0.4.1`), the upstream repository contains no `LICENSE`, `COPYING`, or `NOTICE` file in its source tree, and the GitHub API does not report an SPDX license. `internal/providers/cmdcode` is **not** covered by `unified2api`'s root GPL-3.0 grant; it is kept functional in source for private/local reference only and acts as a **hard pre-release blocker** against public binary distribution until explicit written/SPDX license permission is granted by `peach0x33a` or the provider is removed/reimplemented cleanly.
+- Upstream License Status: **No license file or SPDX identifier declared (all rights reserved upstream; excluded from the root GPL-3.0 license grant).** At commit `3a81ae3adf278b44df9bc321970615249ccfd916` (`v0.4.2`), the upstream repository contains no `LICENSE`, `COPYING`, or `NOTICE` file in its source tree, and the GitHub API does not report an SPDX license. `internal/providers/cmdcode` is **not** covered by `unified2api`'s root GPL-3.0 grant; it is kept functional in source for private/local reference only and acts as a **hard pre-release blocker** against public binary distribution until explicit written/SPDX license permission is granted by `peach0x33a` or the provider is removed/reimplemented cleanly.
 - Modification Notice: Modified and adapted for embedded multi-provider hub operation in `unified2api` (2026-12-11), including:
   - Refactoring package-global state and working-directory files (`.oauth_state`, `.oauth_url`, `config.yaml`, `usage.json`, `log.SetOutput`, `os.Exit` / `signal.NotifyContext`) into an instance-isolated `Runtime` with atomic `<DataDir>/cmdcode/usage.json` persistence via `internal/fsutil`.
   - Integrating `hub.ConfigStore` persistence, `hub.SecretContributor` / `security.Redactor` global secret scrubbing, `hub.AdminDeps` (`VerifyPassword` for secret reveal and `RefreshSecrets`), `ExtraGatewayRoutes` (`/v1/web-search`, `/v1/web-fetch`), `UpstreamSourceProvider`, `UpstreamRepoProvider`, and CLI migration (`-import-cmdcode` / `-import cmdcode=<path>`).
@@ -74,7 +74,7 @@ SOFTWARE.
 
 ## gemini-web2api-go
 
-- Source: [`zexadev/gemini-web2api-go`](https://github.com/zexadev/gemini-web2api-go) (version `v4.35.0`, commit `325faba1732658d86664843c525b43b1d0677639`)
+- Source: [`zexadev/gemini-web2api-go`](https://github.com/zexadev/gemini-web2api-go) (version `v4.36.0`, commit `5403f8acefb9413930d49c1d9e6affdba3fc916d`)
 - Adapted location: `internal/providers/gemini/engine`
 - License: MIT
 - Modification Notice: Modified and adapted for embedded multi-provider hub operation in `unified2api` (2026-12-12), including:

@@ -3,6 +3,8 @@ package app
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -72,5 +74,53 @@ func TestWebToolsValidationForwardingAndFailover(t *testing.T) {
 	var payload map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
 		t.Fatalf("decode web-search response: %v", err)
+	}
+}
+
+func TestSendWebToolUpgradeRequiredLogsAndSkipsFailover(t *testing.T) {
+	var attempts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusUpgradeRequired)
+		_, _ = w.Write([]byte(`{"error":{"code":"upgrade_required","message":"Please upgrade CLI","minVersion":"1.97.0"}}`))
+	}))
+	defer upstream.Close()
+
+	var logs []string
+	pool := NewAccountPool([]AccountConfig{
+		{Name: "a1", APIKey: "wt-key-1", Enabled: boolPtr(true)},
+		{Name: "a2", APIKey: "wt-key-2", Enabled: boolPtr(true)},
+	})
+	client := NewCCClientWithPool(pool, upstream.URL)
+	client.Logf = func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+
+	_, err := client.sendWebTool(context.Background(), "/v1/web-search", []byte(`{"query":"go"}`), AccountScope{})
+	var upErr *upstreamAPIError
+	if !errors.As(err, &upErr) {
+		t.Fatalf("err = %v, want *upstreamAPIError", err)
+	}
+	if upErr.Code != "upgrade_required" || upErr.MinVersion != "1.97.0" {
+		t.Fatalf("upErr = %+v, want upgrade_required / 1.97.0", upErr)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1", attempts.Load())
+	}
+	for _, k := range []string{"wt-key-1", "wt-key-2"} {
+		acct := pool.Get(accountID(k))
+		if acct.Errors.Load() != 0 || acct.View().LastError != "" {
+			t.Fatalf("account %s recorded unexpected failure: errors=%d view=%+v", acct.NameValue(), acct.Errors.Load(), acct.View())
+		}
+	}
+	foundWarn := false
+	for _, line := range logs {
+		if strings.Contains(line, "[CmdCode] [WARN]") && strings.Contains(line, "1.97.0") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected [CmdCode] [WARN] log on webtool 426, got logs=%v", logs)
 	}
 }

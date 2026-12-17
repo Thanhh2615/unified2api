@@ -122,3 +122,57 @@ func TestGeminiLoggingAudit(t *testing.T) {
 		t.Errorf("expected slog to emit ERROR and WARN for logf, got: %s", slogs)
 	}
 }
+
+func TestGeminiV436LogsZeroCJKOrEmoji(t *testing.T) {
+	globalLogBuffer.Clear()
+	withPoolCookie(t)
+
+	// 1. Trigger #131 thinking switch log.
+	_ = withThinking("gemini-4-hydrogen", Models["gemini-4-hydrogen"], thinkingHigh)
+
+	// 2. Trigger #134 image fallback switch + success logs.
+	png := []byte("PNG-AUDIT")
+	stubImageFallback(t, "gemini-4-neon", true, func(mc ModelConfig, _ func(string)) (*StreamResult, error) {
+		if mc.HexID == Models["gemini-image"].HexID {
+			return failedImage()
+		}
+		return &StreamResult{
+			UpstreamModel: "Nano Banana 2.1",
+			Artifacts:     []MediaArtifact{{Mime: "image/png", Data: png}},
+		}, nil
+	})
+	if _, _, _, err := callGemini("a cat", "a cat", Models["gemini-image"], nil, nil, nil, nil); err != nil {
+		t.Fatalf("callGemini fallback failed: %v", err)
+	}
+
+	// 3. Trigger #149 conversation repair retry failure log.
+	resetConversationTestState(t)
+	tools := []map[string]interface{}{{"type": "function", "function": map[string]interface{}{"name": "eval"}}}
+	turns := 0
+	stubConversationTestTurn(t, func(_ string, _ ModelConfig, st *convState) (*StreamResult, error) {
+		turns++
+		st.cid = "conv-audit"
+		st.turn++
+		if turns == 1 {
+			return &StreamResult{Raw: conversationTestRaw(t, "```tool_call\n{\"name\":\"eval\",\"arguments\":{\"code\":\"a\"%\"b\"}}\n```")}, nil
+		}
+		return nil, http.ErrHandlerTimeout
+	})
+	_, _, _, _ = callGeminiConv([]map[string]interface{}{{"role": "user", "content": "run"}}, Models["gemini-4-neon-thinking"], tools, "auto", nil, nil)
+
+	recLogs := httptest.NewRecorder()
+	handleAdminLogs(recLogs, httptest.NewRequest(http.MethodGet, "/admin/api/logs?tail=50", nil))
+	if recLogs.Code != http.StatusOK {
+		t.Fatalf("GET /logs status = %d", recLogs.Code)
+	}
+	var payload struct {
+		Items []LogEntry `json:"items"`
+	}
+	if err := json.Unmarshal(recLogs.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode /logs: %v", err)
+	}
+	if len(payload.Items) < 3 {
+		t.Fatalf("expected >= 3 v4.36 log entries, got %d", len(payload.Items))
+	}
+	assertGeminiLogsZeroCJKOrEmoji(t, payload.Items)
+}

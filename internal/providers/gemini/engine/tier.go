@@ -174,3 +174,65 @@ func parseTierPayload(body string) (int, error) {
 func paidAccount(cookie, sapisid, xsrf, proxyURL string, authuser int) bool {
 	return accountTier(cookie, sapisid, xsrf, proxyURL, authuser) > 1
 }
+
+// resolveTierProxyURL selects an egress proxy for accountIsPaid under a single lock,
+// matching acquireSlot's fail-closed contract: when any non-trashed proxy is configured
+// and FallbackDirect is false, unusable/disabled/missing proxies fail closed instead of
+// leaking direct egress; when FallbackDirect is true, a healthy pool proxy is still
+// preferred before falling back to direct.
+func resolveTierProxyURL(proxyID int64) (string, bool) {
+	now := time.Now().Unix()
+	cooldown := rtCfg().ProxyCooldownMin
+	fallbackDirect := rtCfg().FallbackDirect
+
+	proxyMu.RLock()
+	hasConfigured := false
+	boundURL := ""
+	firstUsableURL := ""
+	for _, p := range proxyCache {
+		if p.Trashed {
+			continue
+		}
+		hasConfigured = true
+		usable := proxyUsable(p, now, cooldown)
+		if usable && firstUsableURL == "" {
+			firstUsableURL = p.URL
+		}
+		if proxyID > 0 && p.ID == proxyID && usable {
+			boundURL = p.URL
+		}
+	}
+	proxyMu.RUnlock()
+
+	if boundURL != "" {
+		return boundURL, true
+	}
+	if !hasConfigured {
+		return "", true
+	}
+	if !fallbackDirect {
+		return "", false
+	}
+	if firstUsableURL != "" {
+		return firstUsableURL, true
+	}
+	return "", true
+}
+
+// accountIsPaid checks whether a pooled account has a paid tier while respecting
+// unified2api's fail-closed proxy policy.
+func accountIsPaid(accountID, proxyID int64) bool {
+	a := accountByID(accountID)
+	if a == nil || a.Cookie == "" {
+		return false
+	}
+	proxyURL, ok := resolveTierProxyURL(proxyID)
+	if !ok {
+		return false
+	}
+	xsrf, err := getXSRF(a.Cookie, a.AuthUser, proxyURL)
+	if err != nil {
+		return false
+	}
+	return paidAccount(a.Cookie, extractSAPISID(a.Cookie), xsrf, proxyURL, a.AuthUser)
+}

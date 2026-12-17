@@ -6,10 +6,11 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
-const Version = "4.35.0"
+const Version = "4.36.0"
 
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	body, _ := json.Marshal(data)
@@ -131,10 +132,21 @@ func rejectUnsupported(req map[string]interface{}, messages []map[string]interfa
 	return nil
 }
 
+// generateWithFiles is the upstream dispatch seam used by callGemini and tests.
+var generateWithFiles = streamGenerateWithFiles
+
 func callGemini(prompt, latest string, mc ModelConfig, tools []map[string]interface{},
 	images []pendingUpload, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
-	res, err := streamGenerateWithFiles(prompt, latest, mc, images, onDelta, onReasoning)
+	var emitted atomic.Bool
+	if imageFallbackEligible(mc) {
+		onDelta, onReasoning = noteEmitted(onDelta, &emitted), noteEmitted(onReasoning, &emitted)
+	}
+	res, err := generateWithFiles(prompt, latest, mc, images, onDelta, onReasoning)
 	if err != nil {
+		if shouldImageFallback(mc, err, emitted.Load()) {
+			text, fres, ferr := imageFallback(prompt, latest, images, res, err)
+			return text, nil, fres, ferr
+		}
 		// res 非 nil：失败时它只带归属（哪个号 / 哪个出口），给 recordRequest 用
 		return "", nil, res, err
 	}
@@ -196,7 +208,7 @@ func callGemini(prompt, latest string, mc ModelConfig, tools []map[string]interf
 // 生图请求上游没开始出图（拒绝、反问）时，回的就是一段文字：原样返回，不当成取回失败（#107）。
 func mediaReply(mc ModelConfig, text string, res *StreamResult) (string, error) {
 	if len(res.Artifacts) == 0 {
-		if mc.Tool == toolImage && text != "" && !imageGenStarted(res.Raw) {
+		if mc.Tool == toolImage && text != "" && !imageGenStarted(res.Raw) && !gifJobQueued(res.Raw) && res.MediaErr == nil {
 			return text, nil
 		}
 		cause := res.MediaErr
@@ -296,6 +308,7 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": err.Error()}})
 		return
 	}
+	modelCfg = withThinking(modelName, modelCfg, effortThinking(getStr(req, "reasoning_effort")))
 
 	messagesRaw, _ := req["messages"].([]interface{})
 	var messages []map[string]interface{}
@@ -535,6 +548,9 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 		logGatewayRejected("responses", modelInput, http.StatusBadRequest, err.Error())
 		writeJSON(w, 400, map[string]interface{}{"error": map[string]string{"message": err.Error()}})
 		return
+	}
+	if rp, ok := req["reasoning"].(map[string]interface{}); ok {
+		modelCfg = withThinking(modelName, modelCfg, effortThinking(getStr(rp, "effort")))
 	}
 
 	messages := responsesToMessages(req)

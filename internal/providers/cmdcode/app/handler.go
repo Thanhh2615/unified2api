@@ -94,7 +94,9 @@ func (rt *Runtime) writeSendError(w http.ResponseWriter, err error) {
 	}
 	var upstreamErr *upstreamAPIError
 	if errors.As(err, &upstreamErr) {
-		rt.logf("[CmdCode] Upstream request failed: %v", upstreamErr)
+		if !isUpgradeRequiredError(upstreamErr) {
+			rt.logf("[CmdCode] Upstream request failed: %s", formatUpstreamErrorForLog(upstreamErr))
+		}
 		if upstreamErr.RetryAfter != "" {
 			w.Header().Set("Retry-After", upstreamErr.RetryAfter)
 		}
@@ -104,7 +106,7 @@ func (rt *Runtime) writeSendError(w http.ResponseWriter, err error) {
 		rt.writeErrorWithCode(w, upstreamErr.Status, upstreamErr.Type, upstreamErr.Code, upstreamErr.Message)
 		return
 	}
-	rt.logf("[CmdCode] Upstream request failed: %v", err)
+	rt.logf("[CmdCode] Upstream request failed: %s", sanitizeLogField(err.Error()))
 	rt.writeError(w, http.StatusBadGateway, "server_error", "upstream error: "+err.Error())
 }
 

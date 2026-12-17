@@ -559,6 +559,18 @@ func quotaKeyRejected(err error) bool {
 	return false
 }
 
+func quotaUpgradeRequiredError(err error) *upstreamAPIError {
+	var httpErr *quotaHTTPError
+	if !errors.As(err, &httpErr) {
+		return nil
+	}
+	upErr := normalizeUpstreamError(httpErr.Status, []byte(httpErr.Body), http.Header{})
+	if isUpgradeRequiredError(upErr) {
+		return upErr
+	}
+	return nil
+}
+
 func fetchQuotaSnapshot(ctx context.Context, client *http.Client, baseURL, apiKey string) (*QuotaSnapshot, error) {
 	base := strings.TrimRight(baseURL, "/")
 	snap := &QuotaSnapshot{}
@@ -566,6 +578,9 @@ func fetchQuotaSnapshot(ctx context.Context, client *http.Client, baseURL, apiKe
 
 	orgID := ""
 	if who, err := quotaGet(ctx, client, base+"/v1/whoami?limits=1", apiKey); err != nil {
+		if upErr := quotaUpgradeRequiredError(err); upErr != nil {
+			return nil, upErr
+		}
 		if quotaKeyRejected(err) {
 			return nil, fmt.Errorf("API key rejected: %v", err)
 		}

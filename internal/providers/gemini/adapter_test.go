@@ -99,10 +99,10 @@ func TestProviderIdentityAndUpstreamRepoMetadata(t *testing.T) {
 	if repo.Branch != "main" {
 		t.Fatalf("upstream repo branch = %q, want main", repo.Branch)
 	}
-	if repo.EmbeddedVersion != engine.Version {
-		t.Fatalf("EmbeddedVersion = %q, want %q", repo.EmbeddedVersion, engine.Version)
+	if repo.EmbeddedVersion != engine.Version || engine.Version != "4.36.0" {
+		t.Fatalf("EmbeddedVersion = %q (engine.Version=%q), want 4.36.0", repo.EmbeddedVersion, engine.Version)
 	}
-	if repo.EmbeddedCommit != "325faba1732658d86664843c525b43b1d0677639" {
+	if repo.EmbeddedCommit != "5403f8acefb9413930d49c1d9e6affdba3fc916d" {
 		t.Fatalf("EmbeddedCommit = %q, want pinned upstream commit", repo.EmbeddedCommit)
 	}
 
@@ -807,5 +807,38 @@ func TestAnthropicBridgeRejectsInvalidRequests(t *testing.T) {
 	b.serve(badJSONRec, httptest.NewRequest(http.MethodPost, "/gemini/v1/messages", strings.NewReader(`{`)), nil)
 	if badJSONRec.Code != http.StatusBadRequest || !strings.Contains(badJSONRec.Body.String(), "invalid JSON") {
 		t.Fatalf("bad JSON = %d %s", badJSONRec.Code, badJSONRec.Body.String())
+	}
+}
+
+func TestAnthropicBridgeMapsThinkingToReasoningEffort(t *testing.T) {
+	baseMsgs := []anthropicMessage{{Role: "user", Content: json.RawMessage(`"hello"`)}}
+	for _, tc := range []struct {
+		name     string
+		thinking *anthropicThinking
+		want     string
+		wantSet  bool
+	}{
+		{"nil", nil, "", false},
+		{"disabled", &anthropicThinking{Type: "disabled"}, "none", true},
+		{"enabled_with_budget", &anthropicThinking{Type: "enabled", BudgetTokens: 2048}, "high", true},
+		{"adaptive", &anthropicThinking{Type: "adaptive"}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := buildOpenAIChatRequest(&anthropicRequest{
+				Model:    "gemini-4-hydrogen",
+				Messages: baseMsgs,
+				Thinking: tc.thinking,
+			}, "gemini-4-hydrogen")
+			if err != nil {
+				t.Fatalf("buildOpenAIChatRequest: %v", err)
+			}
+			got, ok := req["reasoning_effort"]
+			if ok != tc.wantSet {
+				t.Fatalf("reasoning_effort present=%v (val=%v), want present=%v", ok, got, tc.wantSet)
+			}
+			if tc.wantSet && got != tc.want {
+				t.Fatalf("reasoning_effort = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

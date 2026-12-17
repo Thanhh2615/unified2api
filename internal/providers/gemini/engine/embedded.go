@@ -54,7 +54,7 @@ type ModelInfo struct {
 	Name        string `json:"name,omitempty"`
 	Description string `json:"description,omitempty"`
 	Upstream    string `json:"upstream,omitempty"`
-	// Capability is "text", "thinking", "image", "music", "video" or "canvas".
+	// Capability is "text", "thinking", "image", "gif", "music", "video" or "canvas".
 	Capability string `json:"capability"`
 	// NeedsLogin reports models that only work with a signed-in Google account.
 	NeedsLogin bool `json:"needs_login"`
@@ -454,6 +454,9 @@ func (e *Engine) Secrets() []string {
 func modelCapability(mc ModelConfig) string {
 	switch mc.Tool {
 	case toolImage:
+		if mc.ToolOption == toolOptionGIF {
+			return "gif"
+		}
 		return "image"
 	case toolMusic:
 		return "music"

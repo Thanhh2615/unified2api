@@ -72,7 +72,7 @@ func TestProviderContractsAndLazyStartup(t *testing.T) {
 	// Verify UpstreamRepo metadata.
 	meta := prov.UpstreamRepo()
 	if meta.Repo != "peach0x33a/cmdcode2api" || meta.Branch != "master" ||
-		meta.EmbeddedVersion != "v0.4.1" || meta.EmbeddedCommit != "da1ed1d0e3afcf6b41ddd9e1bc0d1f245d304d02" {
+		meta.EmbeddedVersion != "v0.4.2" || meta.EmbeddedCommit != "3a81ae3adf278b44df9bc321970615249ccfd916" {
 		t.Fatalf("unexpected UpstreamRepo meta: %+v", meta)
 	}
 
@@ -425,7 +425,7 @@ func TestProviderAdminEndpointsAndPasswordReveal(t *testing.T) {
 		t.Fatalf("PUT /settings = %d %s", rec.Code, rec.Body.String())
 	}
 	rec = doAdmin(http.MethodGet, "/overview", "")
-	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"version":"v0.4.1"`) || !strings.Contains(rec.Body.String(), `"zdr":"passthrough"`) {
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"version":"v0.4.2"`) || !strings.Contains(rec.Body.String(), `"zdr":"passthrough"`) {
 		t.Fatalf("GET /overview = %d %s", rec.Code, rec.Body.String())
 	}
 

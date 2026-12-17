@@ -9,9 +9,9 @@ import { formatShortDate } from "../../../lib/format";
 import { getGeminiVideoQuota, listGeminiModels } from "../api";
 import type { GeminiModelItem, GeminiVideoQuota } from "../types";
 
-function classifyGeminiModel(m: GeminiModelItem): "text" | "media" {
+export function classifyGeminiModel(m: GeminiModelItem): "text" | "media" {
   const cap = (m.capability ?? "").trim().toLowerCase();
-  if (cap === "image" || cap === "music" || cap === "video" || cap === "canvas") {
+  if (cap === "image" || cap === "gif" || cap === "music" || cap === "video" || cap === "canvas") {
     return "media";
   }
   if (cap === "text" || cap === "thinking") {
@@ -21,6 +21,7 @@ function classifyGeminiModel(m: GeminiModelItem): "text" | "media" {
   if (
     lower.includes("image") ||
     lower.includes("imagen") ||
+    lower.includes("gif") ||
     lower.includes("music") ||
     lower.includes("lyria") ||
     lower.includes("video") ||

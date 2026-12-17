@@ -507,3 +507,182 @@ func TestCCClientHeadersZDRSessionToolChoiceCacheAndFailover(t *testing.T) {
 		t.Fatalf("named tool_choice tools=%+v err=%v", namedCC.Params.Tools, err)
 	}
 }
+
+func TestCCCLIVersionPinnedAt1962(t *testing.T) {
+	if ccCLIVersion != "1.96.2" {
+		t.Fatalf("ccCLIVersion = %q, want 1.96.2", ccCLIVersion)
+	}
+}
+
+func TestNormalizeUpstreamErrorUpgradeRequired(t *testing.T) {
+	nestedBody, _ := json.Marshal(map[string]any{
+		"error": map[string]any{
+			"code":       "upgrade_required",
+			"message":    "CLI version too old",
+			"minVersion": "1.97.0",
+		},
+	})
+	gotNested := normalizeUpstreamError(http.StatusUpgradeRequired, nestedBody, http.Header{})
+	if gotNested.Code != "upgrade_required" || gotNested.MinVersion != "1.97.0" || gotNested.Message != "CLI version too old" {
+		t.Fatalf("nested = %+v", gotNested)
+	}
+	if !strings.Contains(gotNested.Error(), "min_version=1.97.0") {
+		t.Fatalf("Error() = %q, want min_version=1.97.0", gotNested.Error())
+	}
+
+	topBody, _ := json.Marshal(map[string]any{
+		"code":       "upgrade_required",
+		"message":    "Please update",
+		"minVersion": " 1.98.0 ",
+	})
+	gotTop := normalizeUpstreamError(http.StatusForbidden, topBody, http.Header{})
+	if gotTop.Code != "upgrade_required" || gotTop.MinVersion != "1.98.0" {
+		t.Fatalf("top = %+v", gotTop)
+	}
+
+	gotBare := normalizeUpstreamError(http.StatusUpgradeRequired, []byte("Upgrade Required"), http.Header{})
+	if gotBare.Code != "upgrade_required" || gotBare.Type != "api_error" {
+		t.Fatalf("bare 426 = %+v", gotBare)
+	}
+}
+
+func TestShouldFailoverUpgradeRequired(t *testing.T) {
+	for _, status := range []int{http.StatusUpgradeRequired, http.StatusForbidden, http.StatusBadRequest} {
+		err := &upstreamAPIError{
+			Status:     status,
+			Code:       "upgrade_required",
+			Message:    "upgrade",
+			MinVersion: "1.97.0",
+		}
+		if shouldFailover(err) {
+			t.Fatalf("shouldFailover(status=%d, upgrade_required) = true, want false", status)
+		}
+	}
+	if shouldFailover(&upstreamAPIError{Status: http.StatusUpgradeRequired, Message: "upgrade"}) {
+		t.Fatalf("shouldFailover(426) = true, want false")
+	}
+}
+
+func TestCCClientSendUpgradeRequiredSkipsFailoverAndFailureRecording(t *testing.T) {
+	var attempts atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		w.WriteHeader(http.StatusUpgradeRequired)
+		_, _ = w.Write([]byte(`{"error":{"code":"upgrade_required","message":"Please upgrade","minVersion":"1.97.0"}}`))
+	}))
+	defer srv.Close()
+
+	var logs []string
+	pool := NewAccountPool([]AccountConfig{
+		{Name: "a1", APIKey: "key-a", Enabled: boolPtrParity(true)},
+		{Name: "a2", APIKey: "key-b", Enabled: boolPtrParity(true)},
+	})
+	client := NewCCClientWithPool(pool, srv.URL)
+	client.Logf = func(format string, args ...any) {
+		logs = append(logs, fmt.Sprintf(format, args...))
+	}
+
+	_, _, err := client.Send(context.Background(), &ChatRequest{
+		Model:    "deepseek/deepseek-v4.1-flash",
+		Messages: []Message{{Role: "user", Content: TextContent("hi")}},
+	}, AccountScope{})
+	var upErr *upstreamAPIError
+	if !errors.As(err, &upErr) {
+		t.Fatalf("err = %v, want *upstreamAPIError", err)
+	}
+	if upErr.Code != "upgrade_required" || upErr.MinVersion != "1.97.0" {
+		t.Fatalf("upErr = %+v, want code=upgrade_required minVersion=1.97.0", upErr)
+	}
+	if attempts.Load() != 1 {
+		t.Fatalf("attempts = %d, want 1 (no failover on upgrade_required)", attempts.Load())
+	}
+	for _, k := range []string{"key-a", "key-b"} {
+		acct := pool.Get(accountID(k))
+		if acct.Errors.Load() != 0 || acct.View().LastError != "" {
+			t.Fatalf("account %s recorded unexpected failure: errors=%d view=%+v", acct.NameValue(), acct.Errors.Load(), acct.View())
+		}
+	}
+	foundWarn := false
+	for _, line := range logs {
+		if strings.Contains(line, "[CmdCode] [WARN]") && strings.Contains(line, "current=1.96.2") && strings.Contains(line, "min_version=") && strings.Contains(line, "1.97.0") {
+			foundWarn = true
+			break
+		}
+	}
+	if !foundWarn {
+		t.Fatalf("expected [CmdCode] [WARN] upgrade log with current=1.96.2 and min_version=1.97.0, got logs=%v", logs)
+	}
+}
+
+func TestWriteSendErrorSanitizesControlCharsAndAvoidsDuplicate426Log(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUpgradeRequired)
+		_, _ = w.Write([]byte(`{"error":{"code":"upgrade_required","message":"bad\nFORGED LINE","minVersion":"1.97.0\r\nFAKE"}}`))
+	}))
+	defer upstream.Close()
+
+	rt, err := NewRuntime(RuntimeOptions{
+		DataDir: t.TempDir(),
+		InitialConfig: PersistedConfig{
+			BaseURL:  upstream.URL,
+			Accounts: []AccountConfig{{Name: "a1", APIKey: "cc-426-log", Enabled: boolPtrParity(true)}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer func() { _ = rt.Shutdown(context.Background()) }()
+
+	// 1. Direct writeSendError with non-426 newline message must escape control chars.
+	recDirect := httptest.NewRecorder()
+	rt.writeSendError(recDirect, &upstreamAPIError{
+		Status:  http.StatusBadGateway,
+		Type:    "server_error",
+		Code:    "upstream_server_error",
+		Message: "boom\nINJECTED",
+	})
+	recAnthroDirect := httptest.NewRecorder()
+	rt.writeAnthropicSendError(recAnthroDirect, &upstreamAPIError{
+		Status:  http.StatusBadGateway,
+		Type:    "server_error",
+		Code:    "upstream_server_error",
+		Message: "anthro\r\nINJECTED",
+	})
+
+	// 2. End-to-end 426 on Chat and Anthropic must emit only the single [CmdCode] [WARN] line (no duplicate failure log).
+	chatRec := httptest.NewRecorder()
+	rt.HandleChatCompletions(chatRec, httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","messages":[{"role":"user","content":"hi"}]}`)), AccountScope{})
+	if chatRec.Code != http.StatusUpgradeRequired {
+		t.Fatalf("chat status = %d, want 426", chatRec.Code)
+	}
+
+	anthroRec := httptest.NewRecorder()
+	rt.HandleAnthropicMessages(anthroRec, httptest.NewRequest(http.MethodPost, "/v1/messages",
+		strings.NewReader(`{"model":"deepseek/deepseek-v4.1-flash","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`)), AccountScope{})
+	if anthroRec.Code != http.StatusUpgradeRequired {
+		t.Fatalf("anthropic status = %d, want 426", anthroRec.Code)
+	}
+
+	entries, _ := rt.ring.After(0)
+	warnCount := 0
+	for _, entry := range entries {
+		if strings.ContainsAny(entry.Line, "\r\n") {
+			t.Fatalf("log line contains raw CR/LF control character: %q", entry.Line)
+		}
+		if strings.Contains(entry.Line, "[CmdCode] [WARN]") {
+			warnCount++
+		}
+		if strings.Contains(entry.Line, "upgrade_required") &&
+			(strings.Contains(entry.Line, "Upstream request failed:") || strings.Contains(entry.Line, "Anthropic bridge upstream failed:")) {
+			t.Fatalf("unexpected duplicate generic failure log for 426: %q", entry.Line)
+		}
+		if strings.Contains(entry.Line, "min_version=1.97.0") &&
+			(strings.Contains(entry.Line, "Upstream request failed:") || strings.Contains(entry.Line, "Anthropic bridge upstream failed:")) {
+			t.Fatalf("unexpected duplicate 426 failure log: %q", entry.Line)
+		}
+	}
+	if warnCount != 2 {
+		t.Fatalf("warnCount = %d, want 2 (one for Chat, one for Anthropic); entries=%+v", warnCount, entries)
+	}
+}

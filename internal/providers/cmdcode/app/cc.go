@@ -197,12 +197,26 @@ type upstreamAPIError struct {
 	Message    string
 	Type       string
 	Code       string
+	MinVersion string
 	RetryAfter string
 	RequestID  string
 }
 
 func (e *upstreamAPIError) Error() string {
+	if e.MinVersion != "" {
+		return fmt.Sprintf("cc api error %d: %s (min_version=%s)", e.Status, e.Message, e.MinVersion)
+	}
 	return fmt.Sprintf("cc api error %d: %s", e.Status, e.Message)
+}
+
+func formatUpstreamErrorForLog(e *upstreamAPIError) string {
+	if e == nil {
+		return ""
+	}
+	if e.MinVersion != "" {
+		return fmt.Sprintf("cc api error %d: %s (min_version=%s)", e.Status, sanitizeLogField(e.Message), sanitizeLogField(e.MinVersion))
+	}
+	return fmt.Sprintf("cc api error %d: %s", e.Status, sanitizeLogField(e.Message))
 }
 
 func normalizeUpstreamError(status int, body []byte, header http.Header) *upstreamAPIError {
@@ -210,26 +224,31 @@ func normalizeUpstreamError(status int, body []byte, header http.Header) *upstre
 		Reset float64 `json:"reset"`
 	}
 	var payload struct {
-		Message   string        `json:"message"`
-		Type      string        `json:"type"`
-		Code      string        `json:"code"`
-		RateLimit rateLimitInfo `json:"rateLimit"`
-		Error     struct {
-			Message   string        `json:"message"`
-			Type      string        `json:"type"`
-			Code      string        `json:"code"`
-			RateLimit rateLimitInfo `json:"rateLimit"`
+		Message    string        `json:"message"`
+		Type       string        `json:"type"`
+		Code       string        `json:"code"`
+		MinVersion string        `json:"minVersion"`
+		RateLimit  rateLimitInfo `json:"rateLimit"`
+		Error      struct {
+			Message    string        `json:"message"`
+			Type       string        `json:"type"`
+			Code       string        `json:"code"`
+			MinVersion string        `json:"minVersion"`
+			RateLimit  rateLimitInfo `json:"rateLimit"`
 		} `json:"error"`
 	}
 	_ = json.Unmarshal(body, &payload)
 
-	message, code := payload.Message, payload.Code
+	message, code, minVersion := payload.Message, payload.Code, payload.MinVersion
 	reset := payload.RateLimit.Reset
 	if payload.Error.Message != "" {
 		message = payload.Error.Message
 	}
 	if payload.Error.Code != "" {
 		code = payload.Error.Code
+	}
+	if payload.Error.MinVersion != "" {
+		minVersion = payload.Error.MinVersion
 	}
 	if payload.Error.RateLimit.Reset > 0 {
 		reset = payload.Error.RateLimit.Reset
@@ -245,6 +264,7 @@ func normalizeUpstreamError(status int, body []byte, header http.Header) *upstre
 	if code == "" {
 		code = defaultCode
 	}
+	minVersion = strings.TrimSpace(minVersion)
 
 	retryAfter := header.Get("Retry-After")
 	needsRetryAfter := status == http.StatusTooManyRequests ||
@@ -266,6 +286,7 @@ func normalizeUpstreamError(status int, body []byte, header http.Header) *upstre
 		Message:    message,
 		Type:       typ,
 		Code:       code,
+		MinVersion: minVersion,
 		RetryAfter: retryAfter,
 		RequestID:  requestID,
 	}
@@ -283,6 +304,8 @@ func normalizedErrorTypeAndCode(status int) (string, string) {
 		return "permission_error", "permission_denied"
 	case http.StatusNotFound:
 		return "not_found_error", "not_found"
+	case http.StatusUpgradeRequired:
+		return "api_error", "upgrade_required"
 	case http.StatusTooManyRequests:
 		return "rate_limit_error", "rate_limit_exceeded"
 	default:
@@ -482,6 +505,7 @@ func (c *CCClient) Send(ctx context.Context, req *ChatRequest, scope AccountScop
 			return resp, acct, nil
 		}
 		if !shouldFailover(err) {
+			logUpgradeRequired(c.logf, err)
 			return nil, acct, err
 		}
 		acct.RecordFailure(err)
@@ -597,8 +621,35 @@ func ceilRateLimitSeconds(d time.Duration) int64 {
 	return int64((d + time.Second - 1) / time.Second)
 }
 
+// isUpgradeRequiredError reports whether upstream rejected the request because
+// the reported CLI version is below its minimum supported version.
+func isUpgradeRequiredError(err error) bool {
+	var upstreamErr *upstreamAPIError
+	if !errors.As(err, &upstreamErr) {
+		return false
+	}
+	return upstreamErr.Status == http.StatusUpgradeRequired || strings.EqualFold(upstreamErr.Code, "upgrade_required")
+}
+
+func logUpgradeRequired(logf func(string, ...any), err error) {
+	if logf == nil {
+		return
+	}
+	var upErr *upstreamAPIError
+	if !errors.As(err, &upErr) || !isUpgradeRequiredError(upErr) {
+		return
+	}
+	if upErr.MinVersion != "" {
+		logf("[CmdCode] [WARN] upstream requires command-code CLI upgrade (current=%s min_version=%s): %s",
+			ccCLIVersion, sanitizeLogField(upErr.MinVersion), sanitizeLogField(upErr.Message))
+		return
+	}
+	logf("[CmdCode] [WARN] upstream requires command-code CLI upgrade (current=%s): %s",
+		ccCLIVersion, sanitizeLogField(upErr.Message))
+}
+
 func shouldFailover(err error) bool {
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) || isUpgradeRequiredError(err) {
 		return false
 	}
 	var invalid *invalidRequestError
@@ -640,7 +691,7 @@ func isAccountCreditOrPlanError(err *upstreamAPIError) bool {
 }
 
 const (
-	ccCLIVersion     = "1.95.0"
+	ccCLIVersion     = "1.96.2"
 	ccCLIEnvironment = "production"
 	ccUserAgent      = "cli"
 	ccProjectSlug    = "workspace"
