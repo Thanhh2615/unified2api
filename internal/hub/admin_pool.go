@@ -239,7 +239,7 @@ func (s *AdminServer) handleRevealPoolProxies(w http.ResponseWriter, r *http.Req
 			return
 		}
 	}
-	if requireReauth && !s.verifyReauthRequest(w, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
+	if requireReauth && !s.verifyReauthRequest(w, r, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
 		return
 	}
 

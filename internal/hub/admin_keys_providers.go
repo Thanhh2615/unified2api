@@ -211,7 +211,7 @@ func (s *AdminServer) handleRevealKey(w http.ResponseWriter, r *http.Request) {
 			writeAuthError(w, http.StatusBadRequest, "invalid_request", "Password is required.")
 			return
 		}
-		if !s.verifyReauthRequest(w, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
+		if !s.verifyReauthRequest(w, r, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
 			return
 		}
 	}
@@ -336,12 +336,6 @@ func (s *AdminServer) handleApplyUpdate(w http.ResponseWriter, r *http.Request) 
 	}
 }
 
-func isProviderReauthSubPath(subPath string) bool {
-	trimmed := strings.Trim(strings.TrimSpace(subPath), "/")
-	return trimmed == "reveal" || strings.HasSuffix(trimmed, "/reveal") ||
-		trimmed == "export" || strings.HasSuffix(trimmed, "/export")
-}
-
 func shouldSerializeProviderWithPool(providerID ProviderID, method, subPath string) bool {
 	if providerID != "opencode" || method == http.MethodGet || method == http.MethodHead {
 		return false
@@ -363,12 +357,6 @@ func (s *AdminServer) handleProviderAdmin(w http.ResponseWriter, r *http.Request
 	if !ok {
 		writeAuthError(w, http.StatusNotFound, "provider_not_found", "Unknown provider: "+idStr)
 		return
-	}
-	if r.Method == http.MethodPost && isProviderReauthSubPath(subPath) && s.requireReauthForReveal() {
-		if limited, _ := s.auth.ReauthRateLimitStatus(); limited {
-			s.writeReauthRateLimited(w)
-			return
-		}
 	}
 	if shouldSerializeProviderWithPool(providerID, r.Method, subPath) {
 		s.poolUpdateMu.Lock()

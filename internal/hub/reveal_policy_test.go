@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
@@ -304,19 +305,16 @@ func TestRevealPolicy_ToggleRequiresAdminPasswordBothDirections(t *testing.T) {
 		t.Fatalf("session invalidated or stale after re-enable: code=%d body=%s", sessOn.Code, sessOn.Body.String())
 	}
 
-	// Brute force rate limit MUST lock out after 5 failed attempts with 429 + Retry-After.
-	for i := 0; i < 5; i++ {
-		rec := th.do(http.MethodPut, "/api/hub/auth/reveal-policy", `{"password":"brute-wrong-`+string(rune('a'+i))+`","require_reauth_for_reveal":false}`, true)
+	// Repeated failed password attempts MUST keep returning 403 without locking out valid passwords.
+	for i := 1; i <= 6; i++ {
+		rec := th.do(http.MethodPut, "/api/hub/auth/reveal-policy", fmt.Sprintf(`{"password":"wrong-%d","require_reauth_for_reveal":false}`, i), true)
 		if rec.Code != http.StatusForbidden {
-			t.Fatalf("brute force attempt %d = %d, want 403", i+1, rec.Code)
+			t.Fatalf("wrong password attempt %d = %d body=%s, want 403", i, rec.Code, rec.Body.String())
 		}
 	}
-	locked := th.do(http.MethodPut, "/api/hub/auth/reveal-policy", `{"password":"`+adminPass+`","require_reauth_for_reveal":false}`, true)
-	if locked.Code != http.StatusTooManyRequests || !strings.Contains(locked.Body.String(), "rate_limited") {
-		t.Fatalf("6th attempt after 5 failures = %d body=%s, want 429 rate_limited", locked.Code, locked.Body.String())
-	}
-	if locked.Header().Get("Retry-After") == "" {
-		t.Fatal("expected Retry-After header on 429 rate_limited response")
+	afterFailures := th.do(http.MethodPut, "/api/hub/auth/reveal-policy", `{"password":"`+adminPass+`","require_reauth_for_reveal":false}`, true)
+	if afterFailures.Code != http.StatusOK || !strings.Contains(afterFailures.Body.String(), `"require_reauth_for_reveal":false`) {
+		t.Fatalf("valid password after 6 failures = %d body=%s, want 200", afterFailures.Code, afterFailures.Body.String())
 	}
 }
 
@@ -452,24 +450,24 @@ func TestRevealPolicy_GovernsHubKeyAndPoolProxyReveal(t *testing.T) {
 		t.Fatal("mirror credential check accepted empty or wrong password while reveal policy is disabled")
 	}
 
-	// 5. Exhaust shared reauth rate-limit budget (we already spent 4 failures above; 1 more locks out).
-	if rec := th.do(http.MethodPost, "/api/hub/data/export", `{"password":"wrong-5"}`, true); rec.Code != http.StatusUnauthorized {
-		t.Fatalf("5th failure /data/export = %d, want 401", rec.Code)
+	// 5. Repeated failed re-auth attempts MUST NOT lock out subsequent valid password or disabled reveal routes.
+	for i := 1; i <= 6; i++ {
+		if rec := th.do(http.MethodPost, "/api/hub/data/export", fmt.Sprintf(`{"password":"wrong-export-%d"}`, i), true); rec.Code != http.StatusUnauthorized {
+			t.Fatalf("failure %d /data/export = %d, want 401", i, rec.Code)
+		}
 	}
-	if rec := th.do(http.MethodPost, "/api/hub/data/export", `{"password":"`+adminPass+`"}`, true); rec.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected locked /data/export to return 429, got %d", rec.Code)
+	if rec := th.do(http.MethodPost, "/api/hub/data/export", `{"password":"`+adminPass+`"}`, true); rec.Code != http.StatusOK {
+		t.Fatalf("valid /data/export after repeated failures = %d body=%s, want 200", rec.Code, rec.Body.String())
 	}
-
-	// Even during an unrelated reauth lockout, disabled reveal mode MUST NOT block Hub or provider reveal routes!
 	if rec := th.do(http.MethodPost, "/api/hub/api-keys/key-1/reveal", `{}`, true); rec.Code != http.StatusOK {
-		t.Fatalf("key reveal in disabled mode blocked by unrelated lockout: %d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("key reveal in disabled mode failed: %d body=%s", rec.Code, rec.Body.String())
 	}
 	if rec := th.do(http.MethodPost, "/api/hub/pool/proxies/reveal", `{"ids":["px-1"]}`, true); rec.Code != http.StatusOK {
-		t.Fatalf("proxy reveal in disabled mode blocked by unrelated lockout: %d body=%s", rec.Code, rec.Body.String())
+		t.Fatalf("proxy reveal in disabled mode failed: %d body=%s", rec.Code, rec.Body.String())
 	}
 	provRec := th.do(http.MethodPost, "/api/providers/cmdcode/accounts/"+ccAcctID+"/reveal", `{}`, true)
 	if provRec.Code != http.StatusOK || !strings.Contains(provRec.Body.String(), ccKey) {
-		t.Fatalf("provider reveal in disabled mode blocked by unrelated lockout: %d body=%s", provRec.Code, provRec.Body.String())
+		t.Fatalf("provider reveal in disabled mode failed: %d body=%s", provRec.Code, provRec.Body.String())
 	}
 }
 
@@ -540,11 +538,10 @@ func TestAuthManager_VerifyPasswordSurvivesConcurrentConfigUpdate(t *testing.T) 
 	}()
 
 	for i := 0; i < 6; i++ {
-		ok, limited := auth.VerifyAdminPasswordChecked(adminPass)
-		if !ok || limited {
+		if !auth.VerifyAdminPassword(adminPass) {
 			close(stop)
 			wg.Wait()
-			t.Fatalf("iteration %d: VerifyAdminPasswordChecked failed during concurrent UpdateHub (ok=%v, limited=%v, updates=%d)", i+1, ok, limited, updates.Load())
+			t.Fatalf("iteration %d: VerifyAdminPassword failed during concurrent UpdateHub (updates=%d)", i+1, updates.Load())
 		}
 	}
 	close(stop)
@@ -561,11 +558,11 @@ func TestAuthManager_VerifyPasswordSurvivesConcurrentConfigUpdate(t *testing.T) 
 	}); err != nil {
 		t.Fatalf("UpdateHub password change: %v", err)
 	}
-	if ok, _ := auth.VerifyAdminPasswordChecked(adminPass); ok {
+	if auth.VerifyAdminPassword(adminPass) {
 		t.Fatal("old password should not verify after password rotation")
 	}
-	if ok, limited := auth.VerifyAdminPasswordChecked(newPass); !ok || limited {
-		t.Fatalf("new password failed verification: ok=%v limited=%v", ok, limited)
+	if !auth.VerifyAdminPassword(newPass) {
+		t.Fatal("new password failed verification")
 	}
 }
 

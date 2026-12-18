@@ -515,7 +515,7 @@ func (s *AdminServer) handlePutRevealPolicy(w http.ResponseWriter, r *http.Reque
 		writeAuthError(w, http.StatusBadRequest, "invalid_request", "require_reauth_for_reveal is required.")
 		return
 	}
-	if !s.verifyReauthRequest(w, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
+	if !s.verifyReauthRequest(w, r, input.Password, http.StatusForbidden, "invalid_credentials", "Admin password is incorrect.") {
 		return
 	}
 	next := *input.RequireReauthForReveal

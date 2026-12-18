@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -16,7 +17,6 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -148,23 +148,15 @@ type hubSettingsView struct {
 	Providers              []providerSettingsSummary `json:"providers"`
 }
 
-func (s *AdminServer) writeReauthRateLimited(w http.ResponseWriter) {
-	_, retryAfter := s.auth.ReauthRateLimitStatus()
-	if retryAfter <= 0 {
-		retryAfter = int(reauthWindow / time.Second)
+func (s *AdminServer) verifyReauthRequest(w http.ResponseWriter, r *http.Request, password string, failStatus int, failCode, failMessage string) bool {
+	ctx := context.Background()
+	if r != nil {
+		ctx = r.Context()
 	}
-	w.Header().Set("Retry-After", strconv.Itoa(retryAfter))
-	writeAuthError(w, http.StatusTooManyRequests, "rate_limited", "Too many failed admin password attempts.")
-}
-
-func (s *AdminServer) verifyReauthRequest(w http.ResponseWriter, password string, failStatus int, failCode, failMessage string) bool {
-	ok, limited := s.auth.VerifyAdminPasswordChecked(password)
-	if limited {
-		s.writeReauthRateLimited(w)
-		return false
-	}
-	if !ok {
-		writeAuthError(w, failStatus, failCode, failMessage)
+	if !s.auth.VerifyAdminPasswordContext(ctx, password) {
+		if ctx.Err() == nil {
+			writeAuthError(w, failStatus, failCode, failMessage)
+		}
 		return false
 	}
 	return true
@@ -599,7 +591,7 @@ func (s *AdminServer) handleAccount(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusBadRequest, "weak_password", "New password must contain at least 10 characters.")
 		return
 	}
-	if !s.verifyReauthRequest(w, input.CurrentPassword, http.StatusUnauthorized, "invalid_credentials", "Current password is incorrect.") {
+	if !s.verifyReauthRequest(w, r, input.CurrentPassword, http.StatusUnauthorized, "invalid_credentials", "Current password is incorrect.") {
 		return
 	}
 

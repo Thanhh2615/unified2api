@@ -1,6 +1,7 @@
 package hub
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -23,12 +24,10 @@ import (
 const AdminCookieName = "unified2api_session"
 
 const (
-	loginWindow       = 5 * time.Minute
-	maxLoginTries     = 5
-	maxLoginPeers     = 4096
-	maxAdminSessions  = 2048
-	reauthWindow      = 5 * time.Minute
-	maxReauthFailures = 5
+	loginWindow      = 5 * time.Minute
+	maxLoginTries    = 5
+	maxLoginPeers    = 4096
+	maxAdminSessions = 2048
 )
 
 type SessionInfo struct {
@@ -39,24 +38,24 @@ type SessionInfo struct {
 }
 
 type AuthManager struct {
-	store          *ConfigStore
-	logger         *slog.Logger
-	mu             sync.Mutex
-	sessions       map[[sha256.Size]byte]SessionInfo
-	attempts       map[string][]time.Time
-	reauthFailures []time.Time
-	reauthInFlight int
-	nextPrune      time.Time
-	generation     uint64
-	argonSlots     chan struct{}
+	store       *ConfigStore
+	logger      *slog.Logger
+	mu          sync.Mutex
+	sessions    map[[sha256.Size]byte]SessionInfo
+	attempts    map[string][]time.Time
+	nextPrune   time.Time
+	generation  uint64
+	argonSlots  chan struct{}
+	verifySlots chan struct{}
 }
 
 func NewAuthManager(store *ConfigStore, logger *slog.Logger) *AuthManager {
 	return &AuthManager{
 		store: store, logger: logger,
-		sessions:   make(map[[sha256.Size]byte]SessionInfo),
-		attempts:   make(map[string][]time.Time),
-		argonSlots: make(chan struct{}, 4),
+		sessions:    make(map[[sha256.Size]byte]SessionInfo),
+		attempts:    make(map[string][]time.Time),
+		argonSlots:  make(chan struct{}, 4),
+		verifySlots: make(chan struct{}, 4),
 	}
 }
 
@@ -239,99 +238,32 @@ func (a *AuthManager) RequireCSRF(next http.Handler) http.Handler {
 	})
 }
 
-func (a *AuthManager) pruneReauthFailuresLocked(now time.Time) []time.Time {
-	cutoff := now.Add(-reauthWindow)
-	failures := a.reauthFailures
-	for len(failures) > 0 && !failures[0].After(cutoff) {
-		failures = failures[1:]
-	}
-	if len(failures) == 0 {
-		a.reauthFailures = nil
-		return nil
-	}
-	a.reauthFailures = failures
-	return failures
-}
-
-// ReauthRateLimitStatus reports whether admin re-authentication is currently
-// locked out across all reveal/export/account routes and the retry delay in seconds.
-func (a *AuthManager) ReauthRateLimitStatus() (bool, int) {
-	if a == nil {
-		return false, 0
-	}
-	now := time.Now()
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	failures := a.pruneReauthFailuresLocked(now)
-	if len(failures)+a.reauthInFlight < maxReauthFailures {
-		return false, 0
-	}
-	if len(failures) == 0 {
-		return true, int(reauthWindow / time.Second)
-	}
-	remaining := failures[0].Add(reauthWindow).Sub(now)
-	if remaining < time.Second {
-		remaining = time.Second
-	}
-	secs := int((remaining + time.Second - 1) / time.Second)
-	return true, secs
-}
-
-// VerifyAdminPasswordChecked enforces a shared sliding-window failure budget
-// before executing expensive Argon2id verification.
-func (a *AuthManager) VerifyAdminPasswordChecked(password string) (bool, bool) {
+func (a *AuthManager) VerifyAdminPasswordContext(ctx context.Context, password string) bool {
 	if a == nil || a.store == nil {
-		return false, false
+		return false
 	}
-	now := time.Now()
-	a.mu.Lock()
-	failures := a.pruneReauthFailuresLocked(now)
-	if len(failures)+a.reauthInFlight >= maxReauthFailures {
-		a.mu.Unlock()
-		return false, true
+	if ctx == nil {
+		ctx = context.Background()
 	}
-	a.reauthInFlight++
-	a.mu.Unlock()
-
-	accounted := false
-	defer func() {
-		if !accounted {
-			a.mu.Lock()
-			a.reauthInFlight--
-			a.mu.Unlock()
-		}
-	}()
-
-	a.argonSlots <- struct{}{}
-	defer func() { <-a.argonSlots }()
+	select {
+	case a.verifySlots <- struct{}{}:
+	case <-ctx.Done():
+		return false
+	}
+	defer func() { <-a.verifySlots }()
+	if ctx.Err() != nil {
+		return false
+	}
 	cfg := a.store.authConfig()
-	ok := false
-	if security.VerifyPassword(cfg.PasswordHash, password) {
-		latest := a.store.authConfig()
-		ok = cfg.Username == latest.Username && cfg.PasswordHash == latest.PasswordHash
+	if !security.VerifyPassword(cfg.PasswordHash, password) {
+		return false
 	}
-
-	now = time.Now()
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	a.reauthInFlight--
-	accounted = true
-	if ok {
-		a.reauthFailures = nil
-		return true, false
-	}
-	failures = a.pruneReauthFailuresLocked(now)
-	failures = append(failures, now)
-	if len(failures) > maxReauthFailures {
-		failures = failures[len(failures)-maxReauthFailures:]
-	}
-	a.reauthFailures = failures
-	return false, false
+	latest := a.store.authConfig()
+	return cfg.Username == latest.Username && cfg.PasswordHash == latest.PasswordHash
 }
 
 func (a *AuthManager) VerifyAdminPassword(password string) bool {
-	ok, _ := a.VerifyAdminPasswordChecked(password)
-	return ok
+	return a.VerifyAdminPasswordContext(context.Background(), password)
 }
 
 func (a *AuthManager) InvalidateAll() {

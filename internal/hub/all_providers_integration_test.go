@@ -879,39 +879,23 @@ func TestAll9Providers_RevealPolicyAndSecurityEndToEnd(t *testing.T) {
 		t.Fatalf("Gemini proxy credentials not scrubbed properly: %s", gemProxies.Body.String())
 	}
 
-	// 6. Toggle false -> true with valid password (also resets the 2 wrong-password failures above).
+	// 6. Toggle false -> true with valid password.
 	onRec := do(http.MethodPut, "/api/hub/auth/reveal-policy", `{"password":"`+adminPass+`","require_reauth_for_reveal":true}`)
 	if onRec.Code != http.StatusOK {
 		t.Fatalf("toggle false->true failed: %d %s", onRec.Code, onRec.Body.String())
 	}
 
-	// 7. Enforcement restored across ALL 8 providers + Hub key & pool proxy (empty body rejected, never 200).
+	// 7. Enforcement restored across ALL 8 providers + Hub key & pool proxy (empty body rejected with 400/403, never 200 or 429).
 	for _, rt := range revealTargets {
-		// Use a fresh AuthManager? No: empty password on Hub/Claude/ChatGPT returns 400 (0 failures),
-		// while providers returning 403 on empty password could hit the 5-failure lockout (429) —
-		// in every case the route MUST reject (400, 403, or 429) and NEVER return 200 or leak secret!
 		rec := do(http.MethodPost, rt.path, rt.emptyBody)
-		if rec.Code == http.StatusOK || strings.Contains(rec.Body.String(), rt.secretSubstr) {
-			t.Fatalf("%s leaked secret after policy restored to true: code=%d body=%s", rt.name, rec.Code, rec.Body.String())
+		if (rec.Code != http.StatusBadRequest && rec.Code != http.StatusForbidden) || strings.Contains(rec.Body.String(), rt.secretSubstr) {
+			t.Fatalf("%s unexpected response after policy restored to true: code=%d body=%s", rt.name, rec.Code, rec.Body.String())
 		}
 	}
 
-	// 8. Concurrent 20-goroutine burst against PUT /api/hub/auth/reveal-policy (H-1) on a clean AuthManager
-	//    proving strictly at most 5 Argon2id verifications execute and the remaining 15 get 429 rate_limited!
-	burstAuth := hub.NewAuthManager(store, nil)
-	burstSrv, err := hub.NewAdminServer(hub.AdminServerOptions{
-		Store:    store,
-		Registry: reg,
-		Auth:     burstAuth,
-		Keys:     hub.NewKeyStore(store),
-	})
-	if err != nil {
-		t.Fatalf("NewAdminServer(burst): %v", err)
-	}
-	bh := burstSrv.Handler()
-	bCookie, bCSRF, _ := loginRevealTestAdmin(t, bh, adminPass)
-
-	const burstN = 20
+	// 8. Concurrent wrong-password burst against PUT /api/hub/auth/reveal-policy
+	//    MUST reject all requests with 403 (zero 429 lockout) and still allow a subsequent valid password.
+	const burstN = 8
 	gate := make(chan struct{})
 	var (
 		wg       sync.WaitGroup
@@ -924,21 +908,12 @@ func TestAll9Providers_RevealPolicyAndSecurityEndToEnd(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			<-gate
-			req := httptest.NewRequest(http.MethodPut, "/api/hub/auth/reveal-policy", strings.NewReader(`{"password":"wrong-burst","require_reauth_for_reveal":false}`))
-			req.AddCookie(bCookie)
-			req.Header.Set("X-CSRF-Token", bCSRF)
-			req.Header.Set("Content-Type", "application/json")
-			rec := httptest.NewRecorder()
-			bh.ServeHTTP(rec, req)
+			rec := do(http.MethodPut, "/api/hub/auth/reveal-policy", `{"password":"wrong-burst","require_reauth_for_reveal":false}`)
 			switch rec.Code {
 			case http.StatusForbidden:
 				cnt403.Add(1)
 			case http.StatusTooManyRequests:
-				if strings.Contains(rec.Body.String(), "rate_limited") && rec.Header().Get("Retry-After") != "" {
-					cnt429.Add(1)
-				} else {
-					cntOther.Add(1)
-				}
+				cnt429.Add(1)
 			default:
 				cntOther.Add(1)
 			}
@@ -947,7 +922,10 @@ func TestAll9Providers_RevealPolicyAndSecurityEndToEnd(t *testing.T) {
 	close(gate)
 	wg.Wait()
 
-	if cntOther.Load() != 0 || cnt403.Load() != 5 || cnt429.Load() != burstN-5 {
-		t.Fatalf("20-goroutine burst failed H-1 cap: 403=%d 429=%d other=%d (want 5, 15, 0)", cnt403.Load(), cnt429.Load(), cntOther.Load())
+	if cntOther.Load() != 0 || cnt429.Load() != 0 || cnt403.Load() != burstN {
+		t.Fatalf("%d-goroutine burst unexpected statuses: 403=%d 429=%d other=%d (want %d, 0, 0)", burstN, cnt403.Load(), cnt429.Load(), cntOther.Load(), burstN)
+	}
+	if okRec := do(http.MethodPut, "/api/hub/auth/reveal-policy", `{"password":"`+adminPass+`","require_reauth_for_reveal":false}`); okRec.Code != http.StatusOK {
+		t.Fatalf("valid password after %d-goroutine burst = %d body=%s, want 200", burstN, okRec.Code, okRec.Body.String())
 	}
 }

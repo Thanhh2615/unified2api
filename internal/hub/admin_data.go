@@ -31,7 +31,7 @@ func (s *AdminServer) handleDataExport(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Current admin password is required to export data.")
 		return
 	}
-	if !s.verifyReauthRequest(w, input.Password, http.StatusUnauthorized, "invalid_credentials", "Current password is incorrect.") {
+	if !s.verifyReauthRequest(w, r, input.Password, http.StatusUnauthorized, "invalid_credentials", "Current password is incorrect.") {
 		return
 	}
 
@@ -90,7 +90,7 @@ func (s *AdminServer) handleDataImport(w http.ResponseWriter, r *http.Request) {
 		writeAuthError(w, http.StatusBadRequest, "invalid_request", "Current admin password is required to import data.")
 		return
 	}
-	if !s.verifyReauthRequest(w, password, http.StatusUnauthorized, "invalid_credentials", "Current password is incorrect.") {
+	if !s.verifyReauthRequest(w, r, password, http.StatusUnauthorized, "invalid_credentials", "Current password is incorrect.") {
 		return
 	}
 
