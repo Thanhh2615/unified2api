@@ -2,6 +2,28 @@
 
 All notable changes to `unified2api` are documented in this file.
 
+## v1.1.4 · 2026-12-18
+
+### Added
+
+- **CodeBuddy Quick Appeal Shortcut & Resilience Hardening (`d5b7c51`):**
+  - Added `POST /accounts/{id}/appeal` supporting multipart `/v2/feedback` submission (with `/portal/feedback` fallback), best-effort Tencent Cloud SSO jump URL generation, and localized support email / portal fallbacks (`internal/providers/codebuddy/app/appeal.go`).
+  - Added shared `CodeBuddyAppealModal` and `restricted` status UI across both CodeBuddy Accounts and unified Pools Account views (`web/src/providers/codebuddy/`, `web/src/providers/_shared/freekit/`), with safe URL scheme sanitization and dynamic `mailto:` drafts.
+  - Added bounded TTL sticky session routing across chat and responses endpoints (`ExtractClientSessionKey`, `PickCandidatesForSession`, `BindSession`) plus inter-account batch jitter for quota refresh and scheduled/manual check-in flows.
+
+### Fixed
+
+- **CodeBuddy `403/11140` Quarantine & `429/6004` Backoff (`d5b7c51`):**
+  - Detects and quarantines HTTP `403/11140` restricted accounts with automatic failover while preserving restriction status across catalog probes and non-401 probe errors.
+  - Honors upstream `resetAt` timestamps on `429/6004` rate limits instead of retrying on a fixed 60-second schedule.
+
+### Changed
+
+- **Admin Re-Auth Lockout Removal (`d856400`):**
+  - Removed the shared 5-failure/5-minute `429` lockout across Hub and provider password re-verification endpoints while preserving Argon2id verification and `400`/`401`/`403` validation errors.
+  - Added `VerifyAdminPasswordContext` with a dedicated `verifySlots` semaphore so concurrent re-auth requests honor cancellation and cannot starve login.
+  - Updated hub and integration tests to assert no `429` lockout after repeated or concurrent wrong admin password attempts.
+
 ## v1.1.3 · 2026-12-17
 
 ### Added
