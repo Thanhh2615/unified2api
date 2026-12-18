@@ -17,8 +17,9 @@ import (
 )
 
 const (
-	defaultCatalogInterval = 15 * time.Minute
-	defaultCheckinInterval = 30 * time.Minute
+	defaultCatalogInterval   = 15 * time.Minute
+	defaultCheckinInterval   = 30 * time.Minute
+	defaultBatchAccountDelay = 1500 * time.Millisecond
 )
 
 // RuntimeOptions configures one isolated CodeBuddy provider runtime.
@@ -42,9 +43,10 @@ type Runtime struct {
 	logMu            sync.RWMutex
 	slog             *slog.Logger
 	startedAt        time.Time
-	catalogInterval  time.Duration
-	retryBaseDelay   time.Duration
-	maxRetries       int
+	catalogInterval   time.Duration
+	retryBaseDelay    time.Duration
+	maxRetries        int
+	batchAccountDelay time.Duration
 
 	customHTTPClient *http.Client
 
@@ -93,6 +95,12 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		catInterval = defaultCatalogInterval
 	}
 
+	batchDelay := defaultBatchAccountDelay
+	if opts.HTTPClient != nil {
+		// Custom test clients bypass artificial pacing unless explicitly configured.
+		batchDelay = 0
+	}
+
 	rt := &Runtime{
 		dataDir:              strings.TrimSpace(opts.DataDir),
 		onSave:               opts.OnSave,
@@ -103,6 +111,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		catalogInterval:      catInterval,
 		retryBaseDelay:       250 * time.Millisecond,
 		maxRetries:           2,
+		batchAccountDelay:    batchDelay,
 		customHTTPClient:     opts.HTTPClient,
 		cfg:                  cfg,
 		ring:                 NewLogRing(),
@@ -530,9 +539,17 @@ func (rt *Runtime) backgroundLoop() {
 	}
 }
 
+func (rt *Runtime) waitBatchJitter(ctx context.Context) bool {
+	if rt == nil || rt.batchAccountDelay <= 0 {
+		return ctx == nil || ctx.Err() == nil
+	}
+	return waitWithContext(ctx, jitteredDuration(rt.batchAccountDelay))
+}
+
 func (rt *Runtime) runScheduledCheckin(today string) {
 	accounts := rt.pool.SnapshotAccounts()
 	changed := false
+	processed := 0
 	for _, acct := range accounts {
 		if !acct.Enabled || acct.AuthKind != AuthKindOAuth {
 			continue
@@ -540,6 +557,10 @@ func (rt *Runtime) runScheduledCheckin(today string) {
 		if acct.Checkin != nil && acct.Checkin.Date == today && (acct.Checkin.State == "success" || acct.Checkin.State == "already") {
 			continue
 		}
+		if processed > 0 && !rt.waitBatchJitter(rt.ctx) {
+			break
+		}
+		processed++
 		ctx, cancel := context.WithTimeout(rt.ctx, 15*time.Second)
 		rec := rt.quotas.PerformCheckin(ctx, acct)
 		cancel()
@@ -744,8 +765,10 @@ func (rt *Runtime) TestAccount(ctx context.Context, id string) (map[string]any, 
 				rt.invalidMu.Unlock()
 			}
 		}
-		rt.pool.RecordFailure(acct.ID, statusCode, msg, 0)
-		_ = rt.PersistConfig()
+		if !IsAccountRestrictedError(0, acct.LastError) || statusCode == http.StatusUnauthorized {
+			rt.pool.RecordFailure(acct.ID, statusCode, msg, 0)
+			_ = rt.PersistConfig()
+		}
 		if statusCode == http.StatusTooManyRequests {
 			rt.logWarnf("[CodeBuddy] Account probe rate-limited | Account = %s | Latency = %dms | Error = %s", codeBuddyAccountLabel(acct), latency, msg)
 		} else {
@@ -762,6 +785,20 @@ func (rt *Runtime) TestAccount(ctx context.Context, id string) (map[string]any, 
 	rt.setInvalidByTest(acct.ID, false)
 	if len(models) > 0 {
 		rt.catalog.ApplyDiscoveredForRegion(acct.Region, models)
+	}
+	if IsAccountRestrictedError(0, acct.LastError) {
+		msg := "catalog reachable, but chat access is still restricted by upstream (code 11140); submit an appeal or re-enable after resolution"
+		rt.logWarnf("[CodeBuddy] Account probe reached catalog while 11140 restriction remains active | Account = %s | Models = %d | Latency = %dms",
+			codeBuddyAccountLabel(acct), len(models), latency)
+		return map[string]any{
+			"id":         acct.ID,
+			"name":       acct.Name,
+			"ok":         false,
+			"restricted": true,
+			"latency_ms": latency,
+			"models":     len(models),
+			"error":      msg,
+		}, nil
 	}
 	rt.pool.Update(acct.ID, func(a *Account) {
 		a.LastError = ""

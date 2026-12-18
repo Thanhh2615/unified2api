@@ -16,7 +16,16 @@ import (
 
 var errDuplicateAccount = errors.New("account credential already exists")
 
-const maxLogRingEntries = 200
+const (
+	maxLogRingEntries  = 200
+	maxStickySessions  = 512
+	stickySessionTTL   = 30 * time.Minute
+)
+
+type stickyBinding struct {
+	accountID string
+	expiresAt time.Time
+}
 
 // LogRing stores bounded recent diagnostic logs for the admin console.
 type LogRing struct {
@@ -69,14 +78,15 @@ func (r *LogRing) Snapshot() []LogEntry {
 	return out
 }
 
-// AccountPool manages CodeBuddy credentials with round-robin selection,
-// region matching, scope filtering, cooldown tracking, and secret extraction.
+// AccountPool manages CodeBuddy credentials with sticky conversation affinity,
+// round-robin selection, region matching, scope filtering, cooldown tracking, and secret extraction.
 type AccountPool struct {
-	mu       sync.RWMutex
-	accounts []*Account
-	byID     map[string]*Account
-	cursor   uint64
-	ring     *LogRing
+	mu            sync.RWMutex
+	accounts      []*Account
+	byID          map[string]*Account
+	cursor        uint64
+	ring          *LogRing
+	sessionSticky map[string]stickyBinding
 }
 
 // SetLogRing wires the runtime log ring so pool cooldowns and failures emit structured logs.
@@ -91,8 +101,9 @@ func (p *AccountPool) SetLogRing(ring *LogRing) {
 
 func NewAccountPool(initial []Account) *AccountPool {
 	p := &AccountPool{
-		accounts: make([]*Account, 0, len(initial)),
-		byID:     make(map[string]*Account, len(initial)),
+		accounts:      make([]*Account, 0, len(initial)),
+		byID:          make(map[string]*Account, len(initial)),
+		sessionSticky: make(map[string]stickyBinding),
 	}
 	for _, a := range initial {
 		cp := normalizeAccount(a)
@@ -169,6 +180,9 @@ func MaskSecret(secret string) string {
 func accountStatus(a *Account, now time.Time) string {
 	if !a.Enabled {
 		return "disabled"
+	}
+	if IsAccountRestrictedError(0, a.LastError) {
+		return "restricted"
 	}
 	if a.CooldownUntil != nil && a.CooldownUntil.After(now) {
 		return "cooldown"
@@ -275,6 +289,8 @@ func (p *AccountPool) DetailedStats() PoolStats {
 			s.Active++
 		case "cooldown":
 			s.RateLimited++
+		case "restricted":
+			s.Restricted++
 		case "auth_error":
 			s.AuthError++
 		}
@@ -501,6 +517,12 @@ func matchCodeBuddyPlanList(a Account, plans []string) bool {
 // PickCandidates returns ordered eligible accounts for a request, filtering by
 // region preference (if specified), scope, enabled state, and cooldown.
 func (p *AccountPool) PickCandidates(preferredRegion string, scope AccountScope) []Account {
+	return p.PickCandidatesForSession(preferredRegion, scope, "")
+}
+
+// PickCandidatesForSession behaves like PickCandidates while keeping multi-turn
+// conversations sticky to the previously used healthy account when sessionKey is set.
+func (p *AccountPool) PickCandidatesForSession(preferredRegion string, scope AccountScope, sessionKey string) []Account {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	n := len(p.accounts)
@@ -508,9 +530,29 @@ func (p *AccountPool) PickCandidates(preferredRegion string, scope AccountScope)
 		return nil
 	}
 	now := time.Now().UTC()
-	start := int(p.cursor % uint64(n))
-	p.cursor++
 
+	stickyKey := strings.TrimSpace(sessionKey)
+	stickyID := ""
+	if stickyKey != "" && len(p.sessionSticky) > 0 {
+		if b, ok := p.sessionSticky[stickyKey]; ok {
+			if b.expiresAt.After(now) {
+				if acct, exists := p.byID[b.accountID]; exists && acct.Enabled && MatchScope(*acct, scope) &&
+					(acct.CooldownUntil == nil || !acct.CooldownUntil.After(now)) &&
+					(preferredRegion == "" || acct.Region == preferredRegion) {
+					stickyID = b.accountID
+				}
+			} else {
+				delete(p.sessionSticky, stickyKey)
+			}
+		}
+	}
+
+	start := int(p.cursor % uint64(n))
+	if stickyID == "" {
+		p.cursor++
+	}
+
+	var stickyAcct []Account
 	var preferred, fallback []Account
 	for offset := 0; offset < n; offset++ {
 		a := p.accounts[(start+offset)%n]
@@ -523,16 +565,76 @@ func (p *AccountPool) PickCandidates(preferredRegion string, scope AccountScope)
 		if a.CooldownUntil != nil && a.CooldownUntil.After(now) {
 			continue
 		}
+		if stickyID != "" && a.ID == stickyID {
+			stickyAcct = append(stickyAcct, *a)
+			continue
+		}
 		if preferredRegion == "" || a.Region == preferredRegion {
 			preferred = append(preferred, *a)
 		} else {
 			fallback = append(fallback, *a)
 		}
 	}
+	out := make([]Account, 0, len(stickyAcct)+len(preferred)+len(fallback))
+	out = append(out, stickyAcct...)
 	if len(preferred) > 0 {
-		return append(preferred, fallback...)
+		out = append(out, preferred...)
+		out = append(out, fallback...)
+		return out
 	}
-	return fallback
+	out = append(out, fallback...)
+	return out
+}
+
+// BindSession pins an inbound conversation/session key to an account ID with bounded TTL.
+func (p *AccountPool) BindSession(sessionKey, accountID string) {
+	key := strings.TrimSpace(sessionKey)
+	id := strings.TrimSpace(accountID)
+	if key == "" || id == "" {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.sessionSticky == nil {
+		p.sessionSticky = make(map[string]stickyBinding)
+	}
+	now := time.Now().UTC()
+	if len(p.sessionSticky) >= maxStickySessions {
+		for k, b := range p.sessionSticky {
+			if !b.expiresAt.After(now) {
+				delete(p.sessionSticky, k)
+			}
+		}
+		if len(p.sessionSticky) >= maxStickySessions {
+			// Evict oldest entry to stay strictly bounded.
+			var oldestKey string
+			var oldestExp time.Time
+			for k, b := range p.sessionSticky {
+				if oldestKey == "" || b.expiresAt.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = b.expiresAt
+				}
+			}
+			if oldestKey != "" {
+				delete(p.sessionSticky, oldestKey)
+			}
+		}
+	}
+	p.sessionSticky[key] = stickyBinding{
+		accountID: id,
+		expiresAt: now.Add(stickySessionTTL),
+	}
+}
+
+func (p *AccountPool) clearStickyForAccountLocked(accountID string) {
+	if len(p.sessionSticky) == 0 || accountID == "" {
+		return
+	}
+	for k, b := range p.sessionSticky {
+		if b.accountID == accountID {
+			delete(p.sessionSticky, k)
+		}
+	}
 }
 
 // ShortestCooldownRemaining returns the shortest remaining cooldown among enabled
@@ -595,13 +697,16 @@ func (p *AccountPool) RecordFailure(id string, statusCode int, errMsg string, re
 		p.mu.Unlock()
 		return
 	}
+	restricted := IsAccountRestrictedError(statusCode, errMsg)
 	a.FailCount++
 	a.LastError = truncateStr(errMsg, 300)
 	var dur time.Duration
-	if statusCode == http.StatusTooManyRequests || statusCode >= 500 || statusCode == http.StatusUnauthorized {
+	if restricted || statusCode == http.StatusTooManyRequests || statusCode >= 500 || statusCode == http.StatusUnauthorized {
 		dur = retryAfter
 		if dur <= 0 {
 			switch {
+			case restricted:
+				dur = restrictedAccountCooldown
 			case statusCode == http.StatusTooManyRequests:
 				dur = 60 * time.Second
 			case statusCode == http.StatusUnauthorized:
@@ -612,6 +717,7 @@ func (p *AccountPool) RecordFailure(id string, statusCode int, errMsg string, re
 		}
 		until := time.Now().UTC().Add(dur)
 		a.CooldownUntil = &until
+		p.clearStickyForAccountLocked(id)
 	}
 	a.UpdatedAt = time.Now().UTC()
 	ring := p.ring

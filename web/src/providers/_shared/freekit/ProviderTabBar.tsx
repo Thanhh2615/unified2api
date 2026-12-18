@@ -49,6 +49,7 @@ export function freekitStatusTone(status: string | undefined): BadgeTone {
     case "warn":
       return "warn";
     case "auth_error":
+    case "restricted":
     case "circuit_open":
     case "invalid":
     case "error":
@@ -87,6 +88,8 @@ export function getFreeKitStatusKey(status: string | undefined): string {
       return "freekit.status.error";
     case "auth_error":
       return "freekit.status.auth_error";
+    case "restricted":
+      return "freekit.status.restricted";
     case "circuit_open":
       return "freekit.status.circuit_open";
     case "disabled":

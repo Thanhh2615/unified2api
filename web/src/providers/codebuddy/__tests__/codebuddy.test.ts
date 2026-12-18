@@ -1,12 +1,15 @@
 import { describe, expect, it } from "vitest";
 import { codebuddyModule } from "../index";
 import {
+  buildCodeBuddyAppealDraft,
   classifyCodeBuddySecret,
+  extractCodeBuddyRequestId,
   filterCodeBuddyAccounts,
   filterCodeBuddyLogs,
   filterCodeBuddyModels,
   formatCodeBuddyRegionLabel,
   formatCodeBuddyProxyOption,
+  isCodeBuddyRestrictedAccount,
   resolveCodeBuddyStatusTone,
   summarizeCodeBuddyQuota,
 } from "../helpers";
@@ -158,5 +161,40 @@ describe("CodeBuddy UI module & helpers", () => {
     expect(classifyCodeBuddySecret("eyJhbGciOiJIUzI1NiJ9.payload.sig")).toBe("oauth");
     expect(classifyCodeBuddySecret("cb_legacy_key")).toBe("oauth");
     expect(classifyCodeBuddySecret("sk-proj-123")).toBe("oauth");
+  });
+
+  it("identifies 11140 restricted accounts, extracts requestId, and formats appeal draft", () => {
+    const baseAccount = SAMPLE_ACCOUNTS[0];
+    if (!baseAccount) throw new Error("missing sample account");
+    const restrictedAcc: CodeBuddyAccount = {
+      ...baseAccount,
+      id: "cb-restricted",
+      name: "newnew261500@gmail.com",
+      email: "newnew261500@gmail.com",
+      user_id: "uid-11140",
+      status: "restricted",
+      last_error:
+        '{"code":11140,"msg":"request illegal","requestId":"177c2afb2553937ea0c40c0647883866","displayMsg":{"en":"Your account has been restricted due to unusual activity"}}',
+    };
+
+    expect(resolveCodeBuddyStatusTone("restricted", true)).toBe("bad");
+    expect(isCodeBuddyRestrictedAccount(restrictedAcc)).toBe(true);
+    expect(isCodeBuddyRestrictedAccount(baseAccount)).toBe(false);
+    expect(extractCodeBuddyRequestId(restrictedAcc.last_error)).toBe("177c2afb2553937ea0c40c0647883866");
+    expect(extractCodeBuddyRequestId("plain error")).toBe("");
+
+    expect(
+      filterCodeBuddyAccounts([baseAccount, restrictedAcc], {
+        search: "",
+        statusFilter: "disabled",
+        regionFilter: "all",
+      }).map((a) => a.id),
+    ).toEqual(["cb-restricted"]);
+
+    const draft = buildCodeBuddyAppealDraft(restrictedAcc);
+    expect(draft).toContain("newnew261500@gmail.com");
+    expect(draft).toContain("uid-11140");
+    expect(draft).toContain("177c2afb2553937ea0c40c0647883866");
+    expect(draft).toContain("11140");
   });
 });

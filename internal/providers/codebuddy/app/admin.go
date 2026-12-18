@@ -40,6 +40,7 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 	mux.HandleFunc("POST /accounts/{id}/refresh", rt.handleAdminAccountRefresh(cb))
 	mux.HandleFunc("POST /accounts/{id}/quota", rt.handleAdminAccountQuota)
 	mux.HandleFunc("POST /accounts/{id}/checkin", rt.handleAdminAccountCheckin)
+	mux.HandleFunc("POST /accounts/{id}/appeal", rt.handleAdminAccountAppeal)
 	mux.HandleFunc("POST /accounts/{id}/reveal", rt.handleAdminAccountReveal(cb))
 	mux.HandleFunc("POST /quotas/refresh", rt.handleAdminQuotasRefreshAll)
 	mux.HandleFunc("POST /checkin/all", rt.handleAdminCheckinAll)
@@ -484,6 +485,37 @@ func (rt *Runtime) handleAdminAccountCheckin(w http.ResponseWriter, r *http.Requ
 	writeAdminJSON(w, http.StatusOK, toAccountView(&updated, time.Now().UTC()))
 }
 
+func (rt *Runtime) handleAdminAccountAppeal(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Content string `json:"content"`
+		Mode    string `json:"mode"`
+	}
+	if r.Body != nil {
+		raw, err := io.ReadAll(io.LimitReader(r.Body, 1<<20))
+		if err != nil {
+			writeAdminError(w, http.StatusBadRequest, "read request body: "+err.Error())
+			return
+		}
+		if len(strings.TrimSpace(string(raw))) > 0 {
+			if err := json.Unmarshal(raw, &body); err != nil {
+				writeAdminError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+				return
+			}
+		}
+	}
+	linkOnly := strings.EqualFold(strings.TrimSpace(body.Mode), "link_only")
+	res, err := rt.SubmitQuickAppeal(r.Context(), r.PathValue("id"), body.Content, linkOnly)
+	if err != nil {
+		status := http.StatusInternalServerError
+		if errors.Is(err, errAccountNotFound) {
+			status = http.StatusNotFound
+		}
+		writeAdminError(w, status, err.Error())
+		return
+	}
+	writeAdminJSON(w, http.StatusOK, res)
+}
+
 func (rt *Runtime) handleAdminAccountReveal(cb AdminCallbacks) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -517,10 +549,15 @@ func (rt *Runtime) handleAdminAccountReveal(cb AdminCallbacks) http.HandlerFunc 
 
 func (rt *Runtime) handleAdminQuotasRefreshAll(w http.ResponseWriter, r *http.Request) {
 	accounts := rt.pool.SnapshotAccounts()
+	processed := 0
 	for _, acct := range accounts {
 		if !acct.Enabled {
 			continue
 		}
+		if processed > 0 && !rt.waitBatchJitter(r.Context()) {
+			break
+		}
+		processed++
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		snap := rt.quotas.FetchQuota(ctx, acct)
 		cancel()
@@ -535,10 +572,15 @@ func (rt *Runtime) handleAdminQuotasRefreshAll(w http.ResponseWriter, r *http.Re
 
 func (rt *Runtime) handleAdminCheckinAll(w http.ResponseWriter, r *http.Request) {
 	accounts := rt.pool.SnapshotAccounts()
+	processed := 0
 	for _, acct := range accounts {
 		if !acct.Enabled || acct.AuthKind != AuthKindOAuth {
 			continue
 		}
+		if processed > 0 && !rt.waitBatchJitter(r.Context()) {
+			break
+		}
+		processed++
 		ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
 		rec := rt.quotas.PerformCheckin(ctx, acct)
 		cancel()

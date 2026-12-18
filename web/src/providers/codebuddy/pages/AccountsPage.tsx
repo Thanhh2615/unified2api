@@ -6,6 +6,7 @@ import {
   Copy,
   Eye,
   KeyRound,
+  LifeBuoy,
   Plus,
   Power,
   RefreshCw,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import { codebuddyApi } from "../api";
 import { CodeBuddyAccountModals } from "../components/CodeBuddyAccountModals";
+import { CodeBuddyAppealModal } from "../components/CodeBuddyAppealModal";
 import type {
   CodeBuddyAccount,
   CodeBuddyRegion,
@@ -23,6 +25,7 @@ import {
   filterCodeBuddyAccounts,
   formatCodeBuddyProxyOption,
   formatCodeBuddyRegionLabel,
+  isCodeBuddyRestrictedAccount,
   resolveCodeBuddyStatusTone,
   summarizeCodeBuddyQuota,
   type CodeBuddyAccountStatusFilter,
@@ -76,6 +79,8 @@ export function CodeBuddyAccountsPage() {
   const [revealing, setRevealing] = useState(false);
   const [revealedSecret, setRevealedSecret] = useState<{ label: string; secret: string; kind: string } | null>(null);
   const [copiedSecret, setCopiedSecret] = useState(false);
+
+  const [appealTarget, setAppealTarget] = useState<CodeBuddyAccount | null>(null);
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -297,6 +302,10 @@ export function CodeBuddyAccountsPage() {
     }
     setCopiedSecret(true);
     window.setTimeout(() => setCopiedSecret(false), 1500);
+  };
+
+  const handleOpenAppeal = (acc: CodeBuddyAccount) => {
+    setAppealTarget(acc);
   };
 
   const handleCheckinAll = async () => {
@@ -793,15 +802,27 @@ export function CodeBuddyAccountsPage() {
                     </div>
 
                     {selectedAccount.last_error && (
-                      <div className="panel-tint-rose p-2.5 text-xs text-[var(--bad)]">
-                        <div className="font-semibold">{t("codebuddy.accounts.lastError")}</div>
-                        <div className="mt-0.5 font-mono text-[11px] break-all">{selectedAccount.last_error}</div>
+                      <div className="panel-tint-rose p-2.5 text-xs text-[var(--bad)] space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <div className="font-semibold">{t("codebuddy.accounts.lastError")}</div>
+                          {isCodeBuddyRestrictedAccount(selectedAccount) && (
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAppeal(selectedAccount)}
+                              className="inline-flex h-6 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--bad)]/40 bg-[var(--surface)] px-2 text-[11px] font-semibold text-[var(--bad)] hover:bg-[var(--bad)]/10 transition-colors"
+                            >
+                              <LifeBuoy className="h-3 w-3" strokeWidth={1.75} />
+                              <span>{t("codebuddy.accounts.actionAppeal")}</span>
+                            </button>
+                          )}
+                        </div>
+                        <div className="font-mono text-[11px] break-all">{selectedAccount.last_error}</div>
                       </div>
                     )}
                   </div>
 
-                  <div className="shrink-0 border-t border-[var(--border-1)] bg-[var(--surface-2)] px-4 py-2.5 flex items-center justify-between gap-2">
-                    <div className="flex items-center gap-1.5">
+                  <div className="shrink-0 border-t border-[var(--border-1)] bg-[var(--surface-2)] px-4 py-2.5 flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex flex-wrap items-center gap-1.5">
                       <button
                         type="button"
                         disabled={isBusy}
@@ -822,6 +843,19 @@ export function CodeBuddyAccountsPage() {
                           <span>{t("codebuddy.accounts.actionRefresh")}</span>
                         </button>
                       )}
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => handleOpenAppeal(selectedAccount)}
+                        className={`inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50 ${
+                          isCodeBuddyRestrictedAccount(selectedAccount)
+                            ? "btn-danger"
+                            : "btn-secondary"
+                        }`}
+                      >
+                        <LifeBuoy className="h-3.5 w-3.5" strokeWidth={1.5} />
+                        <span>{t("codebuddy.accounts.actionAppeal")}</span>
+                      </button>
                     </div>
 
                     <button
@@ -890,6 +924,11 @@ export function CodeBuddyAccountsPage() {
           </div>
         )}
       </Modal>
+
+      <CodeBuddyAppealModal
+        account={appealTarget}
+        onClose={() => setAppealTarget(null)}
+      />
 
       <ConfirmModal
         open={Boolean(deleteTarget)}

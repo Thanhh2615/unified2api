@@ -95,7 +95,7 @@ export function CodeBuddyMirrorPage({
     [accounts],
   );
   const usableAccountsCount = useMemo(
-    () => accounts.filter((a) => a.enabled && a.status !== "auth_error").length,
+    () => accounts.filter((a) => a.enabled && a.status !== "auth_error" && a.status !== "restricted").length,
     [accounts],
   );
 

@@ -198,6 +198,31 @@ var clientSessionHeaderNames = []string{
 	"Session-Id",
 }
 
+// ExtractClientSessionKey extracts a stable inbound session/conversation key from
+// client headers or request body fields for sticky account routing and conversation IDs.
+func ExtractClientSessionKey(clientHeaders http.Header, body map[string]any) string {
+	if clientHeaders != nil {
+		for _, name := range clientSessionHeaderNames {
+			if val := strings.TrimSpace(clientHeaders.Get(name)); val != "" {
+				return val
+			}
+		}
+	}
+	if body != nil {
+		for _, key := range []string{"conversation_id", "session_id", "prompt_cache_key"} {
+			if val, ok := body[key].(string); ok && strings.TrimSpace(val) != "" {
+				return strings.TrimSpace(val)
+			}
+		}
+		if meta, ok := body["metadata"].(map[string]any); ok {
+			if val, ok := meta["session_id"].(string); ok && strings.TrimSpace(val) != "" {
+				return strings.TrimSpace(val)
+			}
+		}
+	}
+	return ""
+}
+
 // ResolveConversationID derives a stable conversation ID from inbound client headers
 // or request body session fields, scoped to the selected account ID.
 func ResolveConversationID(clientHeaders http.Header, body map[string]any, accountID string) string {
@@ -205,23 +230,9 @@ func ResolveConversationID(clientHeaders http.Header, body map[string]any, accou
 		if cid := strings.TrimSpace(clientHeaders.Get("X-Conversation-ID")); cid != "" {
 			return cid
 		}
-		for _, name := range clientSessionHeaderNames[1:] {
-			if val := strings.TrimSpace(clientHeaders.Get(name)); val != "" {
-				return StableUUIDFrom(accountID + ":" + val)
-			}
-		}
 	}
-	if body != nil {
-		for _, key := range []string{"conversation_id", "session_id", "prompt_cache_key"} {
-			if val, ok := body[key].(string); ok && strings.TrimSpace(val) != "" {
-				return StableUUIDFrom(accountID + ":" + strings.TrimSpace(val))
-			}
-		}
-		if meta, ok := body["metadata"].(map[string]any); ok {
-			if val, ok := meta["session_id"].(string); ok && strings.TrimSpace(val) != "" {
-				return StableUUIDFrom(accountID + ":" + strings.TrimSpace(val))
-			}
-		}
+	if sessionKey := ExtractClientSessionKey(clientHeaders, body); sessionKey != "" {
+		return StableUUIDFrom(accountID + ":" + sessionKey)
 	}
 	return randomUUID()
 }

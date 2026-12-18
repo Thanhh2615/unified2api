@@ -2,6 +2,7 @@ import { apiRequest } from "../../lib/api";
 import type {
   CodeBuddyAccount,
   CodeBuddyAddAccountPayload,
+  CodeBuddyAppealResult,
   CodeBuddyImportResponse,
   CodeBuddyLogEntry,
   CodeBuddyModelsResponse,
@@ -90,6 +91,12 @@ export const codebuddyApi = {
     apiRequest<CodeBuddyAccount>(`${BASE}/accounts/${encodeURIComponent(id)}/checkin`, {
       method: "POST",
       body: "{}",
+    }),
+
+  appealAccount: (id: string, payload?: { content?: string; mode?: "submit" | "link_only" }) =>
+    apiRequest<CodeBuddyAppealResult>(`${BASE}/accounts/${encodeURIComponent(id)}/appeal`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {}),
     }),
 
   revealAccountSecret: (id: string, password: string) =>

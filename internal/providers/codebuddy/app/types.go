@@ -250,6 +250,7 @@ type PoolStats struct {
 	Enabled     int `json:"enabled"`
 	Active      int `json:"active"`
 	RateLimited int `json:"rate_limited"`
+	Restricted  int `json:"restricted"`
 	AuthError   int `json:"auth_error"`
 	IntlCount   int `json:"intl_count"`
 	CNCount     int `json:"cn_count"`

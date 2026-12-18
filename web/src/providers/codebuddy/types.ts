@@ -1,6 +1,6 @@
 export type CodeBuddyRegion = "intl" | "cn";
 export type CodeBuddyAuthKind = "oauth" | "api_key";
-export type CodeBuddyAccountStatus = "active" | "disabled" | "cooldown" | "auth_error";
+export type CodeBuddyAccountStatus = "active" | "disabled" | "cooldown" | "restricted" | "auth_error";
 
 export interface CodeBuddyQuotaSnapshot {
   status?: string;
@@ -54,6 +54,7 @@ export interface CodeBuddyPoolStats {
   enabled: number;
   active: number;
   rate_limited: number;
+  restricted?: number;
   intl_count: number;
   cn_count: number;
 }
@@ -177,4 +178,22 @@ export interface CodeBuddyLogEntry {
   time: string;
   level: string;
   message: string;
+}
+
+export interface CodeBuddyAppealResult {
+  ok: boolean;
+  account_id: string;
+  account_name: string;
+  submitted: boolean;
+  feedback_id?: string;
+  redirect_url?: string;
+  sso_appeal_url?: string;
+  support_url: string;
+  docs_url: string;
+  support_email: string;
+  mailto_url: string;
+  request_id?: string;
+  appeal_text: string;
+  endpoint_used?: string;
+  submit_error?: string;
 }

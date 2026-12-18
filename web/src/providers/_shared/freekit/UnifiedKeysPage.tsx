@@ -55,6 +55,7 @@ import { codebuddyApi } from "../../codebuddy/api";
 import type { CodeBuddyAccount, CodeBuddyRegion } from "../../codebuddy/types";
 import { summarizeCodeBuddyQuota } from "../../codebuddy/helpers";
 import { CodeBuddyAccountModals } from "../../codebuddy/components/CodeBuddyAccountModals";
+import { CodeBuddyAppealModal } from "../../codebuddy/components/CodeBuddyAppealModal";
 import { chatgptApi } from "../../chatgpt/api";
 import type { ChatGPTAccount } from "../../chatgpt/types";
 import { formatChatGPTPlanLabel } from "../../chatgpt/helpers";
@@ -322,6 +323,7 @@ export function UnifiedKeysPage({
   const [geminiAccounts, setGeminiAccounts] = useState<GeminiCookieAccount[]>([]);
   const [geminiProxies, setGeminiProxies] = useState<GeminiProxyItem[]>([]);
   const [codebuddyAccounts, setCodebuddyAccounts] = useState<CodeBuddyAccount[]>([]);
+  const [appealCodeBuddyTarget, setAppealCodeBuddyTarget] = useState<CodeBuddyAccount | null>(null);
   const [chatgptAccounts, setChatgptAccounts] = useState<ChatGPTAccount[]>([]);
   const [proxies, setProxies] = useState<SharedProxyProfile[]>([]);
   const [loading, setLoading] = useState(true);
@@ -2185,6 +2187,7 @@ export function UnifiedKeysPage({
               onRefreshCodeBuddy={handleRefreshCodeBuddy}
               onRefreshQuotaCodeBuddy={handleRefreshQuotaCodeBuddy}
               onCheckinCodeBuddy={handleCheckinCodeBuddy}
+              onAppealCodeBuddy={(acc) => setAppealCodeBuddyTarget(acc)}
               onSaveChatGPT={handleSaveChatGPT}
               onRefreshChatGPT={handleRefreshChatGPT}
               onOpenDetectCloudflare={() => setCfDetectOpen(true)}
@@ -2343,6 +2346,11 @@ export function UnifiedKeysPage({
         importOpen={cbImportOpen}
         onCloseImport={handleCloseCbImport}
         onChanged={handleReloadAfterModal}
+      />
+
+      <CodeBuddyAppealModal
+        account={appealCodeBuddyTarget}
+        onClose={() => setAppealCodeBuddyTarget(null)}
       />
 
       <ChatGPTAccountModals

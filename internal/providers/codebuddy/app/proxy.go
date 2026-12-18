@@ -229,7 +229,8 @@ func (rt *Runtime) executeUpstreamStream(
 		}
 	}
 
-	candidates := rt.pool.PickCandidates(preferredRegion, scope)
+	sessionKey := ExtractClientSessionKey(clientHeaders, rawBody)
+	candidates := rt.pool.PickCandidatesForSession(preferredRegion, scope, sessionKey)
 	if len(candidates) == 0 {
 		wait := rt.pool.ShortestCooldownRemaining(scope)
 		// If an account is only in a brief transient cooldown, wait for it once before returning 503.
@@ -237,7 +238,7 @@ func (rt *Runtime) executeUpstreamStream(
 			if !waitWithContext(ctx, wait) {
 				return nil, contextEndedStatus(ctx, ctx.Err()), ctx.Err().Error(), 0
 			}
-			candidates = rt.pool.PickCandidates(preferredRegion, scope)
+			candidates = rt.pool.PickCandidatesForSession(preferredRegion, scope, sessionKey)
 		}
 		if len(candidates) == 0 {
 			wait = rt.pool.ShortestCooldownRemaining(scope)
@@ -365,6 +366,7 @@ func (rt *Runtime) executeUpstreamStream(
 			}
 
 			if resp != nil {
+				rt.pool.BindSession(sessionKey, acct.ID)
 				return &upstreamAttempt{
 					resp:        resp,
 					account:     acct,
@@ -373,16 +375,35 @@ func (rt *Runtime) executeUpstreamStream(
 				}, http.StatusOK, "", 0
 			}
 
+			if status == http.StatusTooManyRequests && retryAfter <= 0 {
+				if parsedReset := ParseRateLimitReset(errBody, time.Now().UTC()); parsedReset > 0 {
+					retryAfter = parsedReset
+				}
+			}
+
+			restricted := IsAccountRestrictedError(status, errBody)
 			lastStatus = status
 			lastMsg = errBody
 			lastRetryAfter = retryAfter
+			if restricted {
+				reqID := ExtractUpstreamRequestID(errBody)
+				rt.logErrf("[CodeBuddy] Account restricted by upstream (11140) | Account = %s | Model = %s | RequestID = %s | Cooldown = %s",
+					acctName, baseModel, firstNonEmpty(reqID, "-"), restrictedAccountCooldown)
+				rt.pool.RecordFailure(acct.ID, status, errBody, restrictedAccountCooldown)
+				_ = rt.PersistConfig()
+				continue
+			}
 			if status == http.StatusTooManyRequests {
-				rt.logWarnf("[CodeBuddy] Upstream rate-limited | Account = %s | Model = %s | Status = %d | Error = %s", acctName, baseModel, status, truncateStr(errBody, 160))
+				rt.logWarnf("[CodeBuddy] Upstream rate-limited | Account = %s | Model = %s | Status = %d | RetryAfter = %s | Error = %s",
+					acctName, baseModel, status, retryAfter, truncateStr(errBody, 160))
 			} else {
 				rt.logErrf("[CodeBuddy] Upstream error | Account = %s | Model = %s | Status = %d | Error = %s", acctName, baseModel, status, truncateStr(errBody, 160))
 			}
 			if status == http.StatusUnauthorized || status == http.StatusTooManyRequests || status >= 500 || retryAfter > 0 {
 				rt.pool.RecordFailure(acct.ID, status, errBody, retryAfter)
+				if retryAfter >= 5*time.Minute {
+					_ = rt.PersistConfig()
+				}
 				if isTransientUpstreamStatus(status) {
 					transientCandidates = append(transientCandidates, acct)
 				}
@@ -406,7 +427,7 @@ func (rt *Runtime) executeUpstreamStream(
 		if !waitWithContext(ctx, backoff) {
 			return nil, contextEndedStatus(ctx, ctx.Err()), ctx.Err().Error(), 0
 		}
-		if fresh := rt.pool.PickCandidates(preferredRegion, scope); len(fresh) > 0 {
+		if fresh := rt.pool.PickCandidatesForSession(preferredRegion, scope, sessionKey); len(fresh) > 0 {
 			candidates = fresh
 		} else {
 			candidates = transientCandidates
@@ -1020,6 +1041,22 @@ func writeCollectedAsOpenAISSE(w http.ResponseWriter, c *CollectedCompletion) {
 	}
 }
 
+func headersWithSessionKey(h http.Header, body map[string]any) http.Header {
+	if ExtractClientSessionKey(h, nil) != "" {
+		return h
+	}
+	key := ExtractClientSessionKey(nil, body)
+	if key == "" {
+		return h
+	}
+	cloned := make(http.Header, len(h)+1)
+	for k, vals := range h {
+		cloned[k] = append([]string(nil), vals...)
+	}
+	cloned.Set("X-Session-Id", key)
+	return cloned
+}
+
 // HandleResponses serves POST /v1/responses by translating OpenAI Responses API
 // requests to/from CodeBuddy's Chat Completions backend.
 func (rt *Runtime) HandleResponses(w http.ResponseWriter, r *http.Request, scope AccountScope) {
@@ -1033,6 +1070,7 @@ func (rt *Runtime) HandleResponses(w http.ResponseWriter, r *http.Request, scope
 	reqModel := stringVal(body["model"])
 	wantStream, _ := body["stream"].(bool)
 	chatBody, activeSpec := translateResponsesToChat(body, rt.ConfigSnapshot().ServerToolsActive())
+	clientHeaders := headersWithSessionKey(r.Header, body)
 
 	var collected *CollectedCompletion
 	var records []ServerToolRecord
@@ -1042,7 +1080,7 @@ func (rt *Runtime) HandleResponses(w http.ResponseWriter, r *http.Request, scope
 		var lastRetryAfter time.Duration
 		var err error
 		collected, records, err = RunServerToolLoop(r.Context(), chatBody, activeSpec, rt.WebTools(), func(ctx context.Context, roundBody map[string]any) (*CollectedCompletion, error) {
-			c, st, em, ra := rt.collectUpstreamCompletion(ctx, roundBody, r.Header, scope)
+			c, st, em, ra := rt.collectUpstreamCompletion(ctx, roundBody, clientHeaders, scope)
 			if c == nil {
 				lastStatus = st
 				lastErr = em
@@ -1061,7 +1099,7 @@ func (rt *Runtime) HandleResponses(w http.ResponseWriter, r *http.Request, scope
 		var status int
 		var errMsg string
 		var retryAfter time.Duration
-		collected, status, errMsg, retryAfter = rt.collectUpstreamCompletion(r.Context(), chatBody, r.Header, scope)
+		collected, status, errMsg, retryAfter = rt.collectUpstreamCompletion(r.Context(), chatBody, clientHeaders, scope)
 		if collected == nil {
 			rt.logGatewayFailure("openai_responses", reqModel, status, time.Since(started), errMsg)
 			writeGatewayErrorWithRetryAfter(w, status, "upstream_error", errMsg, retryAfter)

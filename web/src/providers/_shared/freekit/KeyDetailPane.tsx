@@ -4,6 +4,7 @@ import {
   ExternalLink,
   Eye,
   Globe,
+  LifeBuoy,
   Play,
   RefreshCw,
   RotateCw,
@@ -29,7 +30,7 @@ import type { ClaudeAccount } from "../../claude/types";
 import type { GeminiCookieAccount, GeminiProxyItem } from "../../gemini/types";
 import type { CodeBuddyAccount, CodeBuddyRegion } from "../../codebuddy/types";
 import type { ChatGPTAccount } from "../../chatgpt/types";
-import { summarizeCodeBuddyQuota } from "../../codebuddy/helpers";
+import { isCodeBuddyRestrictedAccount, summarizeCodeBuddyQuota } from "../../codebuddy/helpers";
 import { formatChatGPTPlanLabel } from "../../chatgpt/helpers";
 import { formatCooldownCountdown, formatPortalHost, getFreeProviderMeta } from "./helpers";
 import { useFreeKitI18n } from "./i18n";
@@ -109,6 +110,7 @@ export function KeyDetailPane({
   onRefreshCodeBuddy,
   onRefreshQuotaCodeBuddy,
   onCheckinCodeBuddy,
+  onAppealCodeBuddy,
   onSaveChatGPT,
   onRefreshChatGPT,
   onOpenDetectCloudflare,
@@ -139,6 +141,7 @@ export function KeyDetailPane({
   onRefreshCodeBuddy?: (id: string) => Promise<void>;
   onRefreshQuotaCodeBuddy?: (id: string) => Promise<void>;
   onCheckinCodeBuddy?: (id: string) => Promise<void>;
+  onAppealCodeBuddy?: (acc: CodeBuddyAccount) => void;
   onSaveChatGPT?: (
     id: string,
     patch: { name?: string; proxy?: string; proxyPoolId?: string; enabled?: boolean },
@@ -609,8 +612,21 @@ export function KeyDetailPane({
           )}
 
           {acc.last_error && (
-            <div className="rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-2.5 py-2 font-mono text-[11px] text-[var(--bad)] break-all">
-              {acc.last_error}
+            <div className="rounded-[var(--r-md)] border border-[var(--bad-border)] bg-[var(--bad-bg)] px-2.5 py-2 space-y-1.5 text-[var(--bad)]">
+              {onAppealCodeBuddy && isCodeBuddyRestrictedAccount(acc) && (
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-semibold">{t("codebuddy.accounts.status.restricted")}</span>
+                  <button
+                    type="button"
+                    onClick={() => onAppealCodeBuddy(acc)}
+                    className="inline-flex h-6 items-center gap-1 rounded-[var(--r-sm)] border border-[var(--bad)]/40 bg-[var(--surface)] px-2 text-[11px] font-semibold text-[var(--bad)] hover:bg-[var(--bad)]/10 transition-colors"
+                  >
+                    <LifeBuoy className="h-3 w-3" strokeWidth={1.75} />
+                    <span>{t("codebuddy.accounts.actionAppeal")}</span>
+                  </button>
+                </div>
+              )}
+              <div className="font-mono text-[11px] break-all">{acc.last_error}</div>
             </div>
           )}
 
@@ -643,6 +659,19 @@ export function KeyDetailPane({
                 className="btn-secondary inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50"
               >
                 <span>{t("freekit.keys.codebuddyCheckin")}</span>
+              </button>
+            )}
+            {onAppealCodeBuddy && (
+              <button
+                type="button"
+                disabled={busyAction !== ""}
+                onClick={() => onAppealCodeBuddy(acc)}
+                className={`inline-flex h-8 items-center gap-1.5 px-3 text-xs font-medium disabled:opacity-50 ${
+                  isCodeBuddyRestrictedAccount(acc) ? "btn-danger" : "btn-secondary"
+                }`}
+              >
+                <LifeBuoy className="h-3.5 w-3.5" strokeWidth={1.5} />
+                <span>{t("codebuddy.accounts.actionAppeal")}</span>
               </button>
             )}
             {onRefreshQuotaCodeBuddy && (
