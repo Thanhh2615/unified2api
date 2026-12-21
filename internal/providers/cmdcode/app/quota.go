@@ -227,12 +227,15 @@ func (q *QuotaSnapshot) staleWithoutReset(now time.Time) bool {
 	return q.LastChecked != nil && now.Sub(*q.LastChecked) >= staleBlockedSnapshotTTL
 }
 
+// BlockedAt reports whether a usage window is currently exceeded. The
+// windowLimits.limited flag is informational only: CommandCode sets it for
+// window-limited plans even when no window is exceeded, and its CLI does not
+// gate requests on it.
 func (q *QuotaSnapshot) BlockedAt(now time.Time) (bool, time.Time) {
 	if q == nil {
 		return false, time.Time{}
 	}
 	var activeWindow bool
-	var expiredWindow bool
 	var latestReset time.Time
 	for _, w := range []*QuotaWindow{q.FiveHour, q.Daily, q.Weekly} {
 		if w == nil || !w.Exceeded {
@@ -249,8 +252,6 @@ func (q *QuotaSnapshot) BlockedAt(now time.Time) (bool, time.Time) {
 			if w.ResetAt.After(latestReset) {
 				latestReset = *w.ResetAt
 			}
-		} else {
-			expiredWindow = true
 		}
 	}
 	if activeWindow {
@@ -270,13 +271,9 @@ func (q *QuotaSnapshot) BlockedAt(now time.Time) (bool, time.Time) {
 			if named.ResetAt.After(now) {
 				return true, *named.ResetAt
 			}
-			expiredWindow = true
 		} else if !q.staleWithoutReset(now) {
 			return true, time.Time{}
 		}
-	}
-	if q.Limited && !expiredWindow && !q.staleWithoutReset(now) {
-		return true, time.Time{}
 	}
 	return false, time.Time{}
 }

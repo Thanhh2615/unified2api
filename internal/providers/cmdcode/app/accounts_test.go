@@ -340,6 +340,15 @@ func TestAcquireOrderScopedSkipsQuotaBlockedAndReportsEarliestWait(t *testing.T)
 	if len(order) != 1 || order[0].ID != idA {
 		t.Fatalf("expected key-a eligible after ResetAt passed, got %v", order)
 	}
+
+	// windowLimits.limited=true (Go plan) must not exclude healthy accounts
+	// even when no usage window is exceeded.
+	fresh := time.Now()
+	quotas[idA] = &QuotaSnapshot{Limited: true, LastChecked: &fresh}
+	quotas[idB] = &QuotaSnapshot{Limited: true, LastChecked: &fresh}
+	if order := pool.AcquireOrderScoped("", AccountScope{}, qLookup); len(order) != 2 {
+		t.Fatalf("limited=true without exceeded windows must keep both accounts, got %d", len(order))
+	}
 }
 
 func TestRetryAfterFromRateLimitHandlesUnixMsAndOverflow(t *testing.T) {

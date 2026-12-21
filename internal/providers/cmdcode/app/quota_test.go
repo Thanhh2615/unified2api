@@ -124,7 +124,7 @@ func TestQuotaServicePreservesPreviousSnapshotOnErrorAndRespectsContext(t *testi
 	}
 }
 
-func TestQuotaSnapshotBlockedAtRespectsResetAtAndLimited(t *testing.T) {
+func TestQuotaSnapshotBlockedAtRespectsResetAtAndExceededWindows(t *testing.T) {
 	now := time.Date(2026, 12, 12, 12, 0, 0, 0, time.UTC)
 	future5h := now.Add(20 * time.Minute)
 	futureWeekly := now.Add(2 * time.Hour)
@@ -148,10 +148,12 @@ func TestQuotaSnapshotBlockedAtRespectsResetAtAndLimited(t *testing.T) {
 		t.Fatalf("expired five_hour: got (%v, %v), want (false, zero)", blocked, resetAt)
 	}
 
-	// Standalone Limited=true without expired window blocks.
-	snapLimited := &QuotaSnapshot{Limited: true}
-	if blocked, resetAt := snapLimited.BlockedAt(now); !blocked || !resetAt.IsZero() {
-		t.Fatalf("standalone limited: got (%v, %v), want (true, zero)", blocked, resetAt)
+	// windowLimits.limited=true alone must NOT block: CommandCode sets it for
+	// window-limited plans even when no usage window is exceeded.
+	freshChecked := now
+	snapLimited := &QuotaSnapshot{Limited: true, LastChecked: &freshChecked}
+	if blocked, resetAt := snapLimited.BlockedAt(now); blocked || !resetAt.IsZero() {
+		t.Fatalf("standalone limited: got (%v, %v), want (false, zero)", blocked, resetAt)
 	}
 
 	// Advisory BelowThreshold alone does not block (handled separately via PauseBelowCredits).
