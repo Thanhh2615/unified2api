@@ -326,9 +326,8 @@ func (g *Gateway) doUpstreamTiers(ctx context.Context, route models.Route, bodie
 		if err == nil && resp != nil && resp.StatusCode/100 == 2 {
 			return resp, route, attempts, nil
 		}
-		if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests {
-			// An upstream 429 on the anonymous lane ends this request here
-			// rather than silently switching to authenticated key tiers.
+		if err == nil && resp != nil && resp.StatusCode == http.StatusTooManyRequests && len(route.KeyTiers) == 0 {
+			// When no authenticated key tier exists for this route, surface the anonymous 429 directly.
 			return resp, effectiveRoute, attempts, nil
 		}
 		if errors.Is(err, errDeterministicClientRejection) {
@@ -1170,7 +1169,7 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 	useWARP := g.usesWARP(route.ID, route.Tier, false)
 	// A relay-pinned diagnostic gets exactly one attempt: rotating keys would
 	// no longer describe the relay that was asked for.
-	attemptLimit := g.cfg.Retry.MaxAttempts
+	attemptLimit := max(g.cfg.Retry.MaxAttempts, min(nodes.Len(), 16))
 	if _, pinned := relayOverrideFrom(ctx); pinned {
 		attemptLimit = 1
 	}
@@ -1265,12 +1264,14 @@ func (g *Gateway) doKeyUpstream(ctx context.Context, route models.Route, bodies 
 			g.logger.Debug("upstream rejected a non-retryable request", "component", "upstream", "event", "attempt_rejected", "request_id", ids.Request, "attempt", attempts, "tier", route.Tier, "key_id", keyID, "status", resp.StatusCode, "proxy", proxyLabel, "duration_ms", attemptDuration.Milliseconds())
 			return resp, nil, attempts
 		}
-		if useWARP && errors.Is(err, errWARPUnavailable) {
-			// No exit at all: another key would only wait on the same pool.
+		if attemptUseWARP && errors.Is(err, errWARPUnavailable) {
 			lastErr = err
-			break
+			if !nodes.HasBound() {
+				break
+			}
+			continue
 		}
-		if useWARP {
+		if attemptUseWARP {
 			lastErr = err
 		} else {
 			lastErr = asProxyUnavailable(proxy, err)
@@ -1756,10 +1757,15 @@ func projectID(project string) string {
 }
 
 // isNonRetryableClientResponse reports whether resp is a 4xx that retrying on
-// another key of the same tier cannot fix: every 4xx except 401, 403 and 429,
-// which can be specific to the key. A transport error is never non-retryable.
+// another key of the same tier cannot fix: every 4xx except 401, 402, 403, 408 and 429,
+// which can be specific to the key or transient. A transport error is never non-retryable.
 func isNonRetryableClientResponse(resp *http.Response, err error) bool {
-	return err == nil && resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests
+	return err == nil && resp != nil && resp.StatusCode >= 400 && resp.StatusCode < 500 &&
+		resp.StatusCode != http.StatusUnauthorized &&
+		resp.StatusCode != http.StatusPaymentRequired &&
+		resp.StatusCode != http.StatusForbidden &&
+		resp.StatusCode != http.StatusRequestTimeout &&
+		resp.StatusCode != http.StatusTooManyRequests
 }
 
 // relayPin returns the proxy a relay-pinned diagnostic names, and whether a

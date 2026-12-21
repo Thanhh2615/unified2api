@@ -562,7 +562,13 @@ func (m *OAuthManager) RefreshAccount(ctx context.Context, acct Account) (Accoun
 	m.inflightRefresh[key] = call
 	m.refreshMu.Unlock()
 
-	refreshed, err := m.doRefresh(ctx, acct)
+	refreshed, err := func() (Account, error) {
+		// Shared refresh must not be aborted by the leader's request context;
+		// followers still stop waiting on their own ctx below.
+		sharedCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		defer cancel()
+		return m.doRefresh(sharedCtx, acct)
+	}()
 	call.acct = refreshed
 	call.err = err
 	close(call.done)

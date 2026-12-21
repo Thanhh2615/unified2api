@@ -162,7 +162,7 @@ func runAccountStatusMonitor(ctx context.Context, fixedInterval time.Duration, o
 }
 
 var fetchAccountUserInfo = func(sessionKey, proxyURL, email string) (*UserInfo, error) {
-	return NewClaudeAI(sessionKey, proxyURL, email).GetUserInfo()
+	return NewClaudeAI(sessionKey, proxyURL, email).GetUserInfo(context.Background())
 }
 
 type refreshOutcome int

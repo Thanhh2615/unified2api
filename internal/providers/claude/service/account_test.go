@@ -68,7 +68,7 @@ func TestRefreshAccountClassifiesDefiniteAuthVsTransientErrors(t *testing.T) {
 			},
 			headers: map[string]string{},
 		}
-		_, err := c.GetUserInfo()
+		_, err := c.GetUserInfo(context.Background())
 		return err
 	}
 

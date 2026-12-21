@@ -725,9 +725,9 @@ func (e *pinnedAccountError) Unwrap() error { return e.Err }
 // onDelta 非 nil 时开启真流式：上游每写一帧就解析一次，跟已发出的内容做前缀
 // diff，把新增部分立刻回调出去。上游每帧带的是累积全文而不是增量，diff 必须
 // 自己做。一旦已经吐过内容就不再重试——重试会让客户端收到重复文本。
-func streamGenerate(prompt, latest string, mc ModelConfig,
+func streamGenerate(ctx context.Context, prompt, latest string, mc ModelConfig,
 	onDelta, onReasoning func(string)) (*StreamResult, error) {
-	return streamGenerateWithFiles(prompt, latest, mc, nil, onDelta, onReasoning)
+	return streamGenerateWithFiles(ctx, prompt, latest, mc, nil, onDelta, onReasoning)
 }
 
 // fileRef 是一个已上传附件的引用。
@@ -742,16 +742,61 @@ type fileRef struct {
 //
 // 附件填 inner[0][3]，形状 [[[ref, 1], "文件名"], …]。附件只在登录态可用：
 // 匿名能把文件传上去，但对话里一引用就被服务端回 1100。
-func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pendingUpload,
+func isQuotaOrIPRotateKind(kind string) bool {
+	return kind == "rate_limit" || kind == "ip_sorry" || kind == "account_challenge"
+}
+
+func isRetryableUploadErr(err error) bool {
+	if err == nil {
+		return false
+	}
+	low := strings.ToLower(err.Error())
+	return strings.Contains(low, "http ") || strings.Contains(low, "timeout") ||
+		strings.Contains(low, "eof") || strings.Contains(low, "connection") ||
+		strings.Contains(low, "proxy") || strings.Contains(low, "tls")
+}
+
+func sleepGeminiContext(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if d <= 0 {
+		return nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+func isSorryRedirectErr(err error) bool {
+	var se *appPageStatusError
+	return errors.As(err, &se) && se.Status >= 300 && se.Status < 400 && strings.Contains(strings.ToLower(se.Location), "/sorry")
+}
+
+func streamGenerateWithFiles(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string)) (*StreamResult, error) {
-	// strict_model & anti-ban 429/sorry/1052 rotation across up to maxCookieTries distinct accounts.
+	const maxSinglePacingWait = 5 * time.Second
 	exclude := map[int64]bool{}
 	var res *StreamResult
 	var err error
 	var minRotateWait time.Duration
 	var lastRotateKind string
-	for try := 0; try < maxCookieTries; try++ {
-		next, nextErr := streamGenerateOnce(prompt, latest, mc, pending, onDelta, onReasoning, exclude)
+	var lastRotateErr error
+	pacingWaited := false
+	limit := effectiveCookieTryLimit()
+	for try := 0; try < limit; try++ {
+		if err := ctx.Err(); err != nil {
+			return res, err
+		}
+		next, nextErr := streamGenerateOnce(ctx, prompt, latest, mc, pending, onDelta, onReasoning, exclude)
+		if err := ctx.Err(); err != nil {
+			return next, err
+		}
 		var exhausted *ModelDowngradedError
 		if try > 0 && errors.As(nextErr, &exhausted) && exhausted.Reported == "" {
 			var last *ModelDowngradedError
@@ -759,32 +804,68 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 				last.RetryAfter = exhausted.RetryAfter
 				return res, err
 			}
-			if lastRotateKind != "" {
+			if isQuotaOrIPRotateKind(lastRotateKind) {
 				wait := geminiMinPositiveDuration(minRotateWait, earliestAccountCooldownWait(time.Now()))
 				return res, &RateLimitError{Reason: lastRotateKind, ProxyID: -1, RetryAfter: wait}
+			}
+			if lastRotateErr != nil {
+				return res, lastRotateErr
 			}
 			return next, nextErr
 		}
 		var rotErr *geminiAccountRotateError
 		if errors.As(nextErr, &rotErr) {
 			res = next
-			minRotateWait = geminiMinPositiveDuration(minRotateWait, rotErr.RetryAfter)
-			if rotErr.Kind != "" {
+			if rotErr.Err != nil {
+				lastRotateErr = rotErr.Err
+			}
+			if isQuotaOrIPRotateKind(rotErr.Kind) {
+				minRotateWait = geminiMinPositiveDuration(minRotateWait, rotErr.RetryAfter)
+				lastRotateKind = rotErr.Kind
+			} else if lastRotateKind == "" {
 				lastRotateKind = rotErr.Kind
 			}
-			if rotErr.AccountID > 0 {
+			if rotErr.AccountID > 0 && !exclude[rotErr.AccountID] {
 				exclude[rotErr.AccountID] = true
-				if try < maxCookieTries-1 {
+				if try < limit-1 {
 					continue
 				}
 			}
-			wait := geminiMinPositiveDuration(minRotateWait, earliestAccountCooldownWait(time.Now()))
-			return res, &RateLimitError{Reason: lastRotateKind, ProxyID: -1, RetryAfter: wait}
+			if isQuotaOrIPRotateKind(lastRotateKind) {
+				wait := geminiMinPositiveDuration(minRotateWait, earliestAccountCooldownWait(time.Now()))
+				return res, &RateLimitError{Reason: lastRotateKind, ProxyID: -1, RetryAfter: wait}
+			}
+			if lastRotateErr != nil {
+				return res, lastRotateErr
+			}
+			return res, rotErr
 		}
 		var rle *RateLimitError
-		if try > 0 && errors.As(nextErr, &rle) && lastRotateKind != "" {
-			wait := geminiMinPositiveDuration(minRotateWait, rle.RetryAfter)
-			return next, &RateLimitError{Reason: lastRotateKind, ProxyID: -1, RetryAfter: wait}
+		if errors.As(nextErr, &rle) {
+			if !pacingWaited && rle.Reason == "account_pacing" && rle.RetryAfter > 0 && rle.RetryAfter <= maxSinglePacingWait {
+				pacingWaited = true
+				logf("[pacing] waiting %s for account_pacing slot", rle.RetryAfter.Round(10*time.Millisecond))
+				if err := ctx.Err(); err != nil {
+					return res, err
+				}
+				if ctx.Done() == nil {
+					accountPacingSleepFn(rle.RetryAfter)
+				} else if serr := sleepGeminiContext(ctx, rle.RetryAfter); serr != nil {
+					return res, serr
+				}
+				if err := ctx.Err(); err != nil {
+					return res, err
+				}
+				try--
+				continue
+			}
+			if try > 0 && isQuotaOrIPRotateKind(lastRotateKind) {
+				wait := geminiMinPositiveDuration(minRotateWait, rle.RetryAfter)
+				return next, &RateLimitError{Reason: lastRotateKind, ProxyID: -1, RetryAfter: wait}
+			}
+			if try > 0 && lastRotateErr != nil {
+				return res, lastRotateErr
+			}
 		}
 		res, err = next, nextErr
 		if !retryOnAnotherAccount(res, err, mc, exclude) {
@@ -794,9 +875,12 @@ func streamGenerateWithFiles(prompt, latest string, mc ModelConfig, pending []pe
 	return res, err
 }
 
-func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pendingUpload,
+func streamGenerateOnce(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
 	onDelta, onReasoning func(string), exclude map[int64]bool) (*StreamResult, error) {
 	var files []fileRef
+	if err := ctx.Err(); err != nil {
+		return &StreamResult{}, err
+	}
 
 	// 先挑号，再按它上次绑的出口挑代理 —— 同一个账号要尽量固定从同一个 IP 出去，
 	// 否则一个号在几十个出口之间跳，在 Google 眼里就是账号共享的特征。
@@ -807,6 +891,8 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	// 带附件（图/视频）时不能走匿名——下面 uploadBytes 那段会因 cookieStr=="" 直接报错。
 	var acct *CookieAccount
 	var heldAccountID int64
+	var heldPrevLastStart time.Time
+	var heldAcquiredAt time.Time
 	defer func() {
 		if heldAccountID > 0 {
 			releaseAccountSlot(heldAccountID)
@@ -816,7 +902,12 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	if mc.PinAccountID > 0 {
 		a := accountByID(mc.PinAccountID)
 		if a == nil || a.Status != "enabled" {
-			return &StreamResult{}, &pinnedAccountError{ID: mc.PinAccountID}
+			// 记上指定的号：账号是 0 的失败记录在面板上显示成「匿名」，会被当成走了匿名（#138）
+			res := &StreamResult{AccountID: mc.PinAccountID}
+			if a != nil {
+				res.AccountLabel = accountDisplayName(a)
+			}
+			return res, &pinnedAccountError{ID: mc.PinAccountID}
 		}
 		now := time.Now()
 		if a.CooldownUntil > now.Unix() {
@@ -826,18 +917,25 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				RetryAfter: time.Duration(a.CooldownUntil-now.Unix()) * time.Second,
 			}
 		}
-		if ok, wait, reason := tryAccountSlotAcquire(a.ID, now); !ok {
+		ok, wait, reason, prev := tryAccountSlotAcquireWithPrev(a.ID, now)
+		if !ok {
 			return &StreamResult{}, &RateLimitError{Reason: reason, ProxyID: -1, RetryAfter: wait}
 		}
 		heldAccountID = a.ID
+		heldPrevLastStart = prev
+		heldAcquiredAt = now
 		acct = a
-	} else if !anonFirstEligible(mc, len(pending) > 0) {
-		a, s, err := pickAccountForModelWithSlot(mc, exclude)
+	} else if !anonFirstEligible(mc, len(pending) > 0) || tokensExceed(prompt, freeContextTokens) {
+		// Anonymous-first still skips anonymous: the prompt exceeds the anonymous limit,
+		// so only a paid account can read it.
+		a, s, prev, acquiredAt, err := pickAccountForModelWithSlotPrev(mc, skipFreeAccountsFor(prompt, exclude))
 		if err != nil {
 			return &StreamResult{}, err
 		}
 		if a != nil {
 			heldAccountID = a.ID
+			heldPrevLastStart = prev
+			heldAcquiredAt = acquiredAt
 		}
 		acct, skip = a, s
 	}
@@ -871,24 +969,35 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		for !slotOK && errors.As(slotErr, &bindErr) && bindErr.Bound {
 			busy[acct.ID] = true
 			if heldAccountID > 0 {
-				releaseAccountSlot(heldAccountID)
+				rollbackAccountSlot(heldAccountID, heldPrevLastStart, heldAcquiredAt)
 				heldAccountID = 0
+				heldPrevLastStart = time.Time{}
+				heldAcquiredAt = time.Time{}
 			}
-			next, _, _ := pickCookieAccountWithSlot(busy, time.Now())
+			pickNow := time.Now()
+			next, _, _, nextPrev := pickCookieAccountWithSlotPrev(busy, pickNow)
 			if next == nil {
 				break
 			}
 			heldAccountID = next.ID
+			heldPrevLastStart = nextPrev
+			heldAcquiredAt = pickNow
 			acct = next
 			p, slotOK, slotErr = acquireSlot(acct.ProxyID)
 		}
 		skip = busy
 	}
 	if !slotOK {
+		// 号已经挑好了，只是拿不到出口（429 / proxy_unavailable）：记上这个号。账号是 0 的
+		// 失败记录在面板上显示成「匿名」，没开匿名优先的人会以为请求走了匿名（#138）。
+		if acct != nil {
+			cookieID, cookieLabel = acct.ID, accountDisplayName(acct)
+		}
 		return attrib(slotErr)
 	}
 	picked = p
-	defer releaseSlot(picked.ID) // picked.ID=0 表示直连 slot
+	// 严格绑定下取 XSRF 换号时会连出口一起换（见下面挑号循环），所以按退出时的 picked 释放。
+	defer func() { releaseSlot(picked.ID) }() // picked.ID=0 表示直连 slot
 
 	// picked.URL 为空 = 直连 slot。代理只有代理池一个入口，没有别的兜底出口了
 	// （原来那个「静态代理」字段已并进池子，见 seedProxiesFromConfig）。
@@ -899,43 +1008,35 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	// 最多试 maxCookieTries 个。不这么做的话，池子里 2 个号坏 1 个就会让大约一半
 	// 请求挂掉，而每次失败看起来都像上游的问题，用户只会觉得"成功率莫名很低"。
 	//
-	// 换号**不换出口**：出口已经按第一个号的绑定选定了，同一个请求里再换出口没道理。
+	// 默认换号**不换出口**：出口已经按第一个号的绑定选定了，同一个请求里再换出口没道理。
+	// 严格绑定例外：绑在别的出口上的号不能借用这个出口，它自己的出口有空位就连号带出口
+	// 一起换；否则三个号各绑一个出口时，第一个号的出口一断，整个请求一个号都换不了（#132）。
 	cookieStr, sapisid, xsrfToken := "", "", ""
 	authUser := 0 // 最终用上的那个号的账号序号（/u/N），匿名为 0
 	var lastCookieErr error
 	tried := map[int64]bool{}
-	// 每个号只给一次「轮转后重试」的机会，避免在一个请求里反复打 accounts.google.com
 	rotatedOnce := map[int64]bool{}
-	for acct != nil && len(tried) < maxCookieTries {
+	xsrfLimit := effectiveCookieTryLimit()
+	for acct != nil && len(tried) < xsrfLimit {
+		if err := ctx.Err(); err != nil {
+			return attrib(err)
+		}
 		tried[acct.ID] = true
-		// 归属先记上：这一轮失败了也留痕，面板上看得出是哪个号在坏
 		cookieID, cookieLabel = acct.ID, accountDisplayName(acct)
-		tok, err := getXSRF(acct.Cookie, acct.AuthUser, proxyURL)
+		tok, err := getXSRFFn(acct.Cookie, acct.AuthUser, proxyURL)
 		if err == nil {
 			cookieStr, sapisid, xsrfToken = acct.Cookie, extractSAPISID(acct.Cookie), tok
 			authUser = acct.AuthUser
-			// 只在「还没绑过」或「绑的出口已经没了」时写绑定。
-			//
-			// 绝不因为"这次走的是别的出口"就覆盖：出口是按**本次第一个挑中的号**
-			// 的绑定选的，而挑号会换（新加的号 last_used_at=0 排在最前，撞上坏号
-			// 就会换）。拿别人的出口覆盖当前号的绑定，等于每次撞上坏号就把好号的
-			// 粘性打散一次 —— 实测就是这么散掉的。
 			if acct.ProxyID == 0 || !proxyUsableByID(acct.ProxyID) {
 				bindAccountProxy(acct.ID, picked.ID)
 			}
 			break
 		}
-		// 取不到 SNlM0e 基本等于这个 cookie 已失效（页面把我们当匿名用户了）。
-		// 换号之前先给它一次机会：强制轮转一次再重取。
-		//
-		// 轮转会换发 __Secure-1PSIDTS（约 30 分钟过期的那张票）并合并 *SIDCC。
-		// 只是票过期、持久身份还在的号，这一步能救回来；救不回来再换号。
-		// 只试一次，且只在这一轮。
 		if !rotatedOnce[acct.ID] {
 			rotatedOnce[acct.ID] = true
 			if _, _, rerr := rotateAccount(*acct); rerr == nil {
 				if fresh := accountByID(acct.ID); fresh != nil {
-					if tok2, err2 := getXSRF(fresh.Cookie, fresh.AuthUser, proxyURL); err2 == nil {
+					if tok2, err2 := getXSRFFn(fresh.Cookie, fresh.AuthUser, proxyURL); err2 == nil {
 						logf("[cookie] account #%d recovered after cookie rotation", acct.ID)
 						acct = fresh
 						cookieStr, sapisid, xsrfToken = fresh.Cookie, extractSAPISID(fresh.Cookie), tok2
@@ -948,14 +1049,34 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				}
 			}
 		}
-		// 救不回来：是 cookie 的错就记一次失败，让面板上看得出是哪个号该换了；
-		// 断网、出口被拦不记（见 xsrfErrBlamesCookie）。然后换下一个。
+		if isSorryRedirectErr(err) {
+			if pickedOK {
+				tripProxyCircuitBreaker(picked.ID, err.Error())
+			}
+			lastCookieErr = err
+			logf("[cookie] account #%d hit /sorry redirect on /app; tripping proxy and rotating", acct.ID)
+			if mc.PinAccountID == 0 {
+				return attrib(&geminiAccountRotateError{AccountID: acct.ID, Kind: "ip_sorry", RetryAfter: geminiIPSorryAccountCool, Err: err})
+			}
+			acct = nil
+			continue
+		}
+		if err := ctx.Err(); err != nil {
+			return attrib(err)
+		}
 		markXSRFFailure(acct.ID, err)
+		if pickedOK && xsrfErrBlamesExit(err) {
+			recordProxyResult(picked.ID, false, err.Error())
+		}
 		lastCookieErr = err
 		logf("[cookie] account #%d unavailable; switching to next: %v", acct.ID, err)
 		if mc.PinAccountID > 0 {
-			acct = nil // pinned: never switch to another account mid-conversation
+			acct = nil
 			continue
+		}
+		// Under StrictProxyBinding, exit so the outer loop acquires the next account WITH its own proxy.
+		if rtCfg().StrictProxyBinding && pickedOK {
+			return attrib(&geminiAccountRotateError{AccountID: acct.ID, Kind: "xsrf_failed", Err: err})
 		}
 		next := map[int64]bool{}
 		for id := range skip {
@@ -967,16 +1088,40 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		if heldAccountID > 0 {
 			releaseAccountSlot(heldAccountID)
 			heldAccountID = 0
+			heldPrevLastStart = time.Time{}
+			heldAcquiredAt = time.Time{}
 		}
-		acct, _, _ = pickCookieAccountWithSlot(next, time.Now())
-		// 严格绑定：出口已经定了，绑在别的出口上的号不能借用这个出口。
+		// Strict binding: an account bound to another egress cannot borrow the current one.
+		// To use it, acquire its own egress slot; if unavailable (full / cooling), skip it
+		// and roll back its account slot so skipped accounts are not stamped as just used.
+		// When no account remains, acct is nil and the loop ends.
+		var moved Proxy
+		movedOK := false
+		pickNow := time.Now()
+		var nextPrev time.Time
+		acct, _, _, nextPrev = pickCookieAccountWithSlotPrev(next, pickNow)
 		for acct != nil && strictBoundElsewhere(acct, picked.ID) {
-			releaseAccountSlot(acct.ID)
+			p2, ok, _ := acquireSlot(acct.ProxyID)
+			if ok {
+				moved, movedOK = p2, true
+				break
+			}
+			rollbackAccountSlot(acct.ID, nextPrev, pickNow)
 			next[acct.ID] = true
-			acct, _, _ = pickCookieAccountWithSlot(next, time.Now())
+			pickNow = time.Now()
+			acct, _, _, nextPrev = pickCookieAccountWithSlotPrev(next, pickNow)
+		}
+		if movedOK {
+			logf("[cookie] strict binding: switching account #%d and egress to %s", acct.ID, moved.Name)
+			releaseSlot(picked.ID)
+			picked = moved
+			proxyURL = picked.URL
+			pickedOK = picked.ID > 0
 		}
 		if acct != nil {
 			heldAccountID = acct.ID
+			heldPrevLastStart = nextPrev
+			heldAcquiredAt = pickNow
 		}
 	}
 	if lastCookieErr != nil && cookieStr == "" {
@@ -987,6 +1132,17 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			// 默认报错而不是降级：cookie 失效后上游不会拒绝，只是把你当匿名用户，
 			// 纯文本请求照样 200 —— 于是 3.1 Pro 被静默降级成 3.5 Flash-Lite、
 			// 思考链消失，客户端完全看不出来。宁可明确失败也不给假的成功。
+			// If the last account failed on the egress (cannot reach /app or blocked,
+			// see xsrfErrBlamesExit), do not send the user to check cookies (#132).
+			if xsrfErrBlamesExit(lastCookieErr) {
+				hint := "direct connection is unreachable; check the network or configure a proxy"
+				if pickedOK {
+					hint = fmt.Sprintf("test egress %s in the Proxy pool panel, or rebind the account's egress in the Cookie pool panel", picked.Name)
+				}
+				return attrib(fmt.Errorf("all %d tried cookie accounts failed to fetch /app (last: %w); "+
+					"this looks like an egress problem, not the cookies: %s",
+					len(tried), lastCookieErr, hint))
+			}
 			return attrib(fmt.Errorf("all %d tried cookie accounts are unavailable (last: %w); "+
 				"check accounts in the Cookie pool panel or enable fallback_anon",
 				len(tried), lastCookieErr))
@@ -1006,13 +1162,22 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	)
 
 	// Attachments and oversized prompt upload share the selected account and egress proxy; upload concurrently when both apply.
-	budget := rtCfg().MaxPromptBytes
+	budget := inlinePromptBudget(rtCfg().MaxPromptBytes)
 	if len(pending) > 0 && cookieStr == "" {
 		return attrib(fmt.Errorf("attachment input needs a Google account cookie: " +
 			"anonymous uploads succeed but referencing them in a conversation is " +
 			"rejected upstream. Add a cookie in the admin panel (Cookie pool)"))
 	}
-	needCtxFile := budget > 0 && len(prompt) > budget && cookieStr != ""
+	// 档位决定长对话怎么发（见 routePrompt），后面补防挂槽也要用。超长的在上传任何东西之前就报错。
+	tier := 0
+	if cookieStr != "" {
+		tier = accountTier(cookieStr, sapisid, xsrfToken, proxyURL, authUser)
+		noteAccountTier(cookieID, tier)
+	}
+	needCtxFile, limitErr := routePrompt(prompt, rtCfg().MaxPromptBytes, cookieStr != "", tier)
+	if limitErr != nil {
+		return attrib(limitErr)
+	}
 
 	var (
 		pendingRefs []fileRef
@@ -1042,7 +1207,13 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			ctxPrompt, ctxFiles, ctxUsed, ctxErr = prepareContextFile(prompt, latest, budget, cookieStr, authUser, proxyURL)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		return attrib(err)
+	}
 	if pendingErr != nil {
+		if cookieID > 0 && mc.PinAccountID == 0 && isRetryableUploadErr(pendingErr) {
+			return attrib(&geminiAccountRotateError{AccountID: cookieID, Kind: "upload_error", Err: pendingErr})
+		}
 		return attrib(pendingErr)
 	}
 	if len(pendingRefs) > 0 {
@@ -1063,18 +1234,15 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		logf("[attachments] uploaded %d images, %d videos, %d audio files, %d files", nImg, nVid, nAudio, nFile)
 	}
 	if ctxErr != nil {
+		if cookieID > 0 && mc.PinAccountID == 0 {
+			return attrib(&geminiAccountRotateError{AccountID: cookieID, Kind: "upload_error", Err: ctxErr})
+		}
 		return attrib(ctxErr)
 	}
 	if ctxUsed {
 		prompt = ctxPrompt
 		files = append(files, ctxFiles...)
 	}
-	if budget > 0 && len(prompt) > budget {
-		return attrib(&PromptTooLongError{
-			Bytes: len(prompt), Budget: budget, HasCookie: cookieStr != "",
-		})
-	}
-
 	if mc.ToolOption == toolOptionGIF {
 		prompt = gifPrompt(prompt)
 	}
@@ -1144,10 +1312,6 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	inner[96] = 0
 	if tw != thinkingNormal {
 		inner[96] = 1
-	}
-	tier := 0
-	if cookieStr != "" {
-		tier = accountTier(cookieStr, sapisid, xsrfToken, proxyURL, authUser)
 	}
 	applyNoHangSlots(inner, mc.Mode, cookieStr != "", tier, tw)
 	// 媒体工具开关。填了服务端就换后端模型出图/出乐（响应里带产物引用，字节要另取）。
@@ -1249,6 +1413,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		Cookie: cookieStr, SAPISID: sapisid, AuthUser: authUser,
 	}
 	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return attrib(err)
+		}
 		var statusCode int
 		var raw []byte
 		var ttfb int64
@@ -1260,14 +1427,19 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		if useWC {
 			wcReq.Cookie = cookieStr
 			sentCookie = wcReq.Cookie
-			statusCode, raw, ttfb, setCookie, respHeaders, err = doWebChannelRequestWithHeaders(wcReq, proxyURL, lineCB)
+			statusCode, raw, ttfb, setCookie, respHeaders, err = doWebChannelRequestWithHeaders(ctx, wcReq, proxyURL, lineCB)
 		} else {
-			statusCode, raw, ttfb, setCookie, respHeaders, err = doGeminiRequestFn(endpoint, body, geminiHeaders, proxyURL, lineCB)
+			statusCode, raw, ttfb, setCookie, respHeaders, err = doGeminiRequestFn(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB)
 		}
 		if len(setCookie) > 0 && cookieID > 0 {
 			if merged, changed := mergeAndUpdateAccountCookie(cookieID, sentCookie, authUser, setCookie); changed {
 				cookieStr = merged
 			}
+		}
+		if cerr := ctx.Err(); cerr != nil {
+			res, _ := attrib(cerr)
+			res.Emitted, res.EmittedReasoning = tracker.emitted, rtracker.emitted
+			return res, cerr
 		}
 		// 降级不是出口或 cookie 的错，也不该重试：同一个号再发一次还是降级。
 		var mde *ModelDowngradedError
@@ -1310,7 +1482,11 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
 				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+				if serr := sleepGeminiContext(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second); serr != nil {
+					res, _ := attrib(serr)
+					res.Emitted, res.EmittedReasoning = tracker.emitted, rtracker.emitted
+					return res, serr
+				}
 			}
 			continue
 		}
@@ -1320,7 +1496,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			if statusCode == 400 && isXSRFError(string(raw)) && cookieStr != "" && !xsrfRetried {
 				xsrfRetried = true
 				invalidateXSRF(cookieStr)
-				if tok, e := getXSRF(cookieStr, authUser, proxyURL); e == nil {
+				if tok, e := getXSRFFn(cookieStr, authUser, proxyURL); e == nil {
 					xsrfToken = tok
 					body = buildBody(tok)
 					geminiHeaders = buildGeminiHeaders(cookieStr, sapisid, mc.HexID)
@@ -1349,6 +1525,13 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				}
 				break
 			}
+			if kind == "auth" {
+				markCookieByStatus(cookieID, statusCode, lastErr.Error())
+				if tracker.emitted == "" && rtracker.emitted == "" && cookieID > 0 && mc.PinAccountID == 0 {
+					return attrib(&geminiAccountRotateError{AccountID: cookieID, Kind: "auth", Err: lastErr})
+				}
+				break
+			}
 			if pickedOK {
 				recordProxyResult(picked.ID, false, lastErr.Error())
 			}
@@ -1356,14 +1539,33 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				break
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+				if serr := sleepGeminiContext(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second); serr != nil {
+					return attrib(serr)
+				}
+				continue
+			}
+			if statusCode >= 500 && cookieID > 0 && mc.PinAccountID == 0 {
+				return attrib(&geminiAccountRotateError{AccountID: cookieID, Kind: "upstream_error", Err: lastErr})
 			}
 			continue
 		}
 		if !hasContentFrame(string(raw)) && !videoAccepted(mc.Tool, string(raw)) && !gifAccepted(mc.Tool, string(raw)) {
 			if hasBardError(string(raw), 1061) {
 				lastErr = errAccountNoGemini
-				logf("[gemini] account #%d returned BardErrorInfo 1061 (Gemini unavailable); skipping retry", cookieID)
+				if cookieID > 0 {
+					markAccountResult(cookieID, false, errAccountNoGemini.Error())
+					markAccountCooldown(cookieID, time.Now().Add(time.Hour), "no_gemini_1061")
+				}
+				logf("[gemini] account #%d returned BardErrorInfo 1061 (Gemini unavailable); quarantining 1h and rotating", cookieID)
+				if tracker.emitted == "" && rtracker.emitted == "" && cookieID > 0 && mc.PinAccountID == 0 {
+					return attrib(&geminiAccountRotateError{AccountID: cookieID, Kind: "no_gemini_1061", RetryAfter: time.Hour, Err: errAccountNoGemini})
+				}
+				break
+			}
+			// 不是出口的问题，不记代理健康度
+			if upstreamRejectedTooLarge(string(raw), len(prompt)) {
+				logf("上游嫌请求太大直接拒了（正文 %d 字节），不重试", len(prompt))
+				lastErr = &PromptTooLongError{Bytes: len(prompt), HasCookie: cookieStr != "", Kind: limitUpstreamRejected}
 				break
 			}
 			lastErr = fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(raw))
@@ -1388,7 +1590,9 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
 				logf("retry %d/%d: empty response (no content frame, %d bytes)", attempt+1, rtCfg().RetryAttempts, len(raw))
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+				if serr := sleepGeminiContext(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second); serr != nil {
+					return attrib(serr)
+				}
 			}
 			continue
 		}
@@ -1400,12 +1604,17 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
 				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+				if serr := sleepGeminiContext(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second); serr != nil {
+					return attrib(serr)
+				}
 			}
 			continue
 		}
 		if pickedOK {
 			recordProxyResult(picked.ID, true, "")
+		}
+		if cookieID > 0 {
+			resetLoginRedirectSkips(cookieID)
 		}
 		markCookieByStatus(cookieID, 200, "")
 		result := &StreamResult{
@@ -1442,7 +1651,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			aerr := gifBlockedByTempChat(mc.Tool, tempChatHolds, string(raw))
 			if aerr == nil {
 				arts, rcid, aerr = fetchMediaArtifacts(
-					mc.Tool, string(raw), cid, rid,
+					ctx, mc.Tool, string(raw), cid, rid,
 					cookieStr, sapisid, xsrfToken, proxyURL, mime, authUser)
 			}
 			result.ConvRCID = rcid
@@ -1454,7 +1663,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 				logf("[media] retrieved %d artifacts", len(arts))
 			}
 		}
-		fetchUnrequestedMedia(mc, result, cookieStr, sapisid, xsrfToken, proxyURL, authUser)
+		fetchUnrequestedMedia(ctx, mc, result, cookieStr, sapisid, xsrfToken, proxyURL, authUser)
 		// #19 自动删会话：出完结果把 gemini.google.com 上留下的这条会话删掉，避免
 		// 用户账号里堆一堆。只登录态能删（要 XSRF），异步 best-effort，不影响响应。
 		//
@@ -1554,20 +1763,23 @@ func setAuthUserHeaders(h map[string]string, authuser int) {
 // 返回值多了 setCookie：服务端几乎每个响应都在刷新 SIDCC / __Secure-1PSIDCC /
 // __Secure-3PSIDCC，浏览器收下再带回去。一直发旧值的客户端会被判定为过期会话，
 // 实测号活一两小时就失效 —— 所以这些必须收下来并写回账号。
-var doGeminiRequestFn = doGeminiRequestWithHeaders
+var doGeminiRequestFn = func(ctx context.Context, endpoint, body string, headers map[string]string, proxyURL string,
+	onLine func(string) error) (int, []byte, int64, []string, http.Header, error) {
+	return doGeminiRequestWithHeaders(ctx, endpoint, body, headers, proxyURL, onLine)
+}
 
-func doGeminiRequest(endpoint, body string, headers map[string]string, proxyURL string,
+func doGeminiRequest(ctx context.Context, endpoint, body string, headers map[string]string, proxyURL string,
 	onLine func(string) error) (int, []byte, int64, []string, error) {
-	status, raw, ttfb, sc, _, err := doGeminiRequestWithHeaders(endpoint, body, headers, proxyURL, onLine)
+	status, raw, ttfb, sc, _, err := doGeminiRequestWithHeaders(ctx, endpoint, body, headers, proxyURL, onLine)
 	return status, raw, ttfb, sc, err
 }
 
-func doGeminiRequestWithHeaders(endpoint, body string, headers map[string]string, proxyURL string,
+func doGeminiRequestWithHeaders(ctx context.Context, endpoint, body string, headers map[string]string, proxyURL string,
 	onLine func(string) error) (int, []byte, int64, []string, http.Header, error) {
 	sendAt := time.Now()
 	idle := time.Duration(rtCfg().StreamIdleTimeoutSec) * time.Second
 	if proxyURL != "" {
-		req, err := http.NewRequest("POST", endpoint, strings.NewReader(body))
+		req, err := http.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(body))
 		if err != nil {
 			return 0, nil, 0, nil, nil, err
 		}
@@ -1588,7 +1800,7 @@ func doGeminiRequestWithHeaders(endpoint, body string, headers map[string]string
 		return resp.StatusCode, raw, ttfb, resp.Header.Values("Set-Cookie"), resp.Header.Clone(), nil
 	}
 
-	req, err := fhttp.NewRequest("POST", endpoint, strings.NewReader(body))
+	req, err := fhttp.NewRequestWithContext(ctx, "POST", endpoint, strings.NewReader(body))
 	if err != nil {
 		return 0, nil, 0, nil, nil, err
 	}

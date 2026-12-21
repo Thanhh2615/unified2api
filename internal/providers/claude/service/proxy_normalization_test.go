@@ -1,6 +1,7 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -51,7 +52,7 @@ func TestClaudeFallbackProxyNormalizesPoolMarkersAndConnect502FailsClosed(t *tes
 	if cl502.proxyErr != nil {
 		t.Fatalf("NewClaudeAI(proxy502) init error: %v", cl502.proxyErr)
 	}
-	if _, err := cl502.GetUserInfo(); err == nil || !strings.Contains(err.Error(), "502") {
+	if _, err := cl502.GetUserInfo(context.Background()); err == nil || !strings.Contains(err.Error(), "502") {
 		t.Fatalf("GetUserInfo via 502 CONNECT proxy = %v, want non-200 502 error", err)
 	} else if classifyRefreshFailure(err) != refreshOutcomeTransient {
 		t.Fatalf("classifyRefreshFailure(CONNECT 502) = %v, want refreshOutcomeTransient", classifyRefreshFailure(err))

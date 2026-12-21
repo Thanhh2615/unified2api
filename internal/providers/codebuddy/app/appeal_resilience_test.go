@@ -513,3 +513,35 @@ func TestQuickAppealFallsBackToPortalFeedbackOn404(t *testing.T) {
 		t.Fatalf("expected portal fallback success, got %+v (paths=%v)", res, paths)
 	}
 }
+
+func TestCodeBuddyFailoverHardeningIdempotentRefreshAndHTTP200JSONError(t *testing.T) {
+	pool := NewAccountPool([]Account{
+		{ID: "acct-1", Name: "one", AuthKind: AuthKindOAuth, AccessToken: "old-a", RefreshToken: "old-r", Enabled: true},
+		{ID: "acct-2", Name: "two", AuthKind: AuthKindOAuth, AccessToken: "tok-2", Enabled: true},
+	})
+	refreshed := Account{ID: "acct-1", AuthKind: AuthKindOAuth, AccessToken: "new-a", RefreshToken: "new-r"}
+	if _, ok := pool.ApplyRefreshedAccount(Account{ID: "acct-1", AuthKind: AuthKindOAuth, AccessToken: "old-a", RefreshToken: "old-r"}, refreshed); !ok {
+		t.Fatal("first ApplyRefreshedAccount should succeed")
+	}
+	// Sibling singleflight goroutine presenting stale expected tokens when current already equals refreshed must succeed idempotently.
+	if got, ok := pool.ApplyRefreshedAccount(Account{ID: "acct-1", AuthKind: AuthKindOAuth, AccessToken: "old-a", RefreshToken: "old-r"}, refreshed); !ok || got.AccessToken != "new-a" {
+		t.Fatalf("second identical ApplyRefreshedAccount should be idempotent, got ok=%v tok=%q", ok, got.AccessToken)
+	}
+
+	// HTTP 200 JSON error body with zero SSE data: lines must return error instead of empty success.
+	if _, err := collectSSEResponse(strings.NewReader(`{"code":11140,"msg":"request illegal"}`), "gpt-5", nil); err == nil {
+		t.Fatal("expected collectSSEResponse to reject HTTP 200 JSON error body")
+	}
+
+	// Non-11140 403 and 402 must apply cooldown and clear sticky session bindings.
+	pool.BindSession("sess-403", "acct-1")
+	pool.RecordFailure("acct-1", http.StatusForbidden, "forbidden", 0)
+	a1, _ := pool.Get("acct-1")
+	if a1.CooldownUntil == nil || !a1.CooldownUntil.After(time.Now().UTC()) {
+		t.Fatalf("expected 403 cooldown on acct-1, got %+v", a1.CooldownUntil)
+	}
+	cands := pool.PickCandidatesForSession("", AccountScope{}, "sess-403")
+	if len(cands) != 1 || cands[0].ID != "acct-2" {
+		t.Fatalf("expected failover to acct-2 after 403 cleared sticky, got %+v", cands)
+	}
+}

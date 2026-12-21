@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -48,6 +49,12 @@ var (
 // never left under an old fingerprint after Google advances it: concurrent
 // duplicates and forks start fresh instead of mutating the same upstream turn.
 func convTake(keys []string) (*convState, int) {
+	var expired []*convState
+	defer func() { // 在解锁之后跑
+		for _, st := range expired {
+			convRetire(st, convExpiredWhy())
+		}
+	}()
 	convMu.Lock()
 	defer convMu.Unlock()
 	for i := len(keys) - 2; i >= 0; i-- {
@@ -57,6 +64,7 @@ func convTake(keys []string) (*convState, int) {
 		}
 		delete(convStore, keys[i])
 		if time.Since(st.updated) > convTTL {
+			expired = append(expired, st)
 			continue
 		}
 		copy := *st
@@ -70,10 +78,20 @@ func convPut(key string, st *convState) {
 	if key == "" {
 		return
 	}
+	var dropped []retiredConv
+	defer func() { // 在解锁之后跑
+		for i := range dropped {
+			convRetire(&dropped[i].st, dropped[i].why)
+		}
+	}()
 	convMu.Lock()
 	defer convMu.Unlock()
 	snapshot := *st
 	snapshot.updated = time.Now()
+	// 同一段历史另起了一路新会话、回答又一模一样（重新生成时旧头已被取走），键相同，旧的那路被顶掉。
+	if old, ok := convStore[key]; ok && old.cid != snapshot.cid {
+		dropped = append(dropped, retiredConv{*old, "被同一段历史的新会话顶掉"})
+	}
 	convStore[key] = &snapshot
 	if len(convStore) > convMax {
 		// 简单淘汰：删掉过期的；还超就删最旧的一小批。
@@ -83,6 +101,7 @@ func convPut(key string, st *convState) {
 		for k, v := range convStore {
 			if time.Since(v.updated) > convTTL {
 				delete(convStore, k)
+				dropped = append(dropped, retiredConv{*v, convExpiredWhy()})
 				continue
 			}
 			if first || v.updated.Before(oldestT) {
@@ -90,9 +109,94 @@ func convPut(key string, st *convState) {
 			}
 		}
 		if len(convStore) > convMax && oldestK != "" {
+			dropped = append(dropped, retiredConv{*convStore[oldestK], fmt.Sprintf("会话数超过 %d，淘汰最旧的", convMax)})
 			delete(convStore, oldestK)
 		}
 	}
+}
+
+// convSweep 清掉过期的会话状态。过期的本来也续接不上，以前要等 convTake 碰到它、或总数超
+// convMax 才删；开着自动删会话时，网页上那条要等到这里才删得掉（#128）。调度器每分钟跑一次。
+func convSweep() {
+	var expired []*convState
+	convMu.Lock()
+	for k, v := range convStore {
+		if time.Since(v.updated) > convTTL {
+			delete(convStore, k)
+			expired = append(expired, v)
+		}
+	}
+	convMu.Unlock()
+	for _, st := range expired {
+		convRetire(st, convExpiredWhy())
+	}
+}
+
+func convExpiredWhy() string {
+	return fmt.Sprintf("空闲超过 %d 分钟", int(convTTL.Minutes()))
+}
+
+// retiredConv 是一路不会再续接的会话：过期了、被淘汰或被顶掉、续接失败。
+type retiredConv struct {
+	st  convState
+	why string
+}
+
+var (
+	convRetireCh   = make(chan retiredConv, 512)
+	convRetireOnce sync.Once
+	// convRetireGap：两次删除之间隔一会儿，一次扫出一批过期会话时别一下子全打出去。
+	convRetireGap = time.Second
+)
+
+// convRetire：开了「自动删网页会话」时，把一路不再续接的多轮会话交给后台，删掉网页上那条（#128）。
+// 多轮会话要靠服务端留着才能续接，出完结果不能像单轮那样马上删，只能等它不会再续接了再删。
+// 只管池里的号、拿到过 cid 的：匿名会话没有 accountID、也不落账号，首轮就失败的没有 cid。
+// 不阻塞，队列满了就不删、记日志。别在拿着 convMu 的时候调。
+func convRetire(st *convState, why string) {
+	if st == nil || st.cid == "" || st.accountID == 0 || !rtCfg().AutoDeleteConversation {
+		return
+	}
+	convRetireOnce.Do(func() { go convRetireWorker() })
+	select {
+	case convRetireCh <- retiredConv{*st, why}:
+	default:
+		logf("[conv-autodel] 待删队列满了，会话 %s 留着", st.cid)
+	}
+}
+
+func convRetireWorker() {
+	for r := range convRetireCh {
+		deleteRetiredConv(r.st, r.why)
+		time.Sleep(convRetireGap)
+	}
+}
+
+// deleteRetiredConv 用账号现在的 cookie 删：会话可能是一个多小时前建的，1PSIDTS 早就换过了。
+// 号已经从池里删掉或停用了就不删。走账号绑定的出口、占一个出口名额，跟发对话一样。
+func deleteRetiredConv(st convState, why string) {
+	a := accountByID(st.accountID)
+	if a == nil || a.Status != "enabled" {
+		logf("[conv-autodel] 账号 #%d 不在池里或已停用，会话 %s 留着", st.accountID, st.cid)
+		return
+	}
+	prefer := a.ProxyID
+	if prefer == 0 {
+		prefer = st.proxyID
+	}
+	p, ok, err := acquireSlot(prefer)
+	if !ok {
+		logf("[conv-autodel] 拿不到出口，会话 %s 留着：%v", st.cid, err)
+		return
+	}
+	defer releaseSlot(p.ID)
+	xsrf, err := getXSRF(a.Cookie, a.AuthUser, p.URL)
+	if err != nil {
+		logf("[conv-autodel] 账号 #%d 取不到 XSRF，会话 %s 留着：%v", a.ID, st.cid, err)
+		return
+	}
+	logf("[conv-autodel] 账号 #%d 的多轮会话 %s %s，删掉", a.ID, st.cid, why)
+	deleteConversation(st.cid, a.Cookie, extractSAPISID(a.Cookie), xsrf, p.URL, a.AuthUser)
 }
 
 // canonicalMessages retains the semantic message structure, including tools.
@@ -281,8 +385,11 @@ func convXSRF(conv *convState, proxyURL string) (string, error) {
 // streamGenerateConv 发一路会话的一轮。turn==0 是首轮（建会话），>0 是续接（只发新消息）。
 // 整条会话绑定 conv.cookie / conv.proxyID，中途不换号不换出口。成功后回填 conv 的
 // cid/rid/rcid/tok26 和 turn+1，供下一轮续接。
-func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
+func streamGenerateConv(ctx context.Context, prompt string, mc ModelConfig, conv *convState,
 	onDelta, onReasoning func(string)) (*StreamResult, error) {
+	if err := ctx.Err(); err != nil {
+		return &StreamResult{}, err
+	}
 	if conv.accountID > 0 {
 		now := time.Now()
 		if a := accountByID(conv.accountID); a != nil && a.CooldownUntil > now.Unix() {
@@ -299,7 +406,8 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	}
 	p, slotOK, slotErr := acquireSlot(conv.proxyID)
 	if !slotOK {
-		return &StreamResult{}, slotErr
+		// 带上会话的号：账号是 0 的失败记录在面板上显示成「匿名」（#138）
+		return &StreamResult{AccountID: conv.accountID}, slotErr
 	}
 	defer releaseSlot(p.ID)
 	proxyURL := p.URL
@@ -325,6 +433,9 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	if conv.isLogin && conv.cookie != "" {
 		tok, err := convXSRF(conv, proxyURL)
 		if err != nil {
+			if pickedOK && xsrfErrBlamesExit(err) {
+				recordProxyResult(p.ID, false, err.Error())
+			}
 			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, err
 		}
 		xsrf = tok
@@ -366,6 +477,11 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	tier := 0
 	if conv.isLogin {
 		tier = accountTier(conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
+		noteAccountTier(conv.accountID, tier)
+	}
+	// 多轮不转附件。免费号 / 匿名超过上下文上限就报错；付费号只受正文硬上限管，callGeminiConv 判过了。
+	if e := freeContextError(prompt, conv.isLogin, tier); e != nil {
+		return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, e
 	}
 	applyNoHangSlots(inner, mc.Mode, conv.isLogin, tier, tw)
 
@@ -429,8 +545,11 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 	t0 := time.Now()
 	var lastErr error
 	for attempt := 0; attempt < rtCfg().RetryAttempts; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID}, err
+		}
 		sentCookie := geminiHeaders["Cookie"]
-		statusCode, raw, ttfb, setCookie, respHeaders, err := doGeminiRequestFn(endpoint, body, geminiHeaders, proxyURL, lineCB)
+		statusCode, raw, ttfb, setCookie, respHeaders, err := doGeminiRequestFn(ctx, endpoint, body, geminiHeaders, proxyURL, lineCB)
 		if len(setCookie) > 0 && sentCookie != "" {
 			if conv.accountID > 0 {
 				if merged, changed := mergeAndUpdateAccountCookie(conv.accountID, sentCookie, conv.authuser, setCookie); changed {
@@ -440,12 +559,21 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 				conv.cookie = mergeSetCookieWithSnapshot(conv.cookie, sentCookie, setCookie)
 			}
 		}
+		if cerr := ctx.Err(); cerr != nil {
+			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID,
+				Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, cerr
+		}
 		// 降级：同一个号重试还是降级，直接交给上层（见 gemini.go 同一处）。
 		var mde *ModelDowngradedError
 		if errors.As(err, &mde) {
 			return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID,
 				UpstreamModel: mde.Reported, TotalMs: time.Since(t0).Milliseconds(),
 				Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, err
+		}
+		if err == nil && statusCode == 200 && upstreamRejectedTooLarge(string(raw), len(prompt)) {
+			logf("[conv] 上游嫌请求太大直接拒了（正文 %d 字节），不重试", len(prompt))
+			lastErr = &PromptTooLongError{Bytes: len(prompt), HasCookie: conv.isLogin, Kind: limitUpstreamRejected}
+			break
 		}
 		if err != nil || statusCode != 200 || !hasContentFrame(string(raw)) {
 			if err == nil && statusCode == 200 {
@@ -491,7 +619,10 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 				if errors.Is(err, errUpstreamFailureReply) {
 					logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, err)
 				}
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+				if serr := sleepGeminiContext(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second); serr != nil {
+					return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID,
+						Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, serr
+				}
 			}
 			continue
 		}
@@ -503,7 +634,10 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 			}
 			if attempt < rtCfg().RetryAttempts-1 {
 				logf("retry %d/%d: %v", attempt+1, rtCfg().RetryAttempts, lastErr)
-				time.Sleep(time.Duration(rtCfg().RetryDelaySec) * time.Second)
+				if serr := sleepGeminiContext(ctx, time.Duration(rtCfg().RetryDelaySec)*time.Second); serr != nil {
+					return &StreamResult{ProxyID: p.ID, ProxyName: p.Name, AccountID: conv.accountID,
+						Emitted: tracker.emitted, EmittedReasoning: rtracker.emitted}, serr
+				}
 			}
 			continue
 		}
@@ -536,7 +670,7 @@ func streamGenerateConv(prompt string, mc ModelConfig, conv *convState,
 			TTFBMs:           ttfb,
 			TotalMs:          time.Since(t0).Milliseconds(),
 		}
-		fetchUnrequestedMedia(mc, result, conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
+		fetchUnrequestedMedia(ctx, mc, result, conv.cookie, conv.sapisid, xsrf, proxyURL, conv.authuser)
 		return result, nil
 	}
 	return &StreamResult{
@@ -561,6 +695,13 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	if len(options) > 0 {
 		opt = options[0]
 	}
+	ctx := opt.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, &StreamResult{}, err
+	}
 	scope := convScopeKey(mc, tools, toolChoice, opt.requestScope)
 	conv, prefixLen := convTake(convPrefixKeys(messages, scope, opt.normalizeToolIDs))
 	fresh := conv == nil
@@ -575,30 +716,43 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		prompt = buildPrompt(messages[prefixLen:], nil, nil)
 		logf("[conv] resuming turn=%d sending %d bytes (new_messages=%d)", conv.turn, len(prompt), len(messages)-prefixLen)
 	}
+	// 多轮不转附件，正文超过硬上限就报错。挑号之前判，免得白占一个号。
+	if len(prompt) > promptInlineMaxBytes {
+		return "", nil, &StreamResult{}, &PromptTooLongError{
+			Kind: limitInlineMax, Bytes: len(prompt), Budget: promptInlineMaxBytes, HasCookie: hasCookie()}
+	}
 
 	// strict_model 换号只对新会话做：续接的会话绑死在原来的号上，降级了只记冷却、
 	// 报错作废这路会话，客户端重试时当新会话全量重发，自然挑到别的号。
 	exclude := map[int64]bool{}
 	var res *StreamResult
 	var err error
-	for try := 0; try < maxCookieTries; try++ {
+	fallbackUsed := false
+	limit := effectiveCookieTryLimit()
+	for try := 0; try < limit; try++ {
+		if err := ctx.Err(); err != nil {
+			return "", nil, res, err
+		}
 		if fresh {
 			conv = &convState{}
-			// 有 cookie 池就用登录号（能力更全），否则匿名（首轮就地拿 session cookie）。
-			// #20 匿名优先：模型不需要登录态时不占号（多轮已被 gate 限成无图无工具，附件
-			// 恒无，所以第二个参数传 false）。必须在调用前短路：挑号会更新
-			// last_used_at，调了不用等于白占一轮。
-			if !anonFirstEligible(mc, false) {
-				a, _, perr := pickAccountForModel(mc, exclude)
+			// With a cookie pool prefer a logged-in account (more capable), otherwise
+			// anonymous. #20 anonymous-first: when the model does not need a login,
+			// do not occupy an account. Short-circuit before picking: picking updates
+			// last_used_at, so picking without using wastes a turn.
+			if !anonFirstEligible(mc, false) || tokensExceed(prompt, freeContextTokens) {
+				a, _, perr := pickAccountForModel(mc, skipFreeAccountsFor(prompt, exclude))
 				if perr != nil {
-					// 换号时已经没号可挑：上一个号是取不到 XSRF，就报它，别说成降级
 					var unusable *convAccountUnusableError
 					if try > 0 && errors.As(err, &unusable) {
 						break
 					}
+					// 上一个号是免费号、正文超了它的上限：报这个超长
+					var ptl *PromptTooLongError
+					if try > 0 && errors.As(err, &ptl) {
+						break
+					}
 					var last *ModelDowngradedError
 					if try > 0 && errors.As(err, &last) {
-						// 换号时已经没号可挑：报上一个号真实的降级，补上解冻时间
 						var nextMDE *ModelDowngradedError
 						if errors.As(perr, &nextMDE) {
 							last.RetryAfter = nextMDE.RetryAfter
@@ -617,19 +771,30 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 				}
 			}
 		}
-		res, err = runConversationTurn(prompt, mc, conv, onDelta, onReasoning)
-		// 新会话的号取不到 XSRF（convXSRF 里已记过失败）：排除它，换下一个号。
+		res, err = runConversationTurn(ctx, prompt, mc, conv, onDelta, onReasoning)
+		if cerr := ctx.Err(); cerr != nil {
+			return "", nil, res, cerr
+		}
+		preEmit := res == nil || (res.Emitted == "" && res.EmittedReasoning == "")
 		var unusable *convAccountUnusableError
 		if fresh && errors.As(err, &unusable) && unusable.AccountID > 0 {
 			exclude[unusable.AccountID] = true
 			continue
 		}
 		var rle *RateLimitError
-		if fresh && errors.As(err, &rle) && conv.accountID > 0 && (res == nil || (res.Emitted == "" && res.EmittedReasoning == "")) {
+		if fresh && errors.As(err, &rle) && conv.accountID > 0 && preEmit {
 			exclude[conv.accountID] = true
-			if try < maxCookieTries-1 {
+			if try < limit-1 {
 				continue
 			}
+		}
+		if !fresh && err != nil && preEmit && !fallbackUsed && conv.accountID > 0 {
+			fallbackUsed = true
+			exclude[conv.accountID] = true
+			fresh = true
+			prompt, _ = messagesToPrompt(messages, tools, toolChoice)
+			logf("[conv] continuation failed pre-emit on account #%d; falling back to fresh session", conv.accountID)
+			continue
 		}
 		if !retryOnAnotherAccount(res, err, mc, exclude) || !fresh {
 			break
@@ -638,6 +803,8 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 	if err != nil {
 		// The old head was consumed before generation; an ambiguous failure must
 		// not restore it because the upstream may already have advanced.
+		// 客户端重试会另起新会话，这一路就废了。首轮失败的没有 cid，convRetire 不管。
+		convRetire(conv, "续接失败")
 		return "", nil, res, err
 	}
 	text := extractResponseText(res.Raw)
@@ -657,9 +824,18 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 				"Output ONLY a single valid ```tool_call``` JSON block with properly escaped strings, and no other text.",
 			dropped,
 		)
-		retryRes, retryErr := runConversationTurn(repairPrompt, mc, conv, nil, nil)
-		if retryErr != nil && waitForAccountPacing(retryErr) {
-			retryRes, retryErr = runConversationTurn(repairPrompt, mc, conv, nil, nil)
+		retryRes, retryErr := runConversationTurn(ctx, repairPrompt, mc, conv, nil, nil)
+		if cerr := ctx.Err(); cerr != nil {
+			return "", nil, retryRes, cerr
+		}
+		if retryErr != nil {
+			waited, werr := waitForAccountPacing(ctx, retryErr)
+			if werr != nil {
+				return "", nil, retryRes, werr
+			}
+			if waited {
+				retryRes, retryErr = runConversationTurn(ctx, repairPrompt, mc, conv, nil, nil)
+			}
 		}
 		if retryErr == nil {
 			retryText := extractResponseText(retryRes.Raw)
@@ -683,9 +859,11 @@ func callGeminiConv(messages []map[string]interface{}, mc ModelConfig,
 		}
 	}
 	if text == "" && len(toolCalls) == 0 && dropped != "" {
+		convRetire(conv, "回复里只有解析不了的 tool_call")
 		return "", nil, res, fmt.Errorf("upstream reply had only an unparseable tool_call block (%s; raw %d bytes)", dropped, len(res.Raw))
 	}
 	if text == "" && len(toolCalls) == 0 {
+		convRetire(conv, "回复没有内容")
 		return "", nil, res, fmt.Errorf("upstream returned no content frame (raw %d bytes)", len(res.Raw))
 	}
 	// Save the exact logical assistant turn, including tool calls. Only the new

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -496,6 +497,7 @@ func geminiCandidate(parts []interface{}, finish string) map[string]interface{} 
 // prepareGemini 是 generateContent / streamGenerateContent 共用的前半段：
 // 解析、选模型、收图、拼 prompt。出错时已经写好响应。
 type geminiCall struct {
+	ctx          context.Context
 	req          *geminiAPIRequest
 	modelName    string
 	modelCfg     ModelConfig
@@ -538,7 +540,7 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 		writeGeminiError(w, 400, "contents is empty")
 		return nil, false
 	}
-	return &geminiCall{req: req, modelName: modelName, modelCfg: modelCfg, messages: messages,
+	return &geminiCall{ctx: r.Context(), req: req, modelName: modelName, modelCfg: modelCfg, messages: messages,
 		tools: tools, toolChoice: toolChoice, images: images, prompt: prompt, latest: latest,
 		requestScope: conversationRequestScope(r, "", "")}, true
 }
@@ -547,9 +549,9 @@ func prepareGemini(w http.ResponseWriter, r *http.Request, model string) (*gemin
 func (g *geminiCall) run(onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
 	if rtCfg().MultiTurn && len(g.images) == 0 && g.modelCfg.Tool == 0 {
 		return callGeminiConv(g.messages, g.modelCfg, g.tools, g.toolChoice, onDelta, onReasoning,
-			conversationOptions{requestScope: g.requestScope, normalizeToolIDs: true})
+			conversationOptions{ctx: g.ctx, requestScope: g.requestScope, normalizeToolIDs: true})
 	}
-	return callGemini(g.prompt, g.latest, g.modelCfg, g.tools, g.images, onDelta, onReasoning)
+	return callGemini(g.ctx, g.prompt, g.latest, g.modelCfg, g.tools, g.images, onDelta, onReasoning)
 }
 
 // runGeminiCall 是调上游那一步，测试里替换成桩。

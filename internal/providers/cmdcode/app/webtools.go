@@ -149,7 +149,7 @@ func (c *CCClient) sendWebTool(ctx context.Context, path string, body []byte, sc
 	var minRetryWait time.Duration
 	allRateLimitOrQuota := true
 	for _, acct := range pool.AcquireOrderScoped("", scope, qLookup) {
-		respBody, err := c.doWebToolPost(ctx, path, body, acct.KeyValue(), c.effectiveZDR(ctx, acct), sessionID)
+		respBody, err := c.doWebToolPost(ctx, path, body, acct.KeyValue(), c.effectiveZDR(ctx, acct), c.effectiveMoatCredits(ctx, acct), sessionID)
 		if err == nil {
 			acct.RecordSuccess()
 			return respBody, nil
@@ -176,7 +176,7 @@ func (c *CCClient) sendWebTool(ctx context.Context, path string, body []byte, sc
 	return nil, c.exhaustedPoolError(scope, qLookup)
 }
 
-func (c *CCClient) doWebToolPost(ctx context.Context, path string, body []byte, apiKey, zdr, sessionID string) ([]byte, error) {
+func (c *CCClient) doWebToolPost(ctx context.Context, path string, body []byte, apiKey, zdr, moatCredits, sessionID string) ([]byte, error) {
 	targetURL := strings.TrimRight(c.BaseURLValue(), "/") + path
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(body))
 	if err != nil {
@@ -186,6 +186,9 @@ func (c *CCClient) doWebToolPost(ctx context.Context, path string, body []byte, 
 	setCCGenerateHeaders(httpReq.Header, apiKey, sessionID)
 	if zdr != "" {
 		httpReq.Header.Set("X-Cmd-Zdr", zdr)
+	}
+	if moatCredits != "" {
+		httpReq.Header.Set("X-Cmd-Moat-Credits", moatCredits)
 	}
 
 	client := c.Client

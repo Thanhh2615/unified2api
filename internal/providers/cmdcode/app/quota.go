@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -52,6 +53,33 @@ type QuotaUsage struct {
 	PeriodBasis    string   `json:"period_basis,omitempty"`
 }
 
+// QuotaMoatDiscount is one model-level member discount for a MOAT account.
+type QuotaMoatDiscount struct {
+	ModelID    string  `json:"model_id"`
+	PercentOff float64 `json:"percent_off"`
+}
+
+// QuotaMoat captures MOAT membership and member discount metadata returned by
+// /v1/billing/credits (credits.moat) or /v1/whoami (moat).
+type QuotaMoat struct {
+	Interval          string              `json:"interval,omitempty"`
+	CurrentPeriodEnd  *time.Time          `json:"current_period_end,omitempty"`
+	CancelAtPeriodEnd bool                `json:"cancel_at_period_end,omitempty"`
+	SavingsTotalUsd   float64             `json:"savings_total_usd,omitempty"`
+	Discounts         []QuotaMoatDiscount `json:"discounts,omitempty"`
+}
+
+// HasMoat reports whether the account snapshot indicates MOAT membership.
+func (q *QuotaSnapshot) HasMoat() bool {
+	if q == nil {
+		return false
+	}
+	if q.Moat != nil {
+		return true
+	}
+	return q.Plan != nil && strings.Contains(strings.ToLower(q.Plan.PlanID), "moat")
+}
+
 // QuotaSnapshot is one account's cached quota state stored in usage.json.
 type QuotaSnapshot struct {
 	OrgID            string       `json:"org_id,omitempty"`
@@ -67,6 +95,7 @@ type QuotaSnapshot struct {
 	BelowThreshold   bool         `json:"below_threshold,omitempty"`
 	CreditThreshold  *float64     `json:"credit_threshold,omitempty"`
 	Plan             *QuotaPlan   `json:"plan,omitempty"`
+	Moat             *QuotaMoat   `json:"moat,omitempty"`
 	Usage            *QuotaUsage  `json:"usage,omitempty"`
 
 	LastChecked *time.Time `json:"last_checked,omitempty"`
@@ -192,6 +221,12 @@ func (q *QuotaSnapshot) effectiveExceeded() string {
 	return ""
 }
 
+const staleBlockedSnapshotTTL = 15 * time.Minute
+
+func (q *QuotaSnapshot) staleWithoutReset(now time.Time) bool {
+	return q.LastChecked != nil && now.Sub(*q.LastChecked) >= staleBlockedSnapshotTTL
+}
+
 func (q *QuotaSnapshot) BlockedAt(now time.Time) (bool, time.Time) {
 	if q == nil {
 		return false, time.Time{}
@@ -204,7 +239,9 @@ func (q *QuotaSnapshot) BlockedAt(now time.Time) (bool, time.Time) {
 			continue
 		}
 		if w.ResetAt == nil {
-			activeWindow = true
+			if !q.staleWithoutReset(now) {
+				activeWindow = true
+			}
 			continue
 		}
 		if w.ResetAt.After(now) {
@@ -234,11 +271,11 @@ func (q *QuotaSnapshot) BlockedAt(now time.Time) (bool, time.Time) {
 				return true, *named.ResetAt
 			}
 			expiredWindow = true
-		} else {
+		} else if !q.staleWithoutReset(now) {
 			return true, time.Time{}
 		}
 	}
-	if q.Limited && !expiredWindow {
+	if q.Limited && !expiredWindow && !q.staleWithoutReset(now) {
 		return true, time.Time{}
 	}
 	return false, time.Time{}
@@ -503,9 +540,49 @@ func parseQuotaUsage(raw map[string]any) *QuotaUsage {
 	}
 }
 
+func parseQuotaMoat(raw map[string]any) *QuotaMoat {
+	if raw == nil {
+		return nil
+	}
+	moat := &QuotaMoat{
+		CurrentPeriodEnd:  timeField(raw, "currentPeriodEnd", "current_period_end"),
+		CancelAtPeriodEnd: boolField(raw, "cancelAtPeriodEnd", "cancel_at_period_end"),
+	}
+	switch strings.ToLower(strings.TrimSpace(strField(raw, "interval"))) {
+	case "month":
+		moat.Interval = "month"
+	case "year":
+		moat.Interval = "year"
+	}
+	if savings, ok := numField(raw, "savingsTotalUsd", "savings_total_usd"); ok && !math.IsNaN(savings) && !math.IsInf(savings, 0) && savings > 0 {
+		moat.SavingsTotalUsd = savings
+	}
+	if rawDiscounts, ok := raw["discounts"].([]any); ok {
+		for _, item := range rawDiscounts {
+			entry := obj(item)
+			if entry == nil {
+				continue
+			}
+			modelID := strings.TrimSpace(strField(entry, "modelId", "model_id"))
+			if modelID == "" {
+				continue
+			}
+			pct, ok := numField(entry, "percentOff", "percent_off")
+			if !ok || math.IsNaN(pct) || math.IsInf(pct, 0) || math.Trunc(pct) != pct || pct < 1 || pct > 99 {
+				continue
+			}
+			moat.Discounts = append(moat.Discounts, QuotaMoatDiscount{
+				ModelID:    modelID,
+				PercentOff: pct,
+			})
+		}
+	}
+	return moat
+}
+
 func snapshotHasData(q *QuotaSnapshot) bool {
 	return q.MonthlyCredits != nil || q.PurchasedCredits != nil || q.FreeCredits != nil ||
-		q.FiveHour != nil || q.Daily != nil || q.Weekly != nil || q.Plan != nil || q.Usage != nil
+		q.FiveHour != nil || q.Daily != nil || q.Weekly != nil || q.Plan != nil || q.Moat != nil || q.Usage != nil
 }
 
 type quotaHTTPError struct {
@@ -586,13 +663,21 @@ func fetchQuotaSnapshot(ctx context.Context, client *http.Client, baseURL, apiKe
 		}
 		failures = append(failures, "whoami: "+err.Error())
 	} else {
+		whoData := obj(who["data"])
 		org := mapField(who, "org")
 		if org == nil {
-			org = mapField(obj(who["data"]), "org")
+			org = mapField(whoData, "org")
 		}
 		orgID = strField(org, "id")
 		snap.OrgID = orgID
 		snap.OrgName = strField(org, "name")
+		moatRaw := mapField(who, "moat")
+		if moatRaw == nil {
+			moatRaw = mapField(whoData, "moat")
+		}
+		if moatRaw != nil {
+			snap.Moat = parseQuotaMoat(moatRaw)
+		}
 	}
 
 	planIDFallback := ""
@@ -622,6 +707,16 @@ func fetchQuotaSnapshot(ctx context.Context, client *http.Client, baseURL, apiKe
 			snap.BelowThreshold = boolField(credits, "belowThreshold", "below_threshold")
 			snap.CreditThreshold = numPtr(credits, "creditThreshold", "credit_threshold")
 			planIDFallback = strField(credits, "planId", "plan_id")
+			if moatRaw := mapField(credits, "moat"); moatRaw != nil {
+				snap.Moat = parseQuotaMoat(moatRaw)
+			}
+		}
+		if snap.Moat == nil {
+			if moatRaw := mapField(creditsResp, "moat"); moatRaw != nil {
+				snap.Moat = parseQuotaMoat(moatRaw)
+			} else if moatRaw := mapField(root, "moat"); moatRaw != nil {
+				snap.Moat = parseQuotaMoat(moatRaw)
+			}
 		}
 		if windows != nil {
 			snap.Limited = boolField(windows, "limited")

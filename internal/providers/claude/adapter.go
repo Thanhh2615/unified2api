@@ -93,6 +93,7 @@ func defaultSettings() claudeconfig.Settings {
 		WebPort:                    8789,
 		WebUCHost:                  defaultUCHost,
 		StatusCheckIntervalSeconds: 21600,
+		RetryCount:                 3,
 		ChatDelete:                 true,
 		MaxChatHistoryLength:       12000,
 	}

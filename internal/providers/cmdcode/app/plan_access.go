@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// Official command-code@1.96.2 plan rank order.
+// Official command-code@1.100.0 plan rank order.
 var planRankOrder = []string{
 	"individual-go",
 	"individual-go-v1",
@@ -95,7 +95,7 @@ func PlanMatchesScope(planID, scopePlan string) bool {
 	return false
 }
 
-// ModelAllowedForQuota implements official command-code@1.96.2 evaluateModelAccess
+// ModelAllowedForQuota implements official command-code@1.100.0 evaluateModelAccess
 // against an account's cached QuotaSnapshot.
 func ModelAllowedForQuota(m ModelInfo, snap *QuotaSnapshot) bool {
 	if snap != nil && ((snap.PurchasedCredits != nil && *snap.PurchasedCredits > 0) ||
@@ -183,6 +183,35 @@ func PoolIntersectModels(snaps []*QuotaSnapshot, catalog []ModelInfo) map[string
 		}
 		if ok {
 			allowed[m.ID] = true
+		}
+	}
+	return allowed
+}
+
+// PoolUnionModels returns the set of non-hidden model IDs allowed by at least
+// one account snapshot carrying plan or credit info. It returns nil when no
+// account has quota info yet so callers do not hide all models before refresh.
+func PoolUnionModels(snaps []*QuotaSnapshot, catalog []ModelInfo) map[string]bool {
+	active := make([]*QuotaSnapshot, 0, len(snaps))
+	for _, s := range snaps {
+		if snapshotHasPlanOrCreditInfo(s) {
+			active = append(active, s)
+		}
+	}
+	if len(active) == 0 {
+		return nil
+	}
+
+	allowed := make(map[string]bool, len(catalog))
+	for _, m := range catalog {
+		if m.Hidden {
+			continue
+		}
+		for _, s := range active {
+			if ModelAllowedForQuota(m, s) {
+				allowed[m.ID] = true
+				break
+			}
 		}
 	}
 	return allowed

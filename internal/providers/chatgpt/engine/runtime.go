@@ -627,7 +627,14 @@ func (rt *Runtime) RefreshAccount(ctx context.Context, id string, force bool) (A
 	}
 	refreshed, changed, err := rt.oauth.RefreshAccountToken(ctx, acct, force)
 	if err != nil {
-		rt.repo.RecordFailure(ctx, acct.ID, StatusError, err.Error())
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			rt.logWarnf("[ChatGPT] Token refresh canceled; account kept | Account = %s", accountDisplayLabel(acct))
+		} else if isTransientError(err) {
+			rt.repo.MarkCooldown(acct.ID, time.Now().UTC().Add(2*time.Minute))
+			rt.repo.RecordFailure(ctx, acct.ID, "", err.Error())
+		} else {
+			rt.repo.RecordFailure(ctx, acct.ID, StatusError, err.Error())
+		}
 		rt.logErrf("[ChatGPT] Token refresh failed | Account = %s | Error = %v", accountDisplayLabel(acct), err)
 		return acct, false, err
 	}

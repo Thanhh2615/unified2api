@@ -672,7 +672,7 @@ func (g *gatewayRouter) forwardWithCrossFailover(w http.ResponseWriter, r *http.
 			probe := newFailoverResponseWriter(w, string(target.ID()), "")
 			forwarded := cloneGatewayRequest(r, r.URL.Path, body, rec)
 			target.GatewayHandler().ServeHTTP(probe, forwarded)
-			if probe.committed || probe.statusCode < http.StatusInternalServerError {
+			if probe.committed || !shouldCrossFailoverStatus(probe.statusCode) {
 				if !probe.committed {
 					probe.commitPassthrough()
 				}
@@ -705,7 +705,7 @@ func (g *gatewayRouter) forwardWithCrossFailover(w http.ResponseWriter, r *http.
 		probe := newFailoverResponseWriter(w, string(target.ID()), compHeader)
 		forwarded := cloneGatewayRequest(r, r.URL.Path, candBody, rec)
 		target.GatewayHandler().ServeHTTP(probe, forwarded)
-		if probe.committed || probe.statusCode < http.StatusInternalServerError {
+		if probe.committed || !shouldCrossFailoverStatus(probe.statusCode) {
 			if !probe.committed {
 				probe.commitPassthrough()
 			}
@@ -1273,12 +1273,16 @@ func (f *failoverResponseWriter) Header() http.Header {
 	return f.header
 }
 
+func shouldCrossFailoverStatus(code int) bool {
+	return code >= http.StatusInternalServerError || code == http.StatusTooManyRequests
+}
+
 func (f *failoverResponseWriter) WriteHeader(code int) {
 	if f.committed || f.suppressed {
 		return
 	}
 	f.statusCode = code
-	if code >= http.StatusInternalServerError {
+	if shouldCrossFailoverStatus(code) {
 		f.suppressed = true
 		return
 	}

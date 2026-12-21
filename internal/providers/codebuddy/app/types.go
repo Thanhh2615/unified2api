@@ -15,7 +15,7 @@ import (
 
 const (
 	Version             = "1.0.0"
-	MaxChatRequestBytes = 20 << 20
+	MaxChatRequestBytes = 32 << 20
 	CodeBuddyCLIVersion = "2.165.0"
 	WorkBuddyVersion    = "5.9.3"
 	CodeBuddyUserAgent  = "CLI/2.165.0 CodeBuddy/2.165.0"

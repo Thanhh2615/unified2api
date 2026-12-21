@@ -508,9 +508,9 @@ func TestCCClientHeadersZDRSessionToolChoiceCacheAndFailover(t *testing.T) {
 	}
 }
 
-func TestCCCLIVersionPinnedAt1962(t *testing.T) {
-	if ccCLIVersion != "1.96.2" {
-		t.Fatalf("ccCLIVersion = %q, want 1.96.2", ccCLIVersion)
+func TestCCCLIVersionPinnedAt11000(t *testing.T) {
+	if ccCLIVersion != "1.100.0" {
+		t.Fatalf("ccCLIVersion = %q, want 1.100.0", ccCLIVersion)
 	}
 }
 
@@ -604,13 +604,13 @@ func TestCCClientSendUpgradeRequiredSkipsFailoverAndFailureRecording(t *testing.
 	}
 	foundWarn := false
 	for _, line := range logs {
-		if strings.Contains(line, "[CmdCode] [WARN]") && strings.Contains(line, "current=1.96.2") && strings.Contains(line, "min_version=") && strings.Contains(line, "1.97.0") {
+		if strings.Contains(line, "[CmdCode] [WARN]") && strings.Contains(line, "current=1.100.0") && strings.Contains(line, "min_version=") && strings.Contains(line, "1.97.0") {
 			foundWarn = true
 			break
 		}
 	}
 	if !foundWarn {
-		t.Fatalf("expected [CmdCode] [WARN] upgrade log with current=1.96.2 and min_version=1.97.0, got logs=%v", logs)
+		t.Fatalf("expected [CmdCode] [WARN] upgrade log with current=1.100.0 and min_version=1.97.0, got logs=%v", logs)
 	}
 }
 

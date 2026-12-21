@@ -1,6 +1,8 @@
 package service
 
 import (
+	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -309,7 +311,7 @@ func TestDispatcherComplete429FailoverCleanupAndFailFast(t *testing.T) {
 	apiIndexLock.Unlock()
 
 	var gotText strings.Builder
-	res, err := (Dispatcher{}).Complete("claude-sonnet-4-6", Prompt{Text: "hi"}, func(s string) { gotText.WriteString(s) })
+	res, err := (Dispatcher{}).Complete(context.Background(), "claude-sonnet-4-6", Prompt{Text: "hi"}, func(s string) { gotText.WriteString(s) })
 	if err != nil {
 		t.Fatalf("expected failover from c1 (429) to c2 even with RetryCount=0, got err=%v", err)
 	}
@@ -331,7 +333,7 @@ func TestDispatcherComplete429FailoverCleanupAndFailFast(t *testing.T) {
 
 	// Now rate-limit c2 as well, then ensure a third call fails fast with 0 HTTP calls.
 	c2Should429.Store(true)
-	_, err = (Dispatcher{}).Complete("claude-sonnet-4-6", Prompt{Text: "second"}, nil)
+	_, err = (Dispatcher{}).Complete(context.Background(), "claude-sonnet-4-6", Prompt{Text: "second"}, nil)
 	if err == nil {
 		t.Fatal("expected error when c2 also returns 429")
 	}
@@ -348,7 +350,7 @@ func TestDispatcherComplete429FailoverCleanupAndFailFast(t *testing.T) {
 	}
 
 	c2CallsBefore := c2Calls.Load()
-	_, err = (Dispatcher{}).Complete("claude-sonnet-4-6", Prompt{Text: "third"}, nil)
+	_, err = (Dispatcher{}).Complete(context.Background(), "claude-sonnet-4-6", Prompt{Text: "third"}, nil)
 	if err == nil {
 		t.Fatal("expected fail-fast 429 when all accounts are rate limited")
 	}
@@ -358,4 +360,229 @@ func TestDispatcherComplete429FailoverCleanupAndFailFast(t *testing.T) {
 	if c2Calls.Load() != c2CallsBefore {
 		t.Fatalf("fail-fast should make 0 HTTP calls, saw %d new calls on c2", c2Calls.Load()-c2CallsBefore)
 	}
+}
+
+func TestDispatcherOffloadToContextTxtPreservesToolAnchorInline(t *testing.T) {
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "app.db")
+	if err := repository.InitDB(dbPath); err != nil {
+		t.Fatal(err)
+	}
+	config.LoadEmbedded(dir, dbPath, config.Settings{RetryCount: 1, ChatDelete: false, MaxChatHistoryLength: 1000}, func(config.Settings) error {
+		return nil
+	})
+	t.Cleanup(func() {
+		apiIndexLock.Lock()
+		apiIndexes = map[string]int{}
+		apiClients = map[string]*accountClient{}
+		apiIndexLock.Unlock()
+		resetAccountRateLimitsForTest()
+		_ = repository.CloseDB()
+	})
+
+	models := []repository.AccountModel{{ID: "claude-sonnet-4-6", Name: "Sonnet", Thinking: true}}
+	if err := repository.UpsertAccount(&repository.Account{
+		Email: "ctx@example.com", OrgUUID: "org-ctx", Status: "active", SubscriptionPlan: "claude_pro",
+		Cookies: map[string]string{"sessionKey": "k-ctx"}, Models: models,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	var sentBody string
+	httpClient := &fakeClaudeHTTPClient{
+		fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+			switch {
+			case req.Method == fhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/chat_conversations"):
+				return &fhttp.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader(`{"uuid":"conv-ctx"}`))}, nil
+			case req.Method == fhttp.MethodPost && strings.HasSuffix(req.URL.Path, "/completion"):
+				raw, _ := io.ReadAll(req.Body)
+				sentBody = string(raw)
+				sse := "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"<final_answer>ok</final_answer>\"}}\n\n"
+				return &fhttp.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(sse))}, nil
+			default:
+				return &fhttp.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			}
+		},
+	}
+	apiIndexLock.Lock()
+	apiClients["ctx@example.com"] = &accountClient{ClaudeAI: &ClaudeAI{orgUUID: "org-ctx", client: httpClient, headers: map[string]string{}, modeSet: true}, sessionKey: "k-ctx", ready: true}
+	apiIndexLock.Unlock()
+
+	prompt := Prompt{
+		Text:       strings.Repeat("history line\n", 200),
+		ToolAnchor: "Use <tool_calls> or <final_answer>. Available tools: read_file, run_command.",
+		LatestUser: "inspect rotation logic",
+	}
+	if _, err := (Dispatcher{}).Complete(context.Background(), "claude-sonnet-4-6", prompt, nil); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	var payload struct {
+		Prompt string `json:"prompt"`
+	}
+	if err := json.Unmarshal([]byte(sentBody), &payload); err != nil {
+		t.Fatalf("failed decoding completion payload: %v", err)
+	}
+	for _, want := range []string{"context.txt", "<tool_calls>", "read_file", "inspect rotation logic"} {
+		if !strings.Contains(payload.Prompt, want) {
+			t.Fatalf("expected inline prompt to preserve %q when offloading to context.txt; got: %s", want, payload.Prompt)
+		}
+	}
+}
+
+func TestDispatcherHardeningUpload429AuthAndBusySkip(t *testing.T) {
+	setup := func(t *testing.T, retryCount int, emails ...string) map[string]uint {
+		t.Helper()
+		dir := t.TempDir()
+		dbPath := filepath.Join(dir, "app.db")
+		if err := repository.InitDB(dbPath); err != nil {
+			t.Fatal(err)
+		}
+		config.LoadEmbedded(dir, dbPath, config.Settings{RetryCount: retryCount, ChatDelete: false, MaxChatHistoryLength: 12000}, func(config.Settings) error {
+			return nil
+		})
+		t.Cleanup(func() {
+			apiIndexLock.Lock()
+			apiIndexes = map[string]int{}
+			apiClients = map[string]*accountClient{}
+			apiIndexLock.Unlock()
+			resetAccountRateLimitsForTest()
+			_ = repository.CloseDB()
+		})
+		models := []repository.AccountModel{{ID: "claude-sonnet-4-6", Name: "Sonnet", Thinking: true}}
+		for i, email := range emails {
+			if err := repository.UpsertAccount(&repository.Account{
+				Email: email, OrgUUID: "org-" + strconv.Itoa(i+1), Status: "active", SubscriptionPlan: "claude_pro",
+				Cookies: map[string]string{"sessionKey": "k-" + strconv.Itoa(i+1)}, Models: models,
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		ids := map[string]uint{}
+		for _, a := range repository.LoadAccounts() {
+			ids[a.Email] = a.ID
+		}
+		return ids
+	}
+
+	t.Run("UploadFile403FailsOverToNextAccount", func(t *testing.T) {
+		setup(t, 0, "u1@example.com", "u2@example.com")
+		u1HTTP := &fakeClaudeHTTPClient{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+			if strings.HasSuffix(req.URL.Path, "/upload") {
+				return &fhttp.Response{StatusCode: 403, Body: io.NopCloser(strings.NewReader(`{"error":"forbidden"}`))}, nil
+			}
+			return &fhttp.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+		}}
+		u2HTTP := &fakeClaudeHTTPClient{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+			switch {
+			case strings.HasSuffix(req.URL.Path, "/upload"):
+				return &fhttp.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(`{"file_uuid":"f-2"}`))}, nil
+			case strings.HasSuffix(req.URL.Path, "/chat_conversations"):
+				return &fhttp.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader(`{"uuid":"c-2"}`))}, nil
+			case strings.HasSuffix(req.URL.Path, "/completion"):
+				return &fhttp.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"img ok\"}}\n\n"))}, nil
+			default:
+				return &fhttp.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			}
+		}}
+		apiIndexLock.Lock()
+		apiClients["u1@example.com"] = &accountClient{ClaudeAI: &ClaudeAI{orgUUID: "org-1", client: u1HTTP, headers: map[string]string{}, modeSet: true}, sessionKey: "k-1", ready: true}
+		apiClients["u2@example.com"] = &accountClient{ClaudeAI: &ClaudeAI{orgUUID: "org-2", client: u2HTTP, headers: map[string]string{}, modeSet: true}, sessionKey: "k-2", ready: true}
+		apiIndexLock.Unlock()
+
+		var out strings.Builder
+		res, err := (Dispatcher{}).Complete(context.Background(), "claude-sonnet-4-6", Prompt{Text: "describe", Images: []string{"AQID"}}, func(s string) { out.WriteString(s) })
+		if err != nil {
+			t.Fatalf("expected UploadFile 403 failover to u2, got err=%v", err)
+		}
+		if res.Account != "u2@example.com" || out.String() != "img ok" {
+			t.Fatalf("unexpected result: account=%q text=%q", res.Account, out.String())
+		}
+		apiIndexLock.Lock()
+		u1Ready := apiClients["u1@example.com"].ready
+		apiIndexLock.Unlock()
+		if u1Ready {
+			t.Fatal("expected 403 to reset lease.ready=false so Cloudflare session re-warms")
+		}
+	})
+
+	t.Run("Detects429OnCreateConversationAndCoolsDown", func(t *testing.T) {
+		ids := setup(t, 0, "r1@example.com", "r2@example.com")
+		r1HTTP := &fakeClaudeHTTPClient{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+			return &fhttp.Response{
+				StatusCode: 429,
+				Header:     fhttp.Header{"Retry-After": {"120"}},
+				Body:       io.NopCloser(strings.NewReader(`{"error":"rate_limit"}`)),
+			}, nil
+		}}
+		r2HTTP := &fakeClaudeHTTPClient{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+			switch {
+			case strings.HasSuffix(req.URL.Path, "/chat_conversations"):
+				return &fhttp.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader(`{"uuid":"c-r2"}`))}, nil
+			case strings.HasSuffix(req.URL.Path, "/completion"):
+				return &fhttp.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"r2 ok\"}}\n\n"))}, nil
+			default:
+				return &fhttp.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("{}"))}, nil
+			}
+		}}
+		apiIndexLock.Lock()
+		apiClients["r1@example.com"] = &accountClient{ClaudeAI: &ClaudeAI{orgUUID: "org-1", client: r1HTTP, headers: map[string]string{}, modeSet: true}, sessionKey: "k-1", ready: true}
+		apiClients["r2@example.com"] = &accountClient{ClaudeAI: &ClaudeAI{orgUUID: "org-2", client: r2HTTP, headers: map[string]string{}, modeSet: true}, sessionKey: "k-2", ready: true}
+		apiIndexLock.Unlock()
+
+		res, err := (Dispatcher{}).Complete(context.Background(), "claude-sonnet-4-6", Prompt{Text: "hi"}, nil)
+		if err != nil || res.Account != "r2@example.com" {
+			t.Fatalf("expected failover to r2 on CreateConversation 429, got res=%+v err=%v", res, err)
+		}
+		apiIndexLock.Lock()
+		until := apiRateLimits[ids["r1@example.com"]]
+		apiIndexLock.Unlock()
+		if !until.After(time.Now().UTC().Add(30 * time.Second)) {
+			t.Fatalf("expected r1 cooled down after CreateConversation 429, got until=%v", until)
+		}
+	})
+
+	t.Run("SkipsBusyLockedAccountWhenIdleExists", func(t *testing.T) {
+		setup(t, 1, "b1@example.com", "b2@example.com")
+		b1Lease := &accountClient{ClaudeAI: &ClaudeAI{orgUUID: "org-1", headers: map[string]string{}, modeSet: true}, sessionKey: "k-1", ready: true}
+		b2Lease := &accountClient{ClaudeAI: &ClaudeAI{orgUUID: "org-2", headers: map[string]string{}, modeSet: true}, sessionKey: "k-2", ready: true}
+		b1Lease.busy.Store(1)
+		apiIndexLock.Lock()
+		apiClients["b1@example.com"] = b1Lease
+		apiClients["b2@example.com"] = b2Lease
+		apiIndexLock.Unlock()
+
+		picked, _ := pickAPIAccountExcluding("claude-sonnet-4-6", nil, nil, time.Now().UTC())
+		if picked == nil || picked.Email != "b2@example.com" {
+			t.Fatalf("expected idle b2 picked before busy b1, got %+v", picked)
+		}
+	})
+
+	t.Run("TraversesMoreThan9Accounts", func(t *testing.T) {
+		emails := make([]string, 10)
+		for i := range emails {
+			emails[i] = "m" + strconv.Itoa(i+1) + "@example.com"
+		}
+		setup(t, 0, emails...)
+		apiIndexLock.Lock()
+		for i, email := range emails {
+			idx := i
+			httpCli := &fakeClaudeHTTPClient{fn: func(req *fhttp.Request) (*fhttp.Response, error) {
+				if idx < 9 {
+					return &fhttp.Response{StatusCode: 429, Header: fhttp.Header{"Retry-After": {"60"}}, Body: io.NopCloser(strings.NewReader(`{"error":"rl"}`))}, nil
+				}
+				if strings.HasSuffix(req.URL.Path, "/chat_conversations") {
+					return &fhttp.Response{StatusCode: 201, Body: io.NopCloser(strings.NewReader(`{"uuid":"c-10"}`))}, nil
+				}
+				return &fhttp.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader("data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"tenth ok\"}}\n\n"))}, nil
+			}}
+			apiClients[email] = &accountClient{ClaudeAI: &ClaudeAI{orgUUID: "org-" + strconv.Itoa(idx+1), client: httpCli, headers: map[string]string{}, modeSet: true}, sessionKey: "k-" + strconv.Itoa(idx+1), ready: true}
+		}
+		apiIndexLock.Unlock()
+
+		var out strings.Builder
+		res, err := (Dispatcher{}).Complete(context.Background(), "claude-sonnet-4-6", Prompt{Text: "hi"}, func(s string) { out.WriteString(s) })
+		if err != nil || res.Account != "m10@example.com" || out.String() != "tenth ok" {
+			t.Fatalf("expected traversal to 10th healthy account, got res=%+v out=%q err=%v", res, out.String(), err)
+		}
+	})
 }

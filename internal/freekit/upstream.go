@@ -48,11 +48,20 @@ type UpstreamStream interface {
 // SanitizedError is a client-safe upstream failure carrying status, class,
 // vendor code, and a secret-redacted truncated message (never raw bodies).
 type SanitizedError struct {
-	StatusCode int           `json:"status_code"`
-	Class      ErrorClass    `json:"error_class"`
-	Code       string        `json:"code,omitempty"`
-	Message    string        `json:"message"`
-	RetryAfter time.Duration `json:"-"`
+	StatusCode     int               `json:"status_code"`
+	Class          ErrorClass        `json:"error_class"`
+	Code           string            `json:"code,omitempty"`
+	Message        string            `json:"message"`
+	RetryAfter     time.Duration     `json:"-"`
+	Classification *ErrorDisposition `json:"-"`
+}
+
+// ErrorDisposition preserves key-pool routing flags across sanitization.
+type ErrorDisposition struct {
+	Retryable   bool
+	PenalizeKey bool
+	ModelScoped bool
+	DailyQuota  bool
 }
 
 func (e *SanitizedError) Error() string {
@@ -198,9 +207,15 @@ func inferErrorStatusFromBody(body []byte, headers http.Header) int {
 	if code := int(gjson.GetBytes(body, "status").Int()); code >= 400 && code <= 599 {
 		return code
 	}
+	cfCode := int(gjson.GetBytes(body, "errors.0.code").Int())
+	if cfCode == 4006 {
+		return http.StatusTooManyRequests
+	}
 	errCode := strings.ToLower(gjson.GetBytes(body, "error.code").String())
 	errMsg := strings.ToLower(gjson.GetBytes(body, "error.message").String())
-	if strings.Contains(errCode, "rate_limit") || strings.Contains(errMsg, "rate limit") || strings.Contains(errMsg, "quota") {
+	cfMsg := strings.ToLower(gjson.GetBytes(body, "errors.0.message").String())
+	if strings.Contains(errCode, "rate_limit") || strings.Contains(errMsg, "rate limit") || strings.Contains(errMsg, "quota") ||
+		strings.Contains(cfMsg, "neuron") || strings.Contains(cfMsg, "daily") || strings.Contains(cfMsg, "rate limit") {
 		return http.StatusTooManyRequests
 	}
 	if strings.Contains(errCode, "auth") || strings.Contains(errCode, "invalid_api_key") || strings.Contains(errMsg, "unauthorized") {
@@ -227,6 +242,12 @@ func sanitizeClassifiedError(ce ClassifiedError, status int, redactor *security.
 		Code:       code,
 		Message:    msg,
 		RetryAfter: ce.RetryAfter,
+		Classification: &ErrorDisposition{
+			Retryable:   ce.Retryable,
+			PenalizeKey: ce.PenalizeKey,
+			ModelScoped: ce.ModelScoped,
+			DailyQuota:  ce.DailyQuota,
+		},
 	}
 }
 

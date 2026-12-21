@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -34,7 +35,7 @@ type Message struct {
 }
 
 type Runner interface {
-	Complete(string, service.Prompt, func(string)) (service.CompletionResult, error)
+	Complete(context.Context, string, service.Prompt, func(string)) (service.CompletionResult, error)
 }
 
 // 调用链：协议 Handler -> 归一化 Message -> 构造 Prompt -> Runner -> 协议响应。
@@ -66,7 +67,9 @@ func buildPrompt(messages []Message, images []string, tools []map[string]any, pa
 			}
 		}
 		prompt = buildToolPrompt(cleaned, tools, parallel)
-		prompt.Text += toolChoiceInstruction(toolChoice)
+		choice := toolChoiceInstruction(toolChoice)
+		prompt.Text += choice
+		prompt.ToolAnchor += choice
 	} else {
 		var text strings.Builder
 		for _, message := range messages {
@@ -81,6 +84,7 @@ func buildPrompt(messages []Message, images []string, tools []map[string]any, pa
 			text.WriteString("\n\n")
 		}
 		prompt.Text = text.String()
+		prompt.LatestUser = latestUserText(messages)
 	}
 	var err error
 	prompt.Images, err = prepareImages(images)
@@ -111,7 +115,7 @@ func sanitizeSystemPrompt(text string) string {
 	return strings.TrimSpace(text)
 }
 
-func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, emit func(string)) (string, repository.TextUsage, error) {
+func runAndCollect(ctx context.Context, endpoint, model string, stream bool, prompt service.Prompt, emit func(string)) (string, repository.TextUsage, error) {
 	start := time.Now()
 	firstTokenMs := int64(0)
 	firstSeen := false
@@ -130,7 +134,7 @@ func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, e
 			emit(text)
 		}
 	}
-	res, err := runner.Complete(model, prompt, func(text string) {
+	res, err := runner.Complete(ctx, model, prompt, func(text string) {
 		write(filter.push(text, false))
 	})
 	write(filter.push("", true))
@@ -140,7 +144,7 @@ func runAndCollect(endpoint, model string, stream bool, prompt service.Prompt, e
 }
 
 func runNonStream(c *gin.Context, endpoint, model string, prompt service.Prompt) (string, repository.TextUsage, bool) {
-	text, usage, err := runAndCollect(endpoint, model, false, prompt, nil)
+	text, usage, err := runAndCollect(c.Request.Context(), endpoint, model, false, prompt, nil)
 	if err != nil {
 		code := http.StatusBadGateway
 		var upstream *service.CompletionError

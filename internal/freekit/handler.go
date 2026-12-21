@@ -47,6 +47,27 @@ func MarkStreamCommitted(err error) error {
 	return &streamCommittedErr{err: err}
 }
 
+type prefetchedStream struct {
+	first StreamDelta
+	sent  bool
+	inner UpstreamStream
+}
+
+func (p *prefetchedStream) Next() (StreamDelta, error) {
+	if !p.sent {
+		p.sent = true
+		return p.first, nil
+	}
+	return p.inner.Next()
+}
+
+func (p *prefetchedStream) Close() error {
+	if p.inner != nil {
+		return p.inner.Close()
+	}
+	return nil
+}
+
 func (rt *Runtime) buildGatewayHandler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/models", rt.handleGatewayModels)
@@ -159,9 +180,22 @@ func (rt *Runtime) handleGatewayInference(w http.ResponseWriter, r *http.Request
 				return nil, err
 			}
 			if req.Stream && res.Stream != nil {
-				committed = true
 				defer res.Stream.Close()
-				u, streamErr := writeProtocolStream(w, proto, res.Stream, req.Model)
+				firstDelta, firstErr := res.Stream.Next()
+				if firstErr != nil {
+					if errors.Is(firstErr, io.EOF) {
+						return nil, &UpstreamCallError{
+							Classified: ClassifiedError{Class: ErrClassUnavailable, StatusCode: http.StatusBadGateway, Retryable: true, PenalizeKey: true, Message: "upstream closed stream before first event"},
+							Sanitized:  &SanitizedError{StatusCode: http.StatusBadGateway, Class: ErrClassUnavailable, Code: "empty_stream", Message: "upstream closed stream before first event"},
+						}
+					}
+					return nil, firstErr
+				}
+				if firstDelta.Error != nil {
+					return nil, firstDelta.Error
+				}
+				committed = true
+				u, streamErr := writeProtocolStream(w, proto, &prefetchedStream{first: firstDelta, inner: res.Stream}, req.Model)
 				usedUsage = u
 				if streamErr != nil {
 					return u, MarkStreamCommitted(streamErr)
@@ -202,6 +236,10 @@ func (rt *Runtime) handleGatewayInference(w http.ResponseWriter, r *http.Request
 
 	if errors.Is(callErr, context.Canceled) {
 		writeProtocolError(w, proto, 499, "request_canceled", "client_canceled", "client canceled request", 0)
+		return
+	}
+	if errors.Is(callErr, context.DeadlineExceeded) {
+		writeProtocolError(w, proto, http.StatusGatewayTimeout, "timeout_error", "request_timeout", "request deadline exceeded", 0)
 		return
 	}
 
@@ -267,23 +305,14 @@ func (rt *Runtime) DoWithFailover(
 		}
 	}
 
-	candidates, wait := rt.pool.AcquireOrder(AcquireOptions{
+	acquireOpts := AcquireOptions{
 		Model:         model,
 		SessionID:     sessionID,
 		AllowedKeyIDs: resolvedIDs,
 		ScopeEnforced: scopeEnforced,
-	})
-	if len(candidates) == 0 {
-		if wait > 0 {
-			rt.logRejectedRequest(protocol, model, http.StatusTooManyRequests, "all eligible keys are currently capped or cooling down", fmt.Sprintf("[FreeKit/%s] rejected request: all eligible keys on cooldown (retry_after=%ds)", rt.spec.ID, max(1, int(wait.Seconds()))))
-			return 0, "", "", wait, &SanitizedError{
-				StatusCode: http.StatusTooManyRequests,
-				Class:      ErrClassRateLimited,
-				Code:       "rate_limit_exceeded",
-				Message:    "all eligible keys are currently capped or cooling down",
-				RetryAfter: wait,
-			}
-		}
+	}
+	poolSize := rt.pool.PoolSizeScoped(resolvedIDs, scopeEnforced)
+	if poolSize == 0 {
 		rt.logRejectedRequest(protocol, model, http.StatusServiceUnavailable, "no enabled upstream keys configured", fmt.Sprintf("[FreeKit/%s] rejected request: no enabled keys available", rt.spec.ID))
 		return 0, "", "", 0, &ProtocolError{
 			StatusCode: http.StatusServiceUnavailable,
@@ -292,6 +321,7 @@ func (rt *Runtime) DoWithFailover(
 			Message:    "no enabled upstream keys configured",
 		}
 	}
+	maxAttempts := max(MaxAttemptsPerRequest, min(poolSize, 24))
 
 	sessionHash := SessionHash(sessionID)
 	maxWait := rt.retryAfterMaxCap()
@@ -302,9 +332,53 @@ func (rt *Runtime) DoWithFailover(
 	var lastErr error
 	var lastStatus int
 	var allBusy bool
+	excluded := make(map[string]bool, min(poolSize, maxAttempts))
 
-	for _, cand := range candidates {
-		release, ok := rt.pool.AcquireSlot(cand.ID, model)
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			errKind := context.Canceled
+			status := 499
+			detail := fmt.Sprintf("[FreeKit/%s] client canceled", rt.spec.ID)
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				errKind = context.DeadlineExceeded
+				status = http.StatusGatewayTimeout
+				detail = fmt.Sprintf("[FreeKit/%s] request deadline exceeded", rt.spec.ID)
+			}
+			rt.logs.Append(LogEntry{
+				ProviderID: rt.spec.ID,
+				Protocol:   protocol,
+				Model:      model,
+				Status:     status,
+				LatencyMS:  time.Since(loopStart).Milliseconds(),
+				Hops:       hops,
+				KeyName:    lastKeyName,
+				QuotaGroup: lastQuotaGroup,
+				Detail:     detail,
+				Trace:      trace,
+			})
+			return hops, lastKeyName, lastQuotaGroup, 0, errKind
+		}
+
+		cand, found, wait := rt.pool.AcquireNext(acquireOpts, excluded)
+		if !found {
+			if attempt == 0 && len(excluded) == 0 && wait > 0 {
+				rt.logRejectedRequest(protocol, model, http.StatusTooManyRequests, "all eligible keys are currently capped or cooling down", fmt.Sprintf("[FreeKit/%s] rejected request: all eligible keys on cooldown (retry_after=%ds)", rt.spec.ID, max(1, int(wait.Seconds()))))
+				return 0, "", "", wait, &SanitizedError{
+					StatusCode: http.StatusTooManyRequests,
+					Class:      ErrClassRateLimited,
+					Code:       "rate_limit_exceeded",
+					Message:    "all eligible keys are currently capped or cooling down",
+					RetryAfter: wait,
+				}
+			}
+			if wait > 0 {
+				retryAfter = minPositiveDuration(retryAfter, wait)
+			}
+			break
+		}
+		excluded[cand.ID] = true
+
+		release, ok := rt.pool.AcquireSlotWithRollback(cand.ID, model)
 		if !ok {
 			allBusy = true
 			continue
@@ -323,7 +397,10 @@ func (rt *Runtime) DoWithFailover(
 		}
 		client, proxyID, pErr := rt.proxyClient(ctx, cfg.ProxyMode, cand.ProxyID, stickyKey)
 		if pErr != nil {
-			release()
+			release(false)
+			if strings.TrimSpace(cand.ProxyID) != "" {
+				rt.pool.MarkKeyCooldown(cand.ID, 60*time.Second, "pinned proxy unavailable")
+			}
 			trace = append(trace, fmt.Sprintf("hop %d key=%s proxy_error=%s", hops, lastKeyName, pErr.Error()))
 			lastStatus = http.StatusBadGateway
 			lastErr = &SanitizedError{
@@ -338,7 +415,7 @@ func (rt *Runtime) DoWithFailover(
 		attemptStart := time.Now()
 		_, callErr := fn(callCtx, client, cfg.BaseURL, cand)
 		if callErr == nil {
-			release()
+			release(true)
 			if proxyID != "" && rt.sharedHub != nil && rt.sharedHub.ProxyManager() != nil {
 				rt.sharedHub.ProxyManager().ReportSuccess(proxyID)
 			}
@@ -360,7 +437,7 @@ func (rt *Runtime) DoWithFailover(
 			return hops, lastKeyName, lastQuotaGroup, 0, nil
 		}
 
-		release()
+		release(true)
 
 		// Committed mid-stream errors cannot retry or touch headers.
 		var committedErr *streamCommittedErr
@@ -382,22 +459,33 @@ func (rt *Runtime) DoWithFailover(
 			return hops, lastKeyName, lastQuotaGroup, 0, committedErr
 		}
 
-		// Client context cancellation NEVER penalizes keys or proxies.
-		if errors.Is(callErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
-			trace = append(trace, fmt.Sprintf("hop %d key=%s canceled", hops, lastKeyName))
+		// Client cancellation or request deadline NEVER penalizes keys or proxies.
+		if errors.Is(callErr, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) ||
+			errors.Is(callErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+			errKind := context.Canceled
+			status := 499
+			traceMsg := fmt.Sprintf("hop %d key=%s canceled", hops, lastKeyName)
+			detail := fmt.Sprintf("[FreeKit/%s] client canceled", rt.spec.ID)
+			if errors.Is(callErr, context.DeadlineExceeded) || errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				errKind = context.DeadlineExceeded
+				status = http.StatusGatewayTimeout
+				traceMsg = fmt.Sprintf("hop %d key=%s deadline_exceeded", hops, lastKeyName)
+				detail = fmt.Sprintf("[FreeKit/%s] request deadline exceeded", rt.spec.ID)
+			}
+			trace = append(trace, traceMsg)
 			rt.logs.Append(LogEntry{
 				ProviderID: rt.spec.ID,
 				Protocol:   protocol,
 				Model:      model,
-				Status:     499,
+				Status:     status,
 				LatencyMS:  time.Since(loopStart).Milliseconds(),
 				Hops:       hops,
 				KeyName:    lastKeyName,
 				QuotaGroup: lastQuotaGroup,
-				Detail:     fmt.Sprintf("[FreeKit/%s] client canceled", rt.spec.ID),
+				Detail:     detail,
 				Trace:      trace,
 			})
-			return hops, lastKeyName, lastQuotaGroup, 0, context.Canceled
+			return hops, lastKeyName, lastQuotaGroup, 0, errKind
 		}
 
 		ce, se := unwrapUpstreamError(callErr, rt.redactor)
@@ -424,7 +512,7 @@ func (rt *Runtime) DoWithFailover(
 	}
 
 	if lastErr == nil && allBusy {
-		wait = rt.pool.AllCappedRetryAfter(model, resolvedIDs, scopeEnforced)
+		wait := rt.pool.AllCappedRetryAfter(model, resolvedIDs, scopeEnforced)
 		if wait <= 0 {
 			wait = time.Second
 		}
@@ -583,6 +671,12 @@ func unwrapUpstreamError(err error, redactor *security.Redactor) (ClassifiedErro
 			RetryAfter:  se.RetryAfter,
 			Code:        se.Code,
 			Message:     se.Message,
+		}
+		if se.Classification != nil {
+			ce.Retryable = se.Classification.Retryable
+			ce.PenalizeKey = se.Classification.PenalizeKey
+			ce.ModelScoped = se.Classification.ModelScoped
+			ce.DailyQuota = se.Classification.DailyQuota
 		}
 		return ce, se
 	}

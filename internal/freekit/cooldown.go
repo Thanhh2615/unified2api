@@ -182,29 +182,48 @@ func ClassifyUpstreamError(providerID string, status int, headers http.Header, b
 				Message:     msg,
 			}
 		}
-		// 403 is an entitlement verdict, not a credential verdict: try the next
-		// key, but never raise an auth strike or a cooldown on this one.
+		// Non-daily 403 cools the failing key down so subsequent calls skip it without burning an auth strike.
+		wait := parsedWait
+		if wait <= 0 {
+			wait = 5 * time.Minute
+		}
 		return ClassifiedError{
 			Class:       ErrClassForbidden,
 			StatusCode:  status,
 			Retryable:   true,
-			PenalizeKey: false,
+			PenalizeKey: true,
+			RetryAfter:  wait,
 			Code:        code,
 			Message:     msg,
 		}
 
 	case http.StatusPaymentRequired: // 402
+		wait := parsedWait
+		if wait <= 0 {
+			wait = 30 * time.Minute
+		}
 		return ClassifiedError{
 			Class:       ErrClassQuotaExhausted,
 			StatusCode:  status,
 			Retryable:   true,
 			PenalizeKey: true,
-			RetryAfter:  parsedWait,
+			RetryAfter:  wait,
 			Code:        code,
 			Message:     msg,
 		}
 
 	case http.StatusNotFound: // 404 (e.g. OpenRouter data policy / unknown model)
+		if providerID == ProviderOpenRouter && strings.Contains(lowerBody, "data policy") {
+			return ClassifiedError{
+				Class:       ErrClassForbidden,
+				StatusCode:  status,
+				Retryable:   true,
+				PenalizeKey: true,
+				RetryAfter:  10 * time.Minute,
+				Code:        code,
+				Message:     msg,
+			}
+		}
 		return ClassifiedError{
 			Class:       ErrClassBadRequest,
 			StatusCode:  status,
@@ -311,7 +330,7 @@ func ClassifyUpstreamError(providerID string, status int, headers http.Header, b
 				StatusCode:  status,
 				Retryable:   true,
 				PenalizeKey: true,
-				ModelScoped: false,
+				ModelScoped: true,
 				RetryAfter:  parsedWait,
 				Code:        code,
 				Message:     msg,

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"log/slog"
 	"net/http"
@@ -141,7 +142,7 @@ func TestGeminiV436LogsZeroCJKOrEmoji(t *testing.T) {
 			Artifacts:     []MediaArtifact{{Mime: "image/png", Data: png}},
 		}, nil
 	})
-	if _, _, _, err := callGemini("a cat", "a cat", Models["gemini-image"], nil, nil, nil, nil); err != nil {
+	if _, _, _, err := callGemini(context.Background(), "a cat", "a cat", Models["gemini-image"], nil, nil, nil, nil); err != nil {
 		t.Fatalf("callGemini fallback failed: %v", err)
 	}
 

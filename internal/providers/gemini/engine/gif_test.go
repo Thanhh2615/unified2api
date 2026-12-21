@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"os"
@@ -82,7 +83,7 @@ func TestFetchGIFArtifacts(t *testing.T) {
 		[]string{gifHistory(t, otherTurn, generating), gifHistory(t, otherTurn, ready)},
 		map[string][]byte{mine: gif, preview: []byte("RIFF....WEBP"), other: gif})
 
-	arts, err := fetchGIFArtifacts("c_gif", "r_mine", "", "", "", "", 0)
+	arts, err := fetchGIFArtifacts(context.Background(), "c_gif", "r_mine", "", "", "", "", 0)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +99,7 @@ func TestFetchGIFArtifacts(t *testing.T) {
 
 func TestFetchGIFArtifactsRefusal(t *testing.T) {
 	withGIFStubs(t, []string{gifHistory(t, gifTurn("r_mine", "I can't make that GIF."))}, nil)
-	_, err := fetchGIFArtifacts("c_gif", "r_mine", "", "", "", "", 0)
+	_, err := fetchGIFArtifacts(context.Background(), "c_gif", "r_mine", "", "", "", "", 0)
 	if err == nil || !strings.Contains(err.Error(), "I can't make that GIF.") {
 		t.Fatalf("err = %v", err)
 	}

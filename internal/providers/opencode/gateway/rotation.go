@@ -132,7 +132,7 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
 		if g.cfg.GoOAuth == nil && g.goNodes != nil {
 			c := g.goNodes.CursorFor(ids.Session)
 			goCursor = &c
-			keyCap = max(min(g.goNodes.Len(), max(g.cfg.Retry.MaxAttempts, 1)), 1)
+			keyCap = max(min(g.goNodes.Len(), 16), 1)
 		}
 		for ctx.Err() == nil {
 			total++
@@ -193,9 +193,9 @@ func (g *Gateway) handleRotation(w http.ResponseWriter, r *http.Request, externa
 			}
 			if result.quota {
 				quotaAttempts++
-				// On HTTP 429 with multiple Go keys, try remaining un-rate-limited
-				// Go keys before pausing the model across the whole rotation group.
-				if g.cfg.GoOAuth == nil && result.status == http.StatusTooManyRequests && quotaAttempts < keyCap && g.goNodes != nil && g.goNodes.NextAvailableAfter(time.Now().UTC()).IsZero() {
+				// On quota/rate-limit errors with multiple Go keys, try remaining
+				// un-rate-limited Go keys before pausing the model across the rotation group.
+				if g.cfg.GoOAuth == nil && quotaAttempts < keyCap && g.goNodes != nil && g.goNodes.NextAvailableAfter(time.Now().UTC()).IsZero() {
 					continue
 				}
 				g.rotation.Fail(token, result.pause, result.reason)

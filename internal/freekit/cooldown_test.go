@@ -82,8 +82,8 @@ func TestClassifyUpstreamErrorOpenRouterAndCloudflareScope(t *testing.T) {
 		now,
 		5*time.Minute,
 	)
-	if or429.Class != ErrClassRateLimited || or429.DailyQuota || or429.ModelScoped {
-		t.Fatalf("openrouter non-daily 429 = %+v, want account-scoped model_scoped=false", or429)
+	if or429.Class != ErrClassRateLimited || or429.DailyQuota || !or429.ModelScoped {
+		t.Fatalf("openrouter non-daily 429 = %+v, want model-scoped model_scoped=true", or429)
 	}
 
 	cf429 := ClassifyUpstreamError(

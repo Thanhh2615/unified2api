@@ -16,7 +16,7 @@ func WebSearchText(ctx context.Context, query string) (string, error) {
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		text, err := mcpWebSearch(query)
+		text, err := mcpWebSearch(ctx, query)
 		done <- outcome{text: text, err: err}
 	}()
 	select {

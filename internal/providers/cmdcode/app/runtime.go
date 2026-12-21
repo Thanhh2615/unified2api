@@ -134,6 +134,7 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 	rt.cc.Catalog = rt.catalog
 	rt.cc.Logf = rt.logf
 	rt.cc.SetZDRMode(rt.cfg.ZDRMode())
+	rt.cc.SetMoatCreditsMode(rt.cfg.MoatCreditsMode())
 	rt.cc.SetSessionIDDisabled(rt.cfg.SessionIdentityDisabled())
 
 	rt.quotas = NewQuotaService(ctx, rt.cc, rt.pool, rt.usage, quotaClient, quotaInterval, rt.logf)
@@ -332,7 +333,7 @@ func (rt *Runtime) poolAllowedModelsScoped(scope AccountScope, catalog []ModelIn
 	for _, a := range enabled {
 		snaps = append(snaps, rt.usage.Quota(a.IDValue()))
 	}
-	return PoolIntersectModels(snaps, catalog), false
+	return PoolUnionModels(snaps, catalog), false
 }
 
 // Models returns the non-hidden, exposed catalog models allowed under scope.

@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -134,21 +135,24 @@ func filterDownloadCookies(cookie string) string {
 // (video extension) the history also holds earlier turns' videos, which must not be
 // mistaken for this one. Returns the turn's response-candidate id (rcid) as well,
 // which is needed to continue the conversation again.
-func fetchMediaArtifacts(tool int, raw, cid, rid, cookie, sapisid, xsrf, proxyURL, defaultMime string, authuser int) ([]MediaArtifact, string, error) {
+func fetchMediaArtifacts(ctx context.Context, tool int, raw, cid, rid, cookie, sapisid, xsrf, proxyURL, defaultMime string, authuser int) ([]MediaArtifact, string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, "", err
+	}
 	if tool == toolImage {
 		if gifJobQueued(raw) {
-			arts, err := fetchGIFArtifacts(cid, rid, cookie, sapisid, xsrf, proxyURL, authuser)
+			arts, err := fetchGIFArtifacts(ctx, cid, rid, cookie, sapisid, xsrf, proxyURL, authuser)
 			return arts, "", err
 		}
 		// 放大（#62）失败一律退回原来的下载，不重新生成。
 		if rtCfg().ImageUpscale && xsrf != "" {
-			arts, err := fetchUpscaledImages(raw, cid, rid, cookie, sapisid, xsrf, proxyURL, defaultMime, authuser)
+			arts, err := fetchUpscaledImages(ctx, raw, cid, rid, cookie, sapisid, xsrf, proxyURL, defaultMime, authuser)
 			if err == nil && len(arts) > 0 {
 				return arts, "", nil
 			}
 			logf("[upscale] upscale failed; falling back to original image download: %v", err)
 		}
-		arts, err := fetchImageArtifacts(raw, cid, cookie, sapisid, xsrf, proxyURL, defaultMime, authuser)
+		arts, err := fetchImageArtifacts(ctx, raw, cid, cookie, sapisid, xsrf, proxyURL, defaultMime, authuser)
 		return arts, "", err
 	}
 	// 音乐几乎立刻就绪，视频要生成几十秒到几分钟，所以视频轮询给足预算。
@@ -156,7 +160,7 @@ func fetchMediaArtifacts(tool int, raw, cid, rid, cookie, sapisid, xsrf, proxyUR
 	if tool == toolVideo {
 		maxPolls, interval = 45, 8*time.Second // 约 6 分钟
 	}
-	arts, rcid, err := fetchDownloadArtifacts(cid, rid, cookie, sapisid, xsrf, proxyURL, defaultMime, tool, maxPolls, interval, authuser)
+	arts, rcid, err := fetchDownloadArtifacts(ctx, cid, rid, cookie, sapisid, xsrf, proxyURL, defaultMime, tool, maxPolls, interval, authuser)
 	if err != nil {
 		return arts, rcid, err
 	}
@@ -298,17 +302,22 @@ func imageGenStarted(raw string) bool {
 
 // fetchImageArtifacts 取回生成的图片。链在 StreamGenerate 响应里就有，抠不到再退回轮询
 // hNvQHb。下载走 mediaGetFollow（跟随 302 并每跳重发 cookie）。
-func fetchImageArtifacts(raw, cid, cookie, sapisid, xsrf, proxyURL, defaultMime string, authuser int) ([]MediaArtifact, error) {
+func fetchImageArtifacts(ctx context.Context, raw, cid, cookie, sapisid, xsrf, proxyURL, defaultMime string, authuser int) ([]MediaArtifact, error) {
 	urls := collectImageURLs(raw)
 	if len(urls) == 0 {
 		for i := 0; i < 6; i++ {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 			if body, err := pollHistoryRaw(cid, cookie, sapisid, xsrf, proxyURL, authuser); err == nil {
 				if u := collectImageURLs(body); len(u) > 0 {
 					urls = u
 					break
 				}
 			}
-			time.Sleep(2 * time.Second)
+			if err := sleepGeminiContext(ctx, 2*time.Second); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if len(urls) == 0 {
@@ -346,12 +355,14 @@ func isGIF(b []byte) bool {
 	return len(b) >= 6 && (string(b[:6]) == "GIF89a" || string(b[:6]) == "GIF87a")
 }
 
-func fetchGIFArtifacts(cid, rid, cookie, sapisid, xsrf, proxyURL string, authuser int) ([]MediaArtifact, error) {
+func fetchGIFArtifacts(ctx context.Context, cid, rid, cookie, sapisid, xsrf, proxyURL string, authuser int) ([]MediaArtifact, error) {
 	if cid == "" {
 		return nil, fmt.Errorf("missing conversation id for animated GIF retrieval")
 	}
 	for i := 0; i < gifMaxPolls; i++ {
-		time.Sleep(gifPollInterval)
+		if err := sleepGeminiContext(ctx, gifPollInterval); err != nil {
+			return nil, err
+		}
 		body, err := pollHistoryFn(cid, cookie, sapisid, xsrf, proxyURL, authuser)
 		if err != nil {
 			continue
@@ -412,7 +423,7 @@ func imageFullResURL(u string) string {
 
 // fetchDownloadArtifacts 取回音乐/视频：轮询 hNvQHb 等到 response_data 下载链，再下。
 // gg-dl（lh3）和 temp_data 那两种链是预览用的，只有 response_data 那条能下到真字节。
-func fetchDownloadArtifacts(cid, rid, cookie, sapisid, xsrf, proxyURL, defaultMime string, tool int,
+func fetchDownloadArtifacts(ctx context.Context, cid, rid, cookie, sapisid, xsrf, proxyURL, defaultMime string, tool int,
 	maxPolls int, interval time.Duration, authuser int) ([]MediaArtifact, string, error) {
 	if cid == "" {
 		return nil, "", fmt.Errorf("missing conversation id; cannot locate generated artifacts")
@@ -420,13 +431,18 @@ func fetchDownloadArtifacts(cid, rid, cookie, sapisid, xsrf, proxyURL, defaultMi
 	var dlURLs []string
 	rcid := ""
 	for i := 0; i < maxPolls; i++ {
+		if err := ctx.Err(); err != nil {
+			return nil, rcid, err
+		}
 		if body, err := pollHistoryRaw(cid, cookie, sapisid, xsrf, proxyURL, authuser); err == nil {
 			if rid != "" && tool == toolVideo {
 				// Only this request's turn; skip polls where it hasn't shown up yet.
 				// Video only: the turn layout was verified on video histories, music wasn't.
 				scoped, ok := historyTurn(body, rid)
 				if !ok {
-					time.Sleep(interval)
+					if err := sleepGeminiContext(ctx, interval); err != nil {
+						return nil, rcid, err
+					}
 					continue
 				}
 				body = scoped
@@ -465,7 +481,9 @@ func fetchDownloadArtifacts(cid, rid, cookie, sapisid, xsrf, proxyURL, defaultMi
 				return nil, rcid, &videoQuotaError{ResetAt: reset}
 			}
 		}
-		time.Sleep(interval)
+		if err := sleepGeminiContext(ctx, interval); err != nil {
+			return nil, rcid, err
+		}
 	}
 	if len(dlURLs) == 0 {
 		return nil, rcid, fmt.Errorf("timed out waiting for downloadable artifact URLs (response_data)")
@@ -978,8 +996,11 @@ func reportedMediaTool(reported string) int {
 // fetchUnrequestedMedia 给文本模型的回复补取上游自己生成的媒体产物（#105）。
 // 请求的本来就是媒体模型时由生成路径自己取，这里不管。取不到只记 MediaErr，
 // 文本照常返回。
-func fetchUnrequestedMedia(mc ModelConfig, res *StreamResult, cookie, sapisid, xsrf, proxyURL string, authuser int) {
+func fetchUnrequestedMedia(ctx context.Context, mc ModelConfig, res *StreamResult, cookie, sapisid, xsrf, proxyURL string, authuser int) {
 	if mc.Tool != 0 || res == nil || cookie == "" || xsrf == "" {
+		return
+	}
+	if ctx.Err() != nil {
 		return
 	}
 	tool := reportedMediaTool(res.UpstreamModel)
@@ -995,7 +1016,7 @@ func fetchUnrequestedMedia(mc ModelConfig, res *StreamResult, cookie, sapisid, x
 		cid = extractConversationID(res.Raw)
 	}
 	logf("[media] requested %s; upstream switched to %s, fetching generated artifacts", mc.Upstream, res.UpstreamModel)
-	arts, _, err := fetchMediaArtifacts(tool, res.Raw, cid, rid, cookie, sapisid, xsrf, proxyURL, mime, authuser)
+	arts, _, err := fetchMediaArtifacts(ctx, tool, res.Raw, cid, rid, cookie, sapisid, xsrf, proxyURL, mime, authuser)
 	if err != nil {
 		logf("[media] artifact retrieval failed: %v", err)
 		res.MediaErr = err

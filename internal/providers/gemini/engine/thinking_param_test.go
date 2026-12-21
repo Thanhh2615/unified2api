@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"net/http/httptest"
 	"strings"
@@ -82,7 +83,7 @@ func TestThinkingParamReachesUpstream(t *testing.T) {
 	var seen ModelConfig
 	old := generateWithFiles
 	t.Cleanup(func() { generateWithFiles = old })
-	generateWithFiles = func(prompt, latest string, mc ModelConfig, pending []pendingUpload,
+	generateWithFiles = func(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
 		onDelta, onReasoning func(string)) (*StreamResult, error) {
 		seen = mc
 		return &StreamResult{}, errors.New("stop")

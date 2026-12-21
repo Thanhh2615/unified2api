@@ -99,10 +99,10 @@ func TestProviderIdentityAndUpstreamRepoMetadata(t *testing.T) {
 	if repo.Branch != "main" {
 		t.Fatalf("upstream repo branch = %q, want main", repo.Branch)
 	}
-	if repo.EmbeddedVersion != engine.Version || engine.Version != "4.36.0" {
-		t.Fatalf("EmbeddedVersion = %q (engine.Version=%q), want 4.36.0", repo.EmbeddedVersion, engine.Version)
+	if repo.EmbeddedVersion != engine.Version || engine.Version != "4.37.0" {
+		t.Fatalf("EmbeddedVersion = %q (engine.Version=%q), want 4.37.0", repo.EmbeddedVersion, engine.Version)
 	}
-	if repo.EmbeddedCommit != "5403f8acefb9413930d49c1d9e6affdba3fc916d" {
+	if repo.EmbeddedCommit != "56db53eac3fb45d290db4ece3e99b3c0c4c86b1a" {
 		t.Fatalf("EmbeddedCommit = %q, want pinned upstream commit", repo.EmbeddedCommit)
 	}
 

@@ -549,11 +549,23 @@ func (rt *Runtime) runTextTurnWithMeta(
 	var lastErr error
 	var meta turnMeta
 
-	for attempts := 0; attempts < 5; attempts++ {
+	maxAttempts := 5
+	if all, lerr := rt.repo.ListAccounts(ctx); lerr == nil && len(all) > maxAttempts {
+		maxAttempts = len(all)
+		if maxAttempts > 16 {
+			maxAttempts = 16
+		}
+	}
+	triedPlanFallback := false
+	for attempts := 0; attempts < maxAttempts; attempts++ {
+		if ctx.Err() != nil {
+			return "", promptTokens, 0, meta, ctx.Err()
+		}
 		acct, err := rt.repo.NextActiveAccount(ctx, scope, excluded, allowedPlans)
 		if err != nil {
-			if len(allowedPlans) > 0 && attempts == 0 {
+			if len(allowedPlans) > 0 && !triedPlanFallback {
 				// Fall back to any active account if dynamic catalog didn't pin the model to a specific plan.
+				triedPlanFallback = true
 				allowedPlans = nil
 				acct, err = rt.repo.NextActiveAccount(ctx, scope, excluded, nil)
 			}
@@ -621,6 +633,12 @@ func (rt *Runtime) runTextTurnWithMeta(
 			meta.UpstreamStatus = http.StatusOK
 			return out.String(), promptTokens, compTokens, meta, nil
 		}
+		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
+			if emitted {
+				return out.String(), promptTokens, EstimateTokens(out.String()), meta, err
+			}
+			return "", promptTokens, 0, meta, err
+		}
 
 		lastErr = err
 		meta.UpstreamStatus = upstreamStatusFromErr(err)
@@ -632,7 +650,14 @@ func (rt *Runtime) runTextTurnWithMeta(
 				acctName, meta.UpstreamStatus, err)
 		}
 		if IsInvalidTokenError(err) {
-			if refreshed, changed, rerr := rt.oauth.RefreshAccountToken(ctx, acct, true); rerr == nil && changed {
+			refreshed, changed, rerr := rt.oauth.RefreshAccountToken(ctx, acct, true)
+			if ctx.Err() != nil {
+				if emitted {
+					return out.String(), promptTokens, EstimateTokens(out.String()), meta, err
+				}
+				return "", promptTokens, 0, meta, err
+			}
+			if rerr == nil && changed {
 				_, _ = rt.repo.UpdateAccountFields(ctx, acct.ID, map[string]any{
 					"access_token":    refreshed.AccessToken,
 					"refresh_token":   refreshed.RefreshToken,
@@ -646,8 +671,14 @@ func (rt *Runtime) runTextTurnWithMeta(
 				if !emitted {
 					continue
 				}
+				return out.String(), promptTokens, EstimateTokens(out.String()), meta, err
 			}
-			if cfg.AutoRemoveInvalid {
+			if rerr != nil && errors.Is(rerr, context.Canceled) {
+				rt.logWarnf("[ChatGPT] Token refresh canceled; account kept | Account = %s", acctName)
+			} else if rerr != nil && isTransientError(rerr) {
+				rt.repo.MarkCooldown(acct.ID, time.Now().UTC().Add(2*time.Minute))
+				rt.repo.RecordFailure(ctx, acct.ID, "", rerr.Error())
+			} else if cfg.AutoRemoveInvalid {
 				_ = rt.repo.DeleteAccount(ctx, acct.ID)
 				rt.logWarnf("[ChatGPT] Auto-removed invalid account | Account = %s", acctName)
 				rt.notifySecretsChanged()
@@ -655,8 +686,12 @@ func (rt *Runtime) runTextTurnWithMeta(
 				rt.repo.RecordFailure(ctx, acct.ID, StatusError, err.Error())
 			}
 		} else if IsRateLimitError(err) {
+			rt.repo.MarkCooldown(acct.ID, time.Now().UTC().Add(60*time.Second))
 			rt.repo.RecordFailure(ctx, acct.ID, StatusRateLimited, err.Error())
 		} else {
+			if meta.UpstreamStatus == http.StatusForbidden || meta.UpstreamStatus >= 500 || isTransientError(err) {
+				rt.repo.MarkCooldown(acct.ID, time.Now().UTC().Add(2*time.Minute))
+			}
 			rt.repo.RecordFailure(ctx, acct.ID, "", err.Error())
 		}
 

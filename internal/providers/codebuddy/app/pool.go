@@ -435,7 +435,13 @@ func (p *AccountPool) ApplyRefreshedAccount(expected, refreshed Account) (Accoun
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	current, ok := p.byID[expected.ID]
-	if !ok || current.AuthKind != expected.AuthKind || current.AccessToken != expected.AccessToken || current.RefreshToken != expected.RefreshToken {
+	if !ok || current.AuthKind != expected.AuthKind {
+		return Account{}, false
+	}
+	if current.AccessToken == refreshed.AccessToken && current.RefreshToken == refreshed.RefreshToken {
+		return *current, true
+	}
+	if current.AccessToken != expected.AccessToken || current.RefreshToken != expected.RefreshToken {
 		return Account{}, false
 	}
 	current.AccessToken = refreshed.AccessToken
@@ -689,6 +695,32 @@ func (p *AccountPool) RecordSuccess(id string, promptTokens, completionTokens in
 	a.UpdatedAt = time.Now().UTC()
 }
 
+func isCodeBuddyAccountQuotaOrRegionError(statusCode int, errMsg string) bool {
+	if statusCode != http.StatusBadRequest && statusCode != http.StatusNotFound {
+		return false
+	}
+	lower := strings.ToLower(errMsg)
+	for _, marker := range []string{
+		"insufficient credit",
+		"insufficient balance",
+		"out of credit",
+		"quota exceeded",
+		"credit exhausted",
+		"not available in your country",
+		"not available in your region",
+		"not supported in your region",
+		"region not supported",
+		"unsupported region",
+		"region mismatch",
+		"region_restricted",
+	} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *AccountPool) RecordFailure(id string, statusCode int, errMsg string, retryAfter time.Duration) {
 	errMsg = security.ScrubURLCredentials(errMsg)
 	p.mu.Lock()
@@ -698,10 +730,14 @@ func (p *AccountPool) RecordFailure(id string, statusCode int, errMsg string, re
 		return
 	}
 	restricted := IsAccountRestrictedError(statusCode, errMsg)
+	quotaOrRegion := isCodeBuddyAccountQuotaOrRegionError(statusCode, errMsg)
 	a.FailCount++
 	a.LastError = truncateStr(errMsg, 300)
 	var dur time.Duration
-	if restricted || statusCode == http.StatusTooManyRequests || statusCode >= 500 || statusCode == http.StatusUnauthorized {
+	if restricted || statusCode == http.StatusTooManyRequests || statusCode >= 500 ||
+		statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden ||
+		statusCode == http.StatusPaymentRequired || statusCode == http.StatusRequestTimeout ||
+		retryAfter > 0 || quotaOrRegion {
 		dur = retryAfter
 		if dur <= 0 {
 			switch {
@@ -711,6 +747,16 @@ func (p *AccountPool) RecordFailure(id string, statusCode int, errMsg string, re
 				dur = 60 * time.Second
 			case statusCode == http.StatusUnauthorized:
 				dur = 5 * time.Minute
+			case statusCode == http.StatusForbidden:
+				dur = 5 * time.Minute
+			case statusCode == http.StatusPaymentRequired:
+				dur = 30 * time.Minute
+			case statusCode == http.StatusRequestTimeout:
+				dur = 15 * time.Second
+			case quotaOrRegion && statusCode == http.StatusNotFound:
+				dur = 2 * time.Minute
+			case quotaOrRegion:
+				dur = 10 * time.Minute
 			default:
 				dur = progressiveServerCooldown(a.FailCount)
 			}

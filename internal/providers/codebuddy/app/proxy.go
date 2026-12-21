@@ -106,6 +106,15 @@ func isContextEnded(ctx context.Context, err error) bool {
 	return false
 }
 
+// refreshCodeBuddyAccount reuses the pool's newest credentials when another
+// request already rotated them, avoiding a second refresh with a stale token.
+func (rt *Runtime) refreshCodeBuddyAccount(ctx context.Context, acct Account) (Account, error) {
+	if current, ok := rt.pool.Get(acct.ID); ok && current.RefreshToken != "" && current.RefreshToken != acct.RefreshToken {
+		return current, nil
+	}
+	return rt.oauth.RefreshAccount(ctx, acct)
+}
+
 func contextEndedStatus(ctx context.Context, err error) int {
 	if errors.Is(err, context.DeadlineExceeded) || (ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded)) {
 		return http.StatusGatewayTimeout
@@ -277,7 +286,7 @@ func (rt *Runtime) executeUpstreamStream(
 			acctName := codeBuddyAccountLabel(acct)
 			// Refresh OAuth token proactively if expiring soon.
 			if NeedsRefresh(acct, time.Now().UTC()) {
-				if refreshed, err := rt.oauth.RefreshAccount(ctx, acct); err == nil {
+				if refreshed, err := rt.refreshCodeBuddyAccount(ctx, acct); err == nil {
 					applied, ok := rt.pool.ApplyRefreshedAccount(acct, refreshed)
 					if !ok {
 						lastStatus = http.StatusConflict
@@ -312,7 +321,7 @@ func (rt *Runtime) executeUpstreamStream(
 
 			// Reactive OAuth refresh once on 401.
 			if status == http.StatusUnauthorized && acct.AuthKind == AuthKindOAuth && acct.RefreshToken != "" {
-				if refreshed, rerr := rt.oauth.RefreshAccount(ctx, acct); rerr == nil {
+				if refreshed, rerr := rt.refreshCodeBuddyAccount(ctx, acct); rerr == nil {
 					applied, ok := rt.pool.ApplyRefreshedAccount(acct, refreshed)
 					if !ok {
 						lastStatus = http.StatusConflict
@@ -366,13 +375,24 @@ func (rt *Runtime) executeUpstreamStream(
 			}
 
 			if resp != nil {
-				rt.pool.BindSession(sessionKey, acct.ID)
-				return &upstreamAttempt{
-					resp:        resp,
-					account:     acct,
-					toolAliases: sanitized.ToolAliases,
-					model:       firstNonEmpty(reqModel, baseModel),
-				}, http.StatusOK, "", 0
+				var peekOK bool
+				resp, status, errBody, peekOK = peekCodeBuddyUpstream(resp)
+				if !peekOK {
+					resp = nil
+					if status == 0 {
+						status = http.StatusBadGateway
+					}
+					rt.logWarnf("[CodeBuddy] Upstream body error | Account = %s | Model = %s | Status = %d | Error = %s",
+						acctName, baseModel, status, truncateStr(errBody, 160))
+				} else {
+					rt.pool.BindSession(sessionKey, acct.ID)
+					return &upstreamAttempt{
+						resp:        resp,
+						account:     acct,
+						toolAliases: sanitized.ToolAliases,
+						model:       firstNonEmpty(reqModel, baseModel),
+					}, http.StatusOK, "", 0
+				}
 			}
 
 			if status == http.StatusTooManyRequests && retryAfter <= 0 {
@@ -399,17 +419,23 @@ func (rt *Runtime) executeUpstreamStream(
 			} else {
 				rt.logErrf("[CodeBuddy] Upstream error | Account = %s | Model = %s | Status = %d | Error = %s", acctName, baseModel, status, truncateStr(errBody, 160))
 			}
-			if status == http.StatusUnauthorized || status == http.StatusTooManyRequests || status >= 500 || retryAfter > 0 {
+			shouldFailover := status == http.StatusUnauthorized ||
+				status == http.StatusForbidden ||
+				status == http.StatusPaymentRequired ||
+				status == http.StatusRequestTimeout ||
+				status == http.StatusTooManyRequests ||
+				status >= 500 ||
+				retryAfter > 0 ||
+				isCodeBuddyAccountQuotaOrRegionError(status, errBody)
+			if shouldFailover {
 				rt.pool.RecordFailure(acct.ID, status, errBody, retryAfter)
-				if retryAfter >= 5*time.Minute {
+				if retryAfter >= 5*time.Minute || status == http.StatusPaymentRequired || status == http.StatusForbidden {
 					_ = rt.PersistConfig()
 				}
-				if isTransientUpstreamStatus(status) {
+				if isTransientUpstreamStatus(status) || status == http.StatusRequestTimeout {
 					transientCandidates = append(transientCandidates, acct)
 				}
-				if status == http.StatusUnauthorized || status == http.StatusTooManyRequests || status >= 500 {
-					continue
-				}
+				continue
 			}
 			// Non-retryable 4xx (e.g. invalid request payload): return directly.
 			return nil, status, errBody, retryAfter
@@ -480,6 +506,8 @@ func collectSSEResponse(body io.Reader, fallbackModel string, toolAliases map[st
 	}
 	var contentBuf strings.Builder
 	var reasoningBuf strings.Builder
+	var nonDataBuf strings.Builder
+	seenData := false
 	toolByIdx := map[int]*CollectedToolCall{}
 	var toolOrder []int
 
@@ -488,8 +516,13 @@ func collectSSEResponse(body io.Reader, fallbackModel string, toolAliases map[st
 	for scanner.Scan() {
 		line := strings.TrimSpace(scanner.Text())
 		if !strings.HasPrefix(line, "data:") {
+			if !seenData && line != "" && nonDataBuf.Len() < 16*1024 {
+				nonDataBuf.WriteString(line)
+				nonDataBuf.WriteByte('\n')
+			}
 			continue
 		}
+		seenData = true
 		data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
 		if data == "[DONE]" {
 			break
@@ -595,6 +628,19 @@ func collectSSEResponse(body io.Reader, fallbackModel string, toolAliases map[st
 	if err := scanner.Err(); err != nil && !errors.Is(err, io.EOF) {
 		return nil, err
 	}
+	if !seenData && nonDataBuf.Len() > 0 {
+		raw := strings.TrimSpace(nonDataBuf.String())
+		if strings.HasPrefix(raw, "{") {
+			var errObj map[string]any
+			if json.Unmarshal([]byte(raw), &errObj) == nil {
+				_, hasErr := errObj["error"]
+				codeVal, hasCode := floatVal(errObj["code"])
+				if (hasErr && errObj["error"] != nil) || (hasCode && codeVal != 0) {
+					return nil, fmt.Errorf("upstream returned error body with HTTP 200: %s", truncateStr(raw, 240))
+				}
+			}
+		}
+	}
 
 	res.Content = contentBuf.String()
 	res.Reasoning = reasoningBuf.String()
@@ -625,6 +671,142 @@ func restoreToolAlias(name string, aliases map[string]string) string {
 		return orig
 	}
 	return name
+}
+
+const codeBuddyInitialPeekBytes = 64 * 1024
+
+type replayReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (r *replayReadCloser) Close() error { return r.closer.Close() }
+
+func normalizeUpstreamHTTPStatus(code int) int {
+	if code >= 400 && code <= 599 {
+		return code
+	}
+	return 0
+}
+
+func codeBuddyUpstreamError(obj map[string]any) (int, string, bool) {
+	status := 0
+	msg := ""
+	if errVal, ok := obj["error"]; ok && errVal != nil {
+		switch v := errVal.(type) {
+		case string:
+			msg = v
+		case map[string]any:
+			msg = firstNonEmpty(stringVal(v["message"]), stringVal(v["msg"]), stringVal(v["type"]))
+			if code, ok := floatVal(v["code"]); ok {
+				status = normalizeUpstreamHTTPStatus(int(code))
+			}
+			if status == 0 {
+				if code, ok := floatVal(v["status"]); ok {
+					status = normalizeUpstreamHTTPStatus(int(code))
+				}
+			}
+		}
+		if msg == "" {
+			msg = "upstream returned an error event"
+		}
+	}
+	if code, ok := floatVal(obj["code"]); ok && code != 0 {
+		status = normalizeUpstreamHTTPStatus(int(code))
+		if msg == "" {
+			msg = firstNonEmpty(stringVal(obj["message"]), stringVal(obj["msg"]), "upstream returned an error")
+		}
+	}
+	if msg == "" {
+		typ := stringVal(obj["type"])
+		if typ == "error" || typ == "abort" {
+			msg = firstNonEmpty(stringVal(obj["message"]), stringVal(obj["msg"]), "upstream aborted the stream")
+		}
+	}
+	if msg == "" {
+		return 0, "", false
+	}
+	if status == 0 {
+		status = http.StatusBadGateway
+	}
+	return status, msg, true
+}
+
+func reopenBodyWithPrefix(resp *http.Response, prefix []byte, remaining io.Reader) *http.Response {
+	if len(prefix) == 0 {
+		return resp
+	}
+	orig := resp.Body
+	resp.Body = &replayReadCloser{Reader: io.MultiReader(bytes.NewReader(prefix), remaining), closer: orig}
+	return resp
+}
+
+// peekCodeBuddyUpstream inspects the first meaningful payload of a 2xx response
+// so in-band errors fail over before the gateway commits a status to the client.
+// On success the consumed bytes are replayed from the start of resp.Body.
+func peekCodeBuddyUpstream(resp *http.Response) (*http.Response, int, string, bool) {
+	if resp == nil || resp.Body == nil {
+		return resp, 0, "", true
+	}
+	fail := func(status int, msg string) (*http.Response, int, string, bool) {
+		_ = resp.Body.Close()
+		if status == 0 {
+			status = http.StatusBadGateway
+		}
+		return nil, status, msg, false
+	}
+	br := bufio.NewReaderSize(resp.Body, 32*1024)
+	var peeked []byte
+	var nonData strings.Builder
+	var lineBuf []byte
+	for len(peeked) < codeBuddyInitialPeekBytes {
+		frag, err := br.ReadSlice('\n')
+		peeked = append(peeked, frag...)
+		lineBuf = append(lineBuf, frag...)
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return fail(http.StatusBadGateway, "upstream body read failed: "+err.Error())
+		}
+		line := strings.TrimSpace(string(lineBuf))
+		lineBuf = lineBuf[:0]
+		if strings.HasPrefix(line, "data:") {
+			data := strings.TrimSpace(strings.TrimPrefix(line, "data:"))
+			if data == "[DONE]" {
+				return fail(http.StatusBadGateway, "upstream returned an empty SSE stream")
+			}
+			var obj map[string]any
+			if json.Unmarshal([]byte(data), &obj) == nil {
+				if status, msg, isErr := codeBuddyUpstreamError(obj); isErr {
+					return fail(status, msg)
+				}
+				if _, hasChoices := obj["choices"]; hasChoices {
+					return reopenBodyWithPrefix(resp, peeked, br), 0, "", true
+				}
+			}
+		} else if line != "" {
+			nonData.WriteString(line)
+			nonData.WriteByte('\n')
+		}
+		if errors.Is(err, io.EOF) {
+			break
+		}
+	}
+	raw := strings.TrimSpace(nonData.String())
+	if strings.HasPrefix(raw, "{") {
+		var obj map[string]any
+		if json.Unmarshal([]byte(raw), &obj) == nil {
+			if status, msg, isErr := codeBuddyUpstreamError(obj); isErr {
+				return fail(status, msg)
+			}
+			return reopenBodyWithPrefix(resp, peeked, br), 0, "", true
+		}
+	}
+	if len(peeked) >= codeBuddyInitialPeekBytes {
+		return reopenBodyWithPrefix(resp, peeked, br), 0, "", true
+	}
+	return fail(http.StatusBadGateway, "upstream returned no response payload")
 }
 
 func (rt *Runtime) logGatewaySuccess(channel, model, account string, latency time.Duration, promptTok, compTok int64) {
@@ -1134,37 +1316,54 @@ func translateResponsesToChat(body map[string]any, allowServerTools bool) (map[s
 			msgs = append(msgs, map[string]any{"role": "user", "content": inp})
 		}
 	case []any:
+		var pendingReasoning strings.Builder
+		var lastMsg map[string]any
 		for _, raw := range inp {
 			item, ok := raw.(map[string]any)
 			if !ok {
 				continue
 			}
 			switch stringVal(item["type"]) {
+			case "reasoning", "compaction":
+				pendingReasoning.WriteString(extractResponsesReasoning(item))
 			case "function_call":
-				msgs = append(msgs, map[string]any{
-					"role":    "assistant",
-					"content": nil,
-					"tool_calls": []any{map[string]any{
-						"id":   firstNonEmpty(stringVal(item["call_id"]), stringVal(item["id"]), "call_"+randomHex(4)),
-						"type": "function",
-						"function": map[string]any{
-							"name":      stringVal(item["name"]),
-							"arguments": stringVal(item["arguments"]),
-						},
-					}},
-				})
+				toolCall := map[string]any{
+					"id":   firstNonEmpty(stringVal(item["call_id"]), stringVal(item["id"]), "call_"+randomHex(4)),
+					"type": "function",
+					"function": map[string]any{
+						"name":      stringVal(item["name"]),
+						"arguments": stringVal(item["arguments"]),
+					},
+				}
+				if lastMsg != nil {
+					if calls, ok := lastMsg["tool_calls"].([]any); ok {
+						lastMsg["tool_calls"] = append(calls, toolCall)
+					} else {
+						lastMsg = map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{toolCall}}
+						msgs = append(msgs, lastMsg)
+					}
+				} else {
+					lastMsg = map[string]any{"role": "assistant", "content": nil, "tool_calls": []any{toolCall}}
+					msgs = append(msgs, lastMsg)
+				}
+				if pendingReasoning.Len() > 0 {
+					lastMsg["reasoning"] = stringVal(lastMsg["reasoning"]) + pendingReasoning.String()
+					pendingReasoning.Reset()
+				}
 			case "function_call_output":
-				msgs = append(msgs, map[string]any{
+				lastMsg = map[string]any{
 					"role":         "tool",
 					"tool_call_id": stringVal(item["call_id"]),
 					"content":      stringifyAnyContent(item["output"]),
-				})
+				}
+				msgs = append(msgs, lastMsg)
 			default:
 				role := firstNonEmpty(stringVal(item["role"]), "user")
-				msgs = append(msgs, map[string]any{
+				lastMsg = map[string]any{
 					"role":    role,
 					"content": convertResponsesInputContent(item["content"]),
-				})
+				}
+				msgs = append(msgs, lastMsg)
 			}
 		}
 	}
@@ -1228,6 +1427,27 @@ func translateResponsesToChat(body map[string]any, allowServerTools bool) (map[s
 		chat["tool_choice"] = tc
 	}
 	return chat, activeSpec
+}
+
+func extractResponsesReasoning(item map[string]any) string {
+	const reasoningPrefix = "cbreason1:"
+	if blob := stringVal(item["encrypted_content"]); strings.HasPrefix(blob, reasoningPrefix) {
+		return strings.TrimPrefix(blob, reasoningPrefix)
+	}
+	summary, ok := item["summary"].([]any)
+	if !ok {
+		return ""
+	}
+	var out strings.Builder
+	for _, entry := range summary {
+		switch e := entry.(type) {
+		case string:
+			out.WriteString(e)
+		case map[string]any:
+			out.WriteString(stringVal(e["text"]))
+		}
+	}
+	return out.String()
 }
 
 func convertResponsesInputContent(content any) any {

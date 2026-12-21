@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -58,7 +59,7 @@ func generateMusicToolDef() map[string]interface{} {
 }
 
 // mcpGenerateMedia 用媒体模型生成一次，返回 MCP 工具结果。
-func mcpGenerateMedia(model, prompt string, refs []string) (map[string]interface{}, error) {
+func mcpGenerateMedia(ctx context.Context, model, prompt string, refs []string) (map[string]interface{}, error) {
 	_, mc, err := resolveModel(model)
 	if err != nil {
 		return nil, err
@@ -71,7 +72,7 @@ func mcpGenerateMedia(model, prompt string, refs []string) (map[string]interface
 		}
 		images = append(images, img)
 	}
-	text, _, res, err := callGemini(prompt, prompt, mc, nil, images, nil, nil)
+	text, _, res, err := callGemini(ctx, prompt, prompt, mc, nil, images, nil, nil)
 	if err != nil {
 		return nil, err
 	}

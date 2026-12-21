@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -87,7 +88,7 @@ func importAccounts(items []string) <-chan importResult {
 				sem <- struct{}{}
 				defer func() { <-sem }()
 				client := service.NewClaudeAI(key, config.Get().Proxy, key)
-				info, err := client.GetUserInfo()
+				info, err := client.GetUserInfo(context.Background())
 				if err != nil || info == nil || info.Email == "" {
 					slog.Warn("[claude-import] failed to query account info", "err", err)
 					message := "failed to fetch account info"

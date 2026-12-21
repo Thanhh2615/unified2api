@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -81,7 +82,7 @@ func shouldImageFallback(mc ModelConfig, err error, emitted bool) bool {
 	return imageFallbackEligible(mc) && !emitted && errors.Is(err, errUpstreamFailureReply)
 }
 
-func imageFallback(prompt, latest string, images []pendingUpload, failed *StreamResult, cause error) (string, *StreamResult, error) {
+func imageFallback(ctx context.Context, prompt, latest string, images []pendingUpload, failed *StreamResult, cause error) (string, *StreamResult, error) {
 	if failed == nil || failed.AccountID == 0 || !imageFallbackPaid(failed.AccountID, failed.ProxyID) {
 		return "", failed, cause
 	}
@@ -89,6 +90,9 @@ func imageFallback(prompt, latest string, images []pendingUpload, failed *Stream
 	fbPrompt := imageFallbackPrompt(prompt)
 	fbLatest := imageFallbackPrompt(latest)
 	for _, name := range parseImageFallbackModels(rtCfg().ImageFallbackModels) {
+		if err := ctx.Err(); err != nil {
+			return "", failed, err
+		}
 		mc, err := imageFallbackModel(name)
 		if err != nil {
 			notes = append(notes, err.Error())
@@ -97,9 +101,15 @@ func imageFallback(prompt, latest string, images []pendingUpload, failed *Stream
 		mc.PinAccountID = failed.AccountID
 		mc.Upstream = ""
 		logf("[image_fallback] gemini-image upstream failed, switching to %s (account #%d)", name, failed.AccountID)
-		res, err := generateWithFiles(fbPrompt, fbLatest, mc, images, nil, nil)
-		if err != nil && waitForAccountPacing(err) {
-			res, err = generateWithFiles(fbPrompt, fbLatest, mc, images, nil, nil)
+		res, err := generateWithFiles(ctx, fbPrompt, fbLatest, mc, images, nil, nil)
+		if err != nil {
+			waited, werr := waitForAccountPacing(ctx, err)
+			if werr != nil {
+				return "", failed, werr
+			}
+			if waited {
+				res, err = generateWithFiles(ctx, fbPrompt, fbLatest, mc, images, nil, nil)
+			}
 		}
 		if err != nil {
 			notes = append(notes, fmt.Sprintf("%s: %v", name, err))

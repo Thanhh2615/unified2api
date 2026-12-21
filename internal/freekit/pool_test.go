@@ -63,8 +63,8 @@ func TestClassifyUpstreamErrorsAndRetryAfter(t *testing.T) {
 		t.Fatalf("OpenRouter 402 classify = %+v", ceOR402)
 	}
 	ceOR404 := ClassifyUpstreamError(ProviderOpenRouter, 404, nil, []byte(`{"error":{"message":"No endpoints found matching your data policy"}}`), now, maxCap)
-	if ceOR404.Class != ErrClassBadRequest || ceOR404.Retryable || ceOR404.PenalizeKey {
-		t.Fatalf("OpenRouter 404 classify = %+v, want non-retryable", ceOR404)
+	if ceOR404.Class != ErrClassForbidden || !ceOR404.Retryable || !ceOR404.PenalizeKey || ceOR404.RetryAfter != 10*time.Minute {
+		t.Fatalf("OpenRouter 404 data policy classify = %+v, want retryable 10m cooldown", ceOR404)
 	}
 
 	// NVIDIA 400 Function ... DEGRADED -> ModelScoped ErrClassModelCapacity.

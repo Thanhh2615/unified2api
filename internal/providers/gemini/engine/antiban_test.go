@@ -2,6 +2,7 @@ package engine
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -271,7 +272,7 @@ func TestStreamGenerateRotatesAccountOnPostXSRF429AndReturns429WhenExhausted(t *
 
 	var a1Calls, a2Calls atomic.Int32
 	a2Should429 := atomic.Bool{}
-	doGeminiRequestFn = func(_ string, _ string, headers map[string]string, _ string, onLine func(string) error) (int, []byte, int64, []string, http.Header, error) {
+	doGeminiRequestFn = func(_ context.Context, _ string, _ string, headers map[string]string, _ string, onLine func(string) error) (int, []byte, int64, []string, http.Header, error) {
 		cookie := headers["Cookie"]
 		if strings.Contains(cookie, "SAPISID=rs1") {
 			a1Calls.Add(1)
@@ -288,7 +289,7 @@ func TestStreamGenerateRotatesAccountOnPostXSRF429AndReturns429WhenExhausted(t *
 	}
 
 	mc := Models["gemini-3.6-flash"]
-	res, err := streamGenerateWithFiles("hi", "hi", mc, nil, nil, nil)
+	res, err := streamGenerateWithFiles(context.Background(), "hi", "hi", mc, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("expected post-XSRF 429 rotation from a1 to a2 to succeed, got err=%v", err)
 	}
@@ -463,7 +464,7 @@ func TestStrictModelPostXSRF429ExhaustedReturns429Not502(t *testing.T) {
 	fetchAppTokensFn = func(cookie string, _ int, _ string) (xsrfEntry, error) {
 		return xsrfEntry{token: "tok-" + extractSAPISID(cookie), fetched: time.Now()}, nil
 	}
-	doGeminiRequestFn = func(_ string, _ string, _ map[string]string, _ string, _ func(string) error) (int, []byte, int64, []string, http.Header, error) {
+	doGeminiRequestFn = func(_ context.Context, _ string, _ string, _ map[string]string, _ string, _ func(string) error) (int, []byte, int64, []string, http.Header, error) {
 		return 429, []byte("Too Many Requests"), 10, nil, http.Header{"Retry-After": {"300"}}, nil
 	}
 
@@ -528,7 +529,7 @@ func TestConversationMidStreamRateLimitPreservesEmitted(t *testing.T) {
 	validInner, _ := json.Marshal([]interface{}{nil, nil, nil, nil, []interface{}{[]interface{}{"rc_1", []interface{}{partialText}}}})
 	validLine, _ := json.Marshal([]interface{}{[]interface{}{"wrb.fr", nil, string(validInner)}})
 
-	doGeminiRequestFn = func(_ string, _ string, _ map[string]string, _ string, onLine func(string) error) (int, []byte, int64, []string, http.Header, error) {
+	doGeminiRequestFn = func(_ context.Context, _ string, _ string, _ map[string]string, _ string, onLine func(string) error) (int, []byte, int64, []string, http.Header, error) {
 		if onLine != nil {
 			_ = onLine(string(validLine))
 		}
@@ -537,7 +538,7 @@ func TestConversationMidStreamRateLimitPreservesEmitted(t *testing.T) {
 
 	var emitted string
 	conv := &convState{accountID: id1, cookie: "SAPISID=cm1; __Secure-1PSID=cmp1", sapisid: "cm1", isLogin: true}
-	res, err := streamGenerateConv("hi", Models["gemini-3.6-flash"], conv, func(d string) { emitted += d }, nil)
+	res, err := streamGenerateConv(context.Background(), "hi", Models["gemini-3.6-flash"], conv, func(d string) { emitted += d }, nil)
 	if err == nil {
 		t.Fatal("expected mid-stream error")
 	}

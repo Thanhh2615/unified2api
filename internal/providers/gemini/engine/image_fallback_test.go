@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -32,7 +33,7 @@ func stubImageFallback(t *testing.T, models string, paid bool,
 	rtMu.Unlock()
 	imageFallbackPaid = func(int64, int64) bool { return paid }
 	calls := &[]fallbackCall{}
-	generateWithFiles = func(prompt, latest string, mc ModelConfig, pending []pendingUpload,
+	generateWithFiles = func(ctx context.Context, prompt, latest string, mc ModelConfig, pending []pendingUpload,
 		onDelta, onReasoning func(string)) (*StreamResult, error) {
 		*calls = append(*calls, fallbackCall{prompt, latest, mc, onDelta != nil || onReasoning != nil, len(pending)})
 		return gen(mc, onDelta)
@@ -58,7 +59,7 @@ func TestImageFallbackAfterFailureReply(t *testing.T) {
 					Artifacts: []MediaArtifact{{Mime: "image/png", Data: png}}}, nil
 			}
 		})
-	text, tcs, res, err := callGemini("a cat", "a cat", Models["gemini-image"], nil,
+	text, tcs, res, err := callGemini(context.Background(), "a cat", "a cat", Models["gemini-image"], nil,
 		[]pendingUpload{{Data: []byte("x"), Kind: 1}}, func(string) {}, func(string) {})
 	if err != nil {
 		t.Fatalf("fallback should succeed: %v", err)
@@ -128,7 +129,7 @@ func TestImageFallbackNotTriggered(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := stubImageFallback(t, tc.models, tc.paid, tc.gen)
-			_, _, _, err := callGemini("a cat", "a cat", Models[tc.model], nil, nil, func(string) {}, nil)
+			_, _, _, err := callGemini(context.Background(), "a cat", "a cat", Models[tc.model], nil, nil, func(string) {}, nil)
 			if err == nil {
 				t.Fatal("want the original error")
 			}
@@ -155,7 +156,7 @@ func TestImageFallbackAllFail(t *testing.T) {
 					Artifacts: []MediaArtifact{{Mime: "audio/mpeg", Data: []byte("x")}}}, nil
 			}
 		})
-	text, _, res, err := callGemini("a cat", "a cat", Models["gemini-image"], nil, nil, nil, nil)
+	text, _, res, err := callGemini(context.Background(), "a cat", "a cat", Models["gemini-image"], nil, nil, nil, nil)
 	if err == nil || text != "" {
 		t.Fatalf("want an error when no fallback produced an image, got %q", text)
 	}
@@ -264,7 +265,7 @@ func TestImageFallbackWaitsForAccountPacing(t *testing.T) {
 			}, nil
 		})
 
-	text, _, res, err := callGemini("a cat", "a cat", Models["gemini-image"], nil, nil, nil, nil)
+	text, _, res, err := callGemini(context.Background(), "a cat", "a cat", Models["gemini-image"], nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("fallback after pacing sleep should succeed: %v", err)
 	}

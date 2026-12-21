@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -17,10 +18,10 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-type testRunner func(string, service.Prompt, func(string)) (service.CompletionResult, error)
+type testRunner func(context.Context, string, service.Prompt, func(string)) (service.CompletionResult, error)
 
-func (f testRunner) Complete(model string, prompt service.Prompt, emit func(string)) (service.CompletionResult, error) {
-	return f(model, prompt, emit)
+func (f testRunner) Complete(ctx context.Context, model string, prompt service.Prompt, emit func(string)) (service.CompletionResult, error) {
+	return f(ctx, model, prompt, emit)
 }
 
 func TestAPIContracts(t *testing.T) {
@@ -28,7 +29,7 @@ func TestAPIContracts(t *testing.T) {
 	oldFetch := fetchImage
 	png, _ := base64.StdEncoding.DecodeString("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 	fetchImage = func(string) ([]byte, error) { return png, nil }
-	runner = testRunner(func(_ string, prompt service.Prompt, emit func(string)) (service.CompletionResult, error) {
+	runner = testRunner(func(_ context.Context, _ string, prompt service.Prompt, emit func(string)) (service.CompletionResult, error) {
 		if len(prompt.RawRequest) == 0 {
 			t.Error("应保留原始请求 JSON")
 		}
@@ -87,7 +88,7 @@ func TestAPIContracts(t *testing.T) {
 
 func TestAPIUsageUsesCapturedCounts(t *testing.T) {
 	old := runner
-	runner = testRunner(func(_ string, _ service.Prompt, emit func(string)) (service.CompletionResult, error) {
+	runner = testRunner(func(_ context.Context, _ string, _ service.Prompt, emit func(string)) (service.CompletionResult, error) {
 		emit("<think>visible reasoning</think>answer")
 		return service.CompletionResult{StatusCode: http.StatusOK, Usage: &repository.UsageRecord{Success: true, TextUsage: repository.TextUsage{InputTokens: 321, OutputTokens: 5, ThinkingTokens: 7}}}, nil
 	})
@@ -153,7 +154,7 @@ func TestAPIUsageUsesCapturedCounts(t *testing.T) {
 
 func TestUpstreamStatus(t *testing.T) {
 	old := runner
-	runner = testRunner(func(string, service.Prompt, func(string)) (service.CompletionResult, error) {
+	runner = testRunner(func(_ context.Context, _ string, _ service.Prompt, _ func(string)) (service.CompletionResult, error) {
 		err := errors.New("rate limited")
 		return service.CompletionResult{StatusCode: http.StatusTooManyRequests}, &service.CompletionError{StatusCode: http.StatusTooManyRequests, Err: err}
 	})
@@ -185,7 +186,7 @@ func TestUpstream429PropagatesRetryAfterHeader(t *testing.T) {
 		{"chat without retry-after omits header", `{"messages":[{"role":"user","content":"hi"}]}`, OpenAIChat, 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			runner = testRunner(func(string, service.Prompt, func(string)) (service.CompletionResult, error) {
+			runner = testRunner(func(_ context.Context, _ string, _ service.Prompt, _ func(string)) (service.CompletionResult, error) {
 				rl := &service.RateLimitError{StatusCode: http.StatusTooManyRequests, RetryAfter: tc.retrySec, Message: "rate limited"}
 				return service.CompletionResult{StatusCode: http.StatusTooManyRequests}, &service.CompletionError{StatusCode: http.StatusTooManyRequests, Err: fmt.Errorf("failed: %w", rl)}
 			})

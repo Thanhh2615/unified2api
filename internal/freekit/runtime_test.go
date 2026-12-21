@@ -313,11 +313,11 @@ func TestSessionAffinityAndAttemptCap(t *testing.T) {
 	boundedCount := len(seenKeys)
 	seenKeys = seenKeys[:0]
 	seenMu.Unlock()
-	if boundedCount != 8 {
-		t.Fatalf("expected immediate failover to try all 8 capped candidates without cumWait abort, got %d", boundedCount)
+	if boundedCount != 12 {
+		t.Fatalf("expected immediate failover to try all 12 eligible candidates, got %d", boundedCount)
 	}
 
-	// 3. Attempt cap min(12, 8) = 8 when RetryAfterMaxSec is generous.
+	// 3. Dynamic attempt cap reaches all 12 keys (up to max 24) when RetryAfterMaxSec is generous.
 	rt.pool.ClearCooldown("", "")
 	_ = rt.sharedHub.UpdateResilience(ResilienceConfig{
 		BaseCooldownSec:      15,
@@ -334,8 +334,8 @@ func TestSessionAffinityAndAttemptCap(t *testing.T) {
 	seenMu.Lock()
 	cappedAttempts := len(seenKeys)
 	seenMu.Unlock()
-	if cappedAttempts != 8 {
-		t.Fatalf("expected max attempt cap min(12, 8) = 8, got %d", cappedAttempts)
+	if cappedAttempts != 12 {
+		t.Fatalf("expected dynamic attempt cap to reach all 12 keys, got %d", cappedAttempts)
 	}
 }
 

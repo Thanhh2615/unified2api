@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"errors"
 	"sort"
 	"sync"
@@ -196,8 +197,15 @@ var (
 // tryAccountSlotAcquire enforces per-account concurrency and minimum inter-request pacing
 // to protect Google cookies from parallel/burst abuse triggers.
 func tryAccountSlotAcquire(accountID int64, now time.Time) (bool, time.Duration, string) {
+	ok, wait, reason, _ := tryAccountSlotAcquireWithPrev(accountID, now)
+	return ok, wait, reason
+}
+
+// tryAccountSlotAcquireWithPrev behaves like tryAccountSlotAcquire while returning the
+// previous lastStart timestamp so callers skipping an unused account can roll it back.
+func tryAccountSlotAcquireWithPrev(accountID int64, now time.Time) (bool, time.Duration, string, time.Time) {
 	if accountID <= 0 {
-		return true, 0, ""
+		return true, 0, "", time.Time{}
 	}
 	c := rtCfg()
 	maxConc := c.PerAccountConcurrent
@@ -215,7 +223,7 @@ func tryAccountSlotAcquire(accountID int64, now time.Time) (bool, time.Duration,
 		if minInterval > wait {
 			wait = minInterval
 		}
-		return false, wait, "account_concurrent"
+		return false, wait, "account_concurrent", time.Time{}
 	}
 	if minInterval > 0 && !s.lastStart.IsZero() {
 		if elapsed := now.Sub(s.lastStart); elapsed < minInterval {
@@ -223,12 +231,29 @@ func tryAccountSlotAcquire(accountID int64, now time.Time) (bool, time.Duration,
 			if rem <= 0 {
 				rem = time.Second
 			}
-			return false, rem, "account_pacing"
+			return false, rem, "account_pacing", time.Time{}
 		}
 	}
+	prev := s.lastStart
 	s.inflight++
 	s.lastStart = now
-	return true, 0, ""
+	return true, 0, "", prev
+}
+
+func rollbackAccountSlot(accountID int64, prevLastStart, acquiredAt time.Time) {
+	if accountID <= 0 {
+		return
+	}
+	acctSlotsMu.Lock()
+	defer acctSlotsMu.Unlock()
+	if s, ok := acctSlots[accountID]; ok {
+		if s.inflight > 0 {
+			s.inflight--
+		}
+		if !acquiredAt.IsZero() && s.lastStart.Equal(acquiredAt) {
+			s.lastStart = prevLastStart
+		}
+	}
 }
 
 func releaseAccountSlot(accountID int64) {
@@ -255,11 +280,17 @@ var accountPacingSleepFn = time.Sleep
 
 // waitForAccountPacing sleeps once when err is a bounded per-account pacing rejection
 // so intra-request retries on the same account respect PerAccountMinIntervalSec without failing fast.
-func waitForAccountPacing(err error) bool {
+func waitForAccountPacing(ctx context.Context, err error) (bool, error) {
 	var rle *RateLimitError
 	if !errors.As(err, &rle) || rle.Reason != "account_pacing" || rle.RetryAfter <= 0 || rle.RetryAfter > maxAccountPacingWait {
-		return false
+		return false, nil
 	}
-	accountPacingSleepFn(rle.RetryAfter)
-	return true
+	if ctx == nil || ctx.Done() == nil {
+		accountPacingSleepFn(rle.RetryAfter)
+		return true, nil
+	}
+	if serr := sleepGeminiContext(ctx, rle.RetryAfter); serr != nil {
+		return true, serr
+	}
+	return true, nil
 }

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -10,7 +11,7 @@ import (
 	"time"
 )
 
-const Version = "4.36.0"
+const Version = "4.37.0"
 
 func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	body, _ := json.Marshal(data)
@@ -135,16 +136,16 @@ func rejectUnsupported(req map[string]interface{}, messages []map[string]interfa
 // generateWithFiles is the upstream dispatch seam used by callGemini and tests.
 var generateWithFiles = streamGenerateWithFiles
 
-func callGemini(prompt, latest string, mc ModelConfig, tools []map[string]interface{},
+func callGemini(ctx context.Context, prompt, latest string, mc ModelConfig, tools []map[string]interface{},
 	images []pendingUpload, onDelta, onReasoning func(string)) (string, []ToolCall, *StreamResult, error) {
 	var emitted atomic.Bool
 	if imageFallbackEligible(mc) {
 		onDelta, onReasoning = noteEmitted(onDelta, &emitted), noteEmitted(onReasoning, &emitted)
 	}
-	res, err := generateWithFiles(prompt, latest, mc, images, onDelta, onReasoning)
+	res, err := generateWithFiles(ctx, prompt, latest, mc, images, onDelta, onReasoning)
 	if err != nil {
 		if shouldImageFallback(mc, err, emitted.Load()) {
-			text, fres, ferr := imageFallback(prompt, latest, images, res, err)
+			text, fres, ferr := imageFallback(ctx, prompt, latest, images, res, err)
 			return text, nil, fres, ferr
 		}
 		// res 非 nil：失败时它只带归属（哪个号 / 哪个出口），给 recordRequest 用
@@ -383,9 +384,9 @@ func handleChatCompletions(w http.ResponseWriter, r *http.Request) {
 	var res *StreamResult
 	if rtCfg().MultiTurn && len(images) == 0 && modelCfg.Tool == 0 {
 		// 多轮：按历史前缀识别续接，命中就只发新消息、历史留服务端。带 tools 也走这条。
-		text, toolCalls, res, err = callGeminiConv(messages, modelCfg, tools, req["tool_choice"], onDelta, onReasoning, conversationOptions{requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
+		text, toolCalls, res, err = callGeminiConv(messages, modelCfg, tools, req["tool_choice"], onDelta, onReasoning, conversationOptions{ctx: r.Context(), requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
 	} else {
-		text, toolCalls, res, err = callGemini(prompt, latest, modelCfg, tools, images, onDelta, onReasoning)
+		text, toolCalls, res, err = callGemini(r.Context(), prompt, latest, modelCfg, tools, images, onDelta, onReasoning)
 	}
 	ka.Stop() // 之后的收尾回到单 goroutine 写；Started() 也要在保活停下后再看
 	if err != nil {
@@ -696,9 +697,9 @@ func handleResponses(w http.ResponseWriter, r *http.Request) {
 	var toolCalls []ToolCall
 	var res *StreamResult
 	if rtCfg().MultiTurn && len(images) == 0 && modelCfg.Tool == 0 {
-		text, toolCalls, res, err = callGeminiConv(messages, modelCfg, tools, req["tool_choice"], onDelta, nil, conversationOptions{requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
+		text, toolCalls, res, err = callGeminiConv(messages, modelCfg, tools, req["tool_choice"], onDelta, nil, conversationOptions{ctx: r.Context(), requestScope: conversationRequestScope(r, getStr(req, "prompt_cache_key"), getStr(req, "user"))})
 	} else {
-		text, toolCalls, res, err = callGemini(prompt, latest, modelCfg, tools, images, onDelta, nil)
+		text, toolCalls, res, err = callGemini(r.Context(), prompt, latest, modelCfg, tools, images, onDelta, nil)
 	}
 	ka.Stop()
 	if err != nil {

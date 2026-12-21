@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"net/http"
 	"testing"
 	"time"
@@ -146,7 +147,7 @@ func TestGeminiRetryUsesSentCookieSnapshot(t *testing.T) {
 				conv.accountID, conv.sapisid, conv.isLogin = id, "retry-fixture", true
 			}
 			attempts := 0
-			doGeminiRequestFn = func(_ string, _ string, headers map[string]string, _ string, _ func(string) error) (int, []byte, int64, []string, http.Header, error) {
+			doGeminiRequestFn = func(_ context.Context, _ string, _ string, headers map[string]string, _ string, _ func(string) error) (int, []byte, int64, []string, http.Header, error) {
 				attempts++
 				if headers["Cookie"] != snapshot {
 					t.Fatalf("attempt %d did not send the original cookie snapshot", attempts)
@@ -161,9 +162,9 @@ func TestGeminiRetryUsesSentCookieSnapshot(t *testing.T) {
 			model.PinAccountID = conv.accountID
 			var err error
 			if route == "single" {
-				_, err = streamGenerateOnce("hi", "hi", model, nil, nil, nil, nil)
+				_, err = streamGenerateOnce(context.Background(), "hi", "hi", model, nil, nil, nil, nil)
 			} else {
-				_, err = streamGenerateConv("hi", model, conv, nil, nil)
+				_, err = streamGenerateConv(context.Background(), "hi", model, conv, nil, nil)
 			}
 			if err == nil || attempts != 2 {
 				t.Fatalf("expected two failed mocked attempts, got %d attempts and %v", attempts, err)

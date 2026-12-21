@@ -83,6 +83,7 @@ type adminModel struct {
 type adminSettings struct {
 	BaseURL                string   `json:"base_url"`
 	ZDR                    string   `json:"zdr"`
+	MoatCredits            string   `json:"moat_credits"`
 	DisableSessionIdentity bool     `json:"disable_session_identity"`
 	Debug                  bool     `json:"debug"`
 	NewModelsDefault       string   `json:"new_models_default"`
@@ -315,6 +316,7 @@ func (rt *Runtime) handleAdminAccountPatch(cb AdminCallbacks) http.HandlerFunc {
 			APIKey            *string  `json:"api_key"`
 			PauseBelowCredits *float64 `json:"pause_below_credits"`
 			ZDR               *string  `json:"zdr"`
+			MoatCredits       *string  `json:"moat_credits"`
 		}
 		if err := decodeAdminBody(r, &body); err != nil {
 			writeAdminError(w, http.StatusBadRequest, err.Error())
@@ -333,11 +335,21 @@ func (rt *Runtime) handleAdminAccountPatch(cb AdminCallbacks) http.HandlerFunc {
 			}
 			normalizedZDR = norm
 		}
+		var normalizedMoatCredits string
+		if body.MoatCredits != nil {
+			norm, ok := normalizeMoatCreditsMode(*body.MoatCredits)
+			if !ok {
+				writeAdminError(w, http.StatusBadRequest, "moat_credits must be \"inherit\", \"on\", or \"off\"")
+				return
+			}
+			normalizedMoatCredits = norm
+		}
 
 		oldName := orig.NameValue()
 		wasEnabled := orig.IsEnabled()
 		oldPause := orig.PauseThreshold()
 		oldZDR := orig.ZDRMode()
+		oldMoatCredits := orig.MoatCreditsMode()
 		oldKey := orig.KeyValue()
 		oldQuota := rt.usage.Quota(origID)
 
@@ -347,6 +359,9 @@ func (rt *Runtime) handleAdminAccountPatch(cb AdminCallbacks) http.HandlerFunc {
 		}
 		if body.ZDR != nil {
 			rt.pool.SetZDR(id, normalizedZDR)
+		}
+		if body.MoatCredits != nil {
+			rt.pool.SetMoatCredits(id, normalizedMoatCredits)
 		}
 		if body.Enabled != nil {
 			rt.pool.SetEnabled(id, *body.Enabled)
@@ -360,6 +375,7 @@ func (rt *Runtime) handleAdminAccountPatch(cb AdminCallbacks) http.HandlerFunc {
 			if err != nil {
 				rt.pool.SetPauseBelowCredits(id, oldPause)
 				rt.pool.SetZDR(id, oldZDR)
+				rt.pool.SetMoatCredits(id, oldMoatCredits)
 				rt.pool.SetEnabled(id, wasEnabled)
 				rt.pool.Rename(id, oldName)
 				status := http.StatusBadRequest
@@ -385,6 +401,7 @@ func (rt *Runtime) handleAdminAccountPatch(cb AdminCallbacks) http.HandlerFunc {
 			}
 			rt.pool.SetPauseBelowCredits(origID, oldPause)
 			rt.pool.SetZDR(origID, oldZDR)
+			rt.pool.SetMoatCredits(origID, oldMoatCredits)
 			rt.pool.SetEnabled(origID, wasEnabled)
 			rt.pool.Rename(origID, oldName)
 			writeAdminError(w, http.StatusInternalServerError, "saving config failed: "+err.Error())
@@ -697,6 +714,7 @@ func (rt *Runtime) settingsView() adminSettings {
 	return adminSettings{
 		BaseURL:                rt.cfg.UpstreamBaseURL(),
 		ZDR:                    rt.cfg.ZDRMode(),
+		MoatCredits:            rt.cfg.MoatCreditsMode(),
 		DisableSessionIdentity: rt.cfg.SessionIdentityDisabled(),
 		Debug:                  rt.cfg.DebugEnabled(),
 		NewModelsDefault:       rt.cfg.NewModelsPolicy(),
@@ -713,6 +731,7 @@ func (rt *Runtime) handleAdminSettingsPut(w http.ResponseWriter, r *http.Request
 	var body struct {
 		BaseURL                *string   `json:"base_url"`
 		ZDR                    *string   `json:"zdr"`
+		MoatCredits            *string   `json:"moat_credits"`
 		DisableSessionIdentity *bool     `json:"disable_session_identity"`
 		Debug                  *bool     `json:"debug"`
 		NewModelsDefault       *string   `json:"new_models_default"`
@@ -751,6 +770,15 @@ func (rt *Runtime) handleAdminSettingsPut(w http.ResponseWriter, r *http.Request
 		}
 		normPolicy = p
 	}
+	var normMoatCredits string
+	if body.MoatCredits != nil {
+		var ok bool
+		normMoatCredits, ok = normalizeGlobalMoatCreditsMode(*body.MoatCredits)
+		if !ok {
+			writeAdminError(w, http.StatusBadRequest, "moat_credits must be \"off\", \"on\", or \"passthrough\"")
+			return
+		}
+	}
 
 	if body.NewModelsDefault != nil {
 		rt.cfg.SwitchNewModelsPolicy(normPolicy, rt.catalog.Get())
@@ -768,6 +796,10 @@ func (rt *Runtime) handleAdminSettingsPut(w http.ResponseWriter, r *http.Request
 	if body.ZDR != nil {
 		rt.cfg.SetZDRMode(normZDR)
 		rt.cc.SetZDRMode(normZDR)
+	}
+	if body.MoatCredits != nil {
+		rt.cfg.SetMoatCreditsMode(normMoatCredits)
+		rt.cc.SetMoatCreditsMode(normMoatCredits)
 	}
 	if body.DisableSessionIdentity != nil {
 		rt.cfg.SetSessionIdentityDisabled(*body.DisableSessionIdentity)

@@ -21,7 +21,7 @@ const (
 	chatGPTBaseURL      = "https://chatgpt.com"
 	upstreamUserAgent   = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
 	defaultDataBuild    = "5750d92c02e7d1b6aa2ea1ffdb1c1fb376272952"
-	upstreamRetryBudget = 12 * time.Second
+	upstreamRetryBudget = 4 * time.Second
 	upstreamRetryBase   = 500 * time.Millisecond
 )
 
@@ -77,6 +77,9 @@ func isTransientError(err error) bool {
 	if err == nil {
 		return false
 	}
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, context.DeadlineExceeded) {
 		return true
 	}
@@ -86,7 +89,7 @@ func isTransientError(err error) bool {
 	}
 	var httpErr *UpstreamHTTPError
 	if errors.As(err, &httpErr) {
-		return httpErr.StatusCode == fhttp.StatusTooManyRequests || httpErr.StatusCode >= 500
+		return httpErr.StatusCode >= 500
 	}
 	lower := strings.ToLower(err.Error())
 	for _, frag := range transientErrFragments {
@@ -382,13 +385,17 @@ func (u *BackendClient) chatRequirements(ctx context.Context) error {
 
 func (u *BackendClient) bootstrap(ctx context.Context) error {
 	u.boot.mu.Lock()
-	defer u.boot.mu.Unlock()
 	if u.boot.completed && time.Since(u.boot.updatedAt) < 6*time.Hour {
 		u.build = u.boot.buildNumber
 		u.version = u.boot.dataBuild
 		u.scripts = append([]string(nil), u.boot.scriptSources...)
+		u.boot.mu.Unlock()
 		return nil
 	}
+	fallbackBuild := u.boot.buildNumber
+	fallbackVersion := u.boot.dataBuild
+	u.boot.mu.Unlock()
+
 	resp, err := u.requestRetry(ctx, fhttp.MethodGet, "/", nil, map[string]string{
 		"Accept":                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
 		"Accept-Language":           "en-US,en;q=0.9",
@@ -400,13 +407,16 @@ func (u *BackendClient) bootstrap(ctx context.Context) error {
 	})
 	if err != nil {
 		// Fall back to default build constants if homepage scrape is blocked.
-		u.build = u.boot.buildNumber
-		u.version = u.boot.dataBuild
+		u.build = fallbackBuild
+		u.version = fallbackVersion
 		return nil
 	}
 	defer resp.Body.Close()
 	parser := ScriptSrcParser{}
-	if err := parser.Parse(resp.Body); err == nil {
+	parseErr := parser.Parse(resp.Body)
+
+	u.boot.mu.Lock()
+	if parseErr == nil {
 		if parser.DataBuild != "" {
 			u.boot.dataBuild = parser.DataBuild
 		}
@@ -422,6 +432,7 @@ func (u *BackendClient) bootstrap(ctx context.Context) error {
 	u.scripts = append([]string(nil), u.boot.scriptSources...)
 	u.boot.updatedAt = time.Now()
 	u.boot.completed = true
+	u.boot.mu.Unlock()
 	return nil
 }
 
@@ -447,7 +458,7 @@ func (u *BackendClient) request(ctx context.Context, method, path string, payloa
 	for k, v := range extra {
 		req.Header.Set(k, v)
 	}
-	if ua, cookies := u.proxy.UpstreamClearance(ctx, u.baseURL); len(cookies) > 0 {
+	if ua, cookies := u.proxy.UpstreamClearanceForProxy(ctx, u.baseURL, u.accountProxy); len(cookies) > 0 {
 		if ua != "" {
 			req.Header.Set("User-Agent", ua)
 		}

@@ -20,7 +20,7 @@ import (
 const (
 	providerID      hub.ProviderID = "codebuddy"
 	embeddedVersion                = "v1.4.3"
-	embeddedCommit                 = "2e15ef2b255b80d4f555a043067212ca3803f3c0"
+	embeddedCommit                 = "aa6eea6db978dac5864234fb1285cd5daadca9fa"
 )
 
 var (

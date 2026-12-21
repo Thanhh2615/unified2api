@@ -54,6 +54,9 @@ func (s *scheduler) run() {
 	daily := time.NewTicker(1 * time.Hour)
 	retention := time.NewTicker(6 * time.Hour)
 	proxyReload := time.NewTicker(60 * time.Second)
+	// Conversation expiry sweep (#128): when auto-delete is on, also delete the
+	// web-side session.
+	convSweepTick := time.NewTicker(time.Minute)
 	// Keepalive: refresh 1PSIDTS soon after boot (imported tickets may already be
 	// near expiry), then follow the interval the rotation page hands back
 	// (measured at 600s).
@@ -62,6 +65,7 @@ func (s *scheduler) run() {
 	defer daily.Stop()
 	defer retention.Stop()
 	defer proxyReload.Stop()
+	defer convSweepTick.Stop()
 	defer rotate.Stop()
 
 	for {
@@ -76,6 +80,8 @@ func (s *scheduler) run() {
 			retentionSweep()
 		case <-proxyReload.C:
 			loadProxies()
+		case <-convSweepTick.C:
+			convSweep()
 		case <-rotate.C:
 			rotate.Reset(rotateAllAccounts())
 		}

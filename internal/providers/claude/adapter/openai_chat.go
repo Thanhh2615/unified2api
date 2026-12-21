@@ -236,7 +236,7 @@ func (s *chatStream) finish(reason string, usage repository.TextUsage, includeUs
 func openAIStream(c *gin.Context, model string, prompt service.Prompt, includeUsage bool) {
 	stream := newChatStream(c, model)
 	stream.send(gin.H{"role": "assistant"}, nil)
-	_, usage, err := runAndCollect("chat/completions", model, true, prompt, func(text string) {
+	_, usage, err := runAndCollect(c.Request.Context(), "chat/completions", model, true, prompt, func(text string) {
 		stream.send(gin.H{"content": text}, nil)
 	})
 	if err != nil {
@@ -304,7 +304,7 @@ func openAIToolStream(c *gin.Context, model string, prompt service.Prompt, inclu
 	stopReason := "stop"
 	toolIndex := 0
 
-	_, usage, err := runTaggedStream("chat/completions", model, prompt, func(ev TaggedStreamEvent) {
+	_, usage, err := runTaggedStream(c.Request.Context(), "chat/completions", model, prompt, func(ev TaggedStreamEvent) {
 		switch ev.Type {
 		case EventMessageStart:
 			stream.send(gin.H{"role": "assistant", "content": ""}, nil)

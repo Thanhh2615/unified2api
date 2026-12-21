@@ -80,6 +80,9 @@ func enrichRequestContext(r *http.Request) (ctx interface {
 	if zdr := strings.TrimSpace(r.Header.Get("X-Cmd-Zdr")); zdr != "" {
 		c = withCmdZdr(c, zdr)
 	}
+	if moat := strings.TrimSpace(r.Header.Get("X-Cmd-Moat-Credits")); moat != "" {
+		c = withCmdMoatCredits(c, moat)
+	}
 	if sid := strings.TrimSpace(r.Header.Get("X-Session-Id")); sid != "" {
 		c = withSessionID(c, sid)
 	}

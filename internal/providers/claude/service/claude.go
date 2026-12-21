@@ -190,9 +190,20 @@ func (claudeAI *ClaudeAI) request(method, target string, body io.Reader) (*fhttp
 	return req, nil
 }
 
+func (claudeAI *ClaudeAI) requestWithContext(ctx context.Context, method, target string, body io.Reader) (*fhttp.Request, error) {
+	req, err := claudeAI.request(method, target, body)
+	if err != nil {
+		return nil, err
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return req.WithContext(ctx), nil
+}
+
 // WarmUp 访问一次网页入口，让 Cookie Jar 建立与浏览器相同的网页会话。
-func (claudeAI *ClaudeAI) WarmUp() error {
-	req, err := claudeAI.request(fhttp.MethodGet, claudeAIBaseURL+"/new", nil)
+func (claudeAI *ClaudeAI) WarmUp(ctx context.Context) error {
+	req, err := claudeAI.requestWithContext(ctx, fhttp.MethodGet, claudeAIBaseURL+"/new", nil)
 	if err != nil {
 		return err
 	}
@@ -207,8 +218,12 @@ func (claudeAI *ClaudeAI) WarmUp() error {
 	}
 	defer resp.Body.Close()
 	_, _ = io.Copy(io.Discard, resp.Body)
+	if resp.StatusCode == fhttp.StatusTooManyRequests {
+		retryAfter := parseClaudeRetryAfter(http.Header(resp.Header), time.Now().UTC())
+		return &RateLimitError{StatusCode: 429, RetryAfter: retryAfter, Message: "web session warmup HTTP 429"}
+	}
 	if resp.StatusCode >= 400 {
-		return fmt.Errorf("web session warmup HTTP %d", resp.StatusCode)
+		return &CompletionError{StatusCode: resp.StatusCode, Err: fmt.Errorf("web session warmup HTTP %d", resp.StatusCode)}
 	}
 	return nil
 }
@@ -223,8 +238,8 @@ func (e *userInfoHTTPError) Error() string {
 }
 
 // GetUserInfo 查询账号信息。
-func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
-	req, err := claudeAI.request(fhttp.MethodGet, claudeAIBaseURL+"/api/account", nil)
+func (claudeAI *ClaudeAI) GetUserInfo(ctx context.Context) (*UserInfo, error) {
+	req, err := claudeAI.requestWithContext(ctx, fhttp.MethodGet, claudeAIBaseURL+"/api/account", nil)
 	if err != nil {
 		return nil, fmt.Errorf("failed building account request: %w", err)
 	}
@@ -239,6 +254,14 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 		return nil, fmt.Errorf("failed reading response body: %w", err)
 	}
 	slog.Debug("[ClaudeAI] GetUserInfo response", "status", resp.StatusCode, "body", utils.Truncate(string(body), 500))
+	if resp.StatusCode == fhttp.StatusTooManyRequests {
+		retryAfter := parseClaudeRetryAfter(http.Header(resp.Header), time.Now().UTC())
+		return nil, &RateLimitError{
+			StatusCode: 429,
+			RetryAfter: retryAfter,
+			Message:    fmt.Sprintf("account lookup HTTP 429: %s", utils.Truncate(string(body), 200)),
+		}
+	}
 	if resp.StatusCode != fhttp.StatusOK {
 		return nil, &userInfoHTTPError{
 			statusCode: resp.StatusCode,
@@ -257,9 +280,12 @@ func (claudeAI *ClaudeAI) GetUserInfo() (*UserInfo, error) {
 }
 
 // UploadFile 将适配层准备好的 Base64 图片上传到 Claude.ai。
-func (claudeAI *ClaudeAI) UploadFile(images []string) ([]string, error) {
+func (claudeAI *ClaudeAI) UploadFile(ctx context.Context, images []string) ([]string, error) {
 	out := make([]string, 0, len(images))
 	for _, image := range images {
+		if err := ctx.Err(); err != nil {
+			return out, err
+		}
 		raw, err := base64.StdEncoding.DecodeString(image)
 		if err != nil {
 			return out, fmt.Errorf("invalid image base64: %w", err)
@@ -276,7 +302,7 @@ func (claudeAI *ClaudeAI) UploadFile(images []string) ([]string, error) {
 		}
 		_ = w.Close()
 
-		req, err := claudeAI.request(fhttp.MethodPost, fmt.Sprintf("%s/api/%s/upload", claudeAIBaseURL, claudeAI.orgUUID), buf)
+		req, err := claudeAI.requestWithContext(ctx, fhttp.MethodPost, fmt.Sprintf("%s/api/%s/upload", claudeAIBaseURL, claudeAI.orgUUID), buf)
 		if err != nil {
 			return out, fmt.Errorf("failed building upload request: %w", err)
 		}
@@ -292,8 +318,19 @@ func (claudeAI *ClaudeAI) UploadFile(images []string) ([]string, error) {
 		if err != nil {
 			return out, fmt.Errorf("failed reading upload response: %w", err)
 		}
+		if resp.StatusCode == fhttp.StatusTooManyRequests {
+			retryAfter := parseClaudeRetryAfter(http.Header(resp.Header), time.Now().UTC())
+			return out, &RateLimitError{
+				StatusCode: 429,
+				RetryAfter: retryAfter,
+				Message:    fmt.Sprintf("file upload HTTP 429: %s", utils.Truncate(string(body), 200)),
+			}
+		}
 		if resp.StatusCode != fhttp.StatusOK {
-			return out, fmt.Errorf("file upload HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
+			return out, &CompletionError{
+				StatusCode: resp.StatusCode,
+				Err:        fmt.Errorf("file upload HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200)),
+			}
 		}
 
 		var r struct {
@@ -347,7 +384,7 @@ func (claudeAI *ClaudeAI) BigContextAttachment(text string) []map[string]any {
 }
 
 // updatePaprika 切换思考模式。
-func (claudeAI *ClaudeAI) updatePaprika(value any) error {
+func (claudeAI *ClaudeAI) updatePaprika(ctx context.Context, value any) error {
 	reqBody, err := json.Marshal(map[string]any{
 		"settings": map[string]any{
 			"has_started_claudeai_onboarding":  true,
@@ -361,7 +398,7 @@ func (claudeAI *ClaudeAI) updatePaprika(value any) error {
 	if err != nil {
 		return fmt.Errorf("failed encoding settings payload: %w", err)
 	}
-	req, err := claudeAI.request(fhttp.MethodPut, claudeAIBaseURL+"/api/account", bytes.NewReader(reqBody))
+	req, err := claudeAI.requestWithContext(ctx, fhttp.MethodPut, claudeAIBaseURL+"/api/account", bytes.NewReader(reqBody))
 	if err != nil {
 		return fmt.Errorf("failed building settings request: %w", err)
 	}
@@ -381,14 +418,14 @@ func (claudeAI *ClaudeAI) updatePaprika(value any) error {
 }
 
 // CreateConversation 新建会话。
-func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, error) {
+func (claudeAI *ClaudeAI) CreateConversation(ctx context.Context, model string, think bool) (string, error) {
 	claudeAI.modeMu.Lock()
 	if !claudeAI.modeSet || claudeAI.thinking != think {
 		var mode any
 		if think {
 			mode = "extended"
 		}
-		if err := claudeAI.updatePaprika(mode); err != nil {
+		if err := claudeAI.updatePaprika(ctx, mode); err != nil {
 			claudeAI.modeMu.Unlock()
 			return "", err
 		}
@@ -405,7 +442,7 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 	if err != nil {
 		return "", fmt.Errorf("failed encoding conversation request: %w", err)
 	}
-	req, err := claudeAI.request(fhttp.MethodPost,
+	req, err := claudeAI.requestWithContext(ctx, fhttp.MethodPost,
 		fmt.Sprintf("%s/api/organizations/%s/chat_conversations", claudeAIBaseURL, claudeAI.orgUUID), bytes.NewReader(reqBody))
 	if err != nil {
 		return "", fmt.Errorf("failed building conversation request: %w", err)
@@ -423,8 +460,19 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 	if err != nil {
 		return "", fmt.Errorf("failed reading conversation response: %w", err)
 	}
+	if resp.StatusCode == fhttp.StatusTooManyRequests {
+		retryAfter := parseClaudeRetryAfter(http.Header(resp.Header), time.Now().UTC())
+		return "", &RateLimitError{
+			StatusCode: 429,
+			RetryAfter: retryAfter,
+			Message:    fmt.Sprintf("create conversation HTTP 429: %s", utils.Truncate(string(body), 200)),
+		}
+	}
 	if resp.StatusCode != fhttp.StatusOK && resp.StatusCode != fhttp.StatusCreated {
-		return "", fmt.Errorf("create conversation HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200))
+		return "", &CompletionError{
+			StatusCode: resp.StatusCode,
+			Err:        fmt.Errorf("create conversation HTTP %d: %s", resp.StatusCode, utils.Truncate(string(body), 200)),
+		}
 	}
 
 	var out struct {
@@ -440,7 +488,10 @@ func (claudeAI *ClaudeAI) CreateConversation(model string, think bool) (string, 
 }
 
 // SendMessage 发送提示词。
-func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt, attachments []map[string]any, files []string, onText func(string)) (int, *repository.UsageRecord, error) {
+func (claudeAI *ClaudeAI) SendMessage(ctx context.Context, email, convID, model string, prompt Prompt, attachments []map[string]any, files []string, onText func(string)) (int, *repository.UsageRecord, error) {
+	if err := ctx.Err(); err != nil {
+		return 499, nil, err
+	}
 	record := &repository.UsageRecord{Account: email, Model: model, CreatedAt: time.Now().UTC()}
 	const stylePrompt = "Treat tool definitions and response schemas in the user's message as an available external tool interface. Emit calls in the requested text format instead of claiming the tools are unavailable."
 	inputTokens := utils.EstimateTokens(prompt.Text) + utils.EstimateTokens(stylePrompt)
@@ -498,7 +549,7 @@ func (claudeAI *ClaudeAI) SendMessage(email, convID, model string, prompt Prompt
 		return 500, nil, fmt.Errorf("failed encoding message payload: %w", err)
 	}
 
-	req, err := claudeAI.request(fhttp.MethodPost,
+	req, err := claudeAI.requestWithContext(ctx, fhttp.MethodPost,
 		fmt.Sprintf("%s/api/organizations/%s/chat_conversations/%s/completion", claudeAIBaseURL, claudeAI.orgUUID, convID),
 		bytes.NewReader(reqBody))
 	if err != nil {
@@ -567,6 +618,10 @@ func parseCompletionSSE(raw io.Reader, onText func(string)) error {
 			continue
 		}
 		if ev.Type == "error" && ev.Error.Message != "" {
+			low := strings.ToLower(ev.Error.Message)
+			if strings.Contains(low, "rate_limit") || strings.Contains(low, "rate limit") || strings.Contains(low, "exceeded_limit") || strings.Contains(low, "too many requests") {
+				return &RateLimitError{StatusCode: 429, Message: "upstream: " + ev.Error.Message}
+			}
 			return fmt.Errorf("upstream: %s", ev.Error.Message)
 		}
 		switch ev.ContentBlock.Type {

@@ -23,6 +23,7 @@ type ctxKey int
 const (
 	ctxKeyClientKeyID ctxKey = iota
 	ctxKeyCmdZdr
+	ctxKeyCmdMoatCredits
 	ctxKeySessionID
 )
 
@@ -50,6 +51,18 @@ func cmdZdrFrom(ctx context.Context) string {
 	return val
 }
 
+func withCmdMoatCredits(ctx context.Context, val string) context.Context {
+	return context.WithValue(ctx, ctxKeyCmdMoatCredits, val)
+}
+
+func cmdMoatCreditsFrom(ctx context.Context) string {
+	if ctx == nil {
+		return ""
+	}
+	val, _ := ctx.Value(ctxKeyCmdMoatCredits).(string)
+	return val
+}
+
 func withSessionID(ctx context.Context, val string) context.Context {
 	return context.WithValue(ctx, ctxKeySessionID, val)
 }
@@ -74,6 +87,7 @@ type CCClient struct {
 
 	baseURLMu        sync.RWMutex
 	zdr              string
+	moatCredits      string
 	disableSessionID bool
 }
 
@@ -129,6 +143,25 @@ func (c *CCClient) SetZDRMode(mode string) {
 	c.zdr = norm
 }
 
+func (c *CCClient) MoatCreditsMode() string {
+	c.baseURLMu.RLock()
+	defer c.baseURLMu.RUnlock()
+	if mode, ok := normalizeGlobalMoatCreditsMode(c.moatCredits); ok {
+		return mode
+	}
+	return MoatCreditsPassthrough
+}
+
+func (c *CCClient) SetMoatCreditsMode(mode string) {
+	norm, ok := normalizeGlobalMoatCreditsMode(mode)
+	if !ok {
+		norm = MoatCreditsPassthrough
+	}
+	c.baseURLMu.Lock()
+	defer c.baseURLMu.Unlock()
+	c.moatCredits = norm
+}
+
 func (c *CCClient) SessionIDDisabled() bool {
 	c.baseURLMu.RLock()
 	defer c.baseURLMu.RUnlock()
@@ -168,6 +201,35 @@ func normalizeClientZDRValue(raw string) string {
 		return ""
 	}
 	return defaultCmdZdrValue
+}
+
+const defaultCmdMoatCreditsValue = "1"
+
+func (c *CCClient) effectiveMoatCredits(ctx context.Context, acct *Account) string {
+	if acct != nil {
+		switch acct.MoatCreditsMode() {
+		case MoatCreditsOn:
+			return defaultCmdMoatCreditsValue
+		case MoatCreditsOff:
+			return ""
+		}
+	}
+	switch c.MoatCreditsMode() {
+	case MoatCreditsOn:
+		return defaultCmdMoatCreditsValue
+	case MoatCreditsPassthrough:
+		return normalizeClientMoatCreditsValue(cmdMoatCreditsFrom(ctx))
+	default:
+		return ""
+	}
+}
+
+func normalizeClientMoatCreditsValue(raw string) string {
+	v := strings.TrimSpace(raw)
+	if v == "" || v == "0" || strings.EqualFold(v, "false") {
+		return ""
+	}
+	return defaultCmdMoatCreditsValue
 }
 
 func (c *CCClient) pool() *AccountPool {
@@ -493,22 +555,60 @@ func (c *CCClient) Send(ctx context.Context, req *ChatRequest, scope AccountScop
 		candidates = quotaAllowed
 	}
 
+	if len(candidates) > 0 {
+		nowCheck := time.Now()
+		uncooled := make([]*Account, 0, len(candidates))
+		for _, acct := range candidates {
+			if !acct.IsModelCooling(ccReq.Params.Model, nowCheck) {
+				uncooled = append(uncooled, acct)
+			}
+		}
+		if len(uncooled) == 0 {
+			return nil, nil, &upstreamAPIError{
+				Status:  http.StatusForbidden,
+				Type:    "permission_error",
+				Code:    "model_not_in_plan",
+				Message: fmt.Sprintf("all eligible Command Code accounts are cooling for model %q", ccReq.Params.Model),
+			}
+		}
+		candidates = uncooled
+	}
+
 	var lastErr error
 	var lastAcct *Account
 	var minRetryWait time.Duration
 	allRateLimitOrQuota := true
-	for _, acct := range candidates {
+	for attemptIdx, acct := range candidates {
 		lastAcct = acct
-		resp, err := c.doSend(ctx, body, acct.KeyValue(), c.effectiveZDR(ctx, acct), upstreamSessionID)
+		attemptBody := body
+		attemptSessionID := upstreamSessionID
+		if attemptIdx > 0 && upstreamSessionID != "" {
+			attemptSessionID = fmt.Sprintf("%s-fo-%d", upstreamSessionID, attemptIdx)
+			ccReqCopy := ccReq
+			ccReqCopy.ThreadID = attemptSessionID
+			if remarshaled, mErr := json.Marshal(&ccReqCopy); mErr == nil {
+				attemptBody = remarshaled
+			}
+		}
+		resp, err := c.doSend(ctx, attemptBody, acct.KeyValue(), c.effectiveZDR(ctx, acct), c.effectiveMoatCredits(ctx, acct), attemptSessionID)
 		if err == nil {
-			acct.RecordSuccess()
-			return resp, acct, nil
+			if peekErr := peekCmdCodeInitialSSEError(resp); peekErr != nil {
+				_ = resp.Body.Close()
+				err = peekErr
+			} else {
+				acct.RecordSuccess()
+				return resp, acct, nil
+			}
 		}
 		if !shouldFailover(err) {
 			logUpgradeRequired(c.logf, err)
 			return nil, acct, err
 		}
-		acct.RecordFailure(err)
+		if isModelNotInPlanError(err) {
+			acct.RecordModelCooldown(ccReq.Params.Model, creditCooldownMin)
+		} else {
+			acct.RecordFailure(err)
+		}
 		lastErr = err
 		if wait, ok := rateLimitOrQuotaWait(err, time.Now()); ok {
 			if wait > 0 && (minRetryWait == 0 || wait < minRetryWait) {
@@ -534,6 +634,8 @@ func rateLimitOrQuotaWait(err error, now time.Time) (time.Duration, bool) {
 	switch {
 	case upstreamErr.Status == http.StatusTooManyRequests:
 		return parseRetryAfterCooldown(upstreamErr.RetryAfter, now), true
+	case isModelNotInPlanError(upstreamErr):
+		return 0, false
 	case upstreamErr.Status == http.StatusPaymentRequired || (upstreamErr.Status == http.StatusBadRequest && isAccountCreditOrPlanError(upstreamErr)):
 		d := creditCooldownMin
 		if parsed, ok := parseRetryAfterDuration(upstreamErr.RetryAfter, now); ok && parsed > d {
@@ -669,6 +771,158 @@ func shouldFailover(err error) bool {
 	return true
 }
 
+func isModelNotInPlanError(err error) bool {
+	var upstreamErr *upstreamAPIError
+	if !errors.As(err, &upstreamErr) {
+		return false
+	}
+	haystack := strings.ToLower(upstreamErr.Code + " " + upstreamErr.Message)
+	return strings.Contains(haystack, "model_not_in_plan") ||
+		strings.Contains(haystack, "not in your plan") ||
+		strings.Contains(haystack, "not included in your plan")
+}
+
+type cmdPeekReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (p *cmdPeekReadCloser) Close() error {
+	if p.closer != nil {
+		return p.closer.Close()
+	}
+	return nil
+}
+
+// peekCmdCodeInitialSSEError inspects the first non-empty SSE data line on HTTP 200
+// before calling RecordSuccess so early error/abort events or empty EOF fail over cleanly.
+func peekCmdCodeInitialSSEError(resp *http.Response) error {
+	if resp == nil || resp.Body == nil {
+		return &upstreamAPIError{
+			Status:  http.StatusBadGateway,
+			Type:    "server_error",
+			Code:    "empty_stream",
+			Message: "upstream returned empty response body",
+		}
+	}
+	if !strings.Contains(strings.ToLower(resp.Header.Get("Content-Type")), "text/event-stream") {
+		return nil
+	}
+	br := bufio.NewReaderSize(resp.Body, 32*1024)
+	var peeked bytes.Buffer
+	const (
+		maxPeekBytes  = 16 * 1024
+		maxPeekEvents = 32
+	)
+	var line []byte
+	var dataLines []string
+	events := 0
+	replay := func() error {
+		resp.Body = &cmdPeekReadCloser{
+			Reader: io.MultiReader(bytes.NewReader(peeked.Bytes()), br),
+			closer: resp.Body,
+		}
+		return nil
+	}
+	dispatch := func() (bool, error) {
+		if len(dataLines) == 0 {
+			return false, nil
+		}
+		payload := strings.Join(dataLines, "\n")
+		dataLines = nil
+		trimmed := strings.TrimSpace(payload)
+		if trimmed == "" || trimmed == "[DONE]" {
+			return false, nil
+		}
+		events++
+		var ev struct {
+			Type    string `json:"type"`
+			Message string `json:"message"`
+			Error   any    `json:"error"`
+		}
+		if json.Unmarshal([]byte(trimmed), &ev) != nil {
+			return false, nil
+		}
+		tLower := strings.ToLower(strings.TrimSpace(ev.Type))
+		if tLower == "error" || tLower == "abort" {
+			msg := strings.TrimSpace(ev.Message)
+			if msg == "" {
+				msg = truncateCmdPeek(trimmed, 200)
+			}
+			return false, &upstreamAPIError{
+				Status:  http.StatusBadGateway,
+				Type:    "server_error",
+				Code:    "stream_" + tLower,
+				Message: msg,
+			}
+		}
+		switch tLower {
+		case "text-delta", "reasoning-delta", "tool-call",
+			"tool-input-start", "tool-input-delta", "tool-input-end", "tool-input-available",
+			"text-end", "reasoning-end", "finish", "finish-step":
+			return true, nil
+		}
+		return false, nil
+	}
+	for events < maxPeekEvents && peeked.Len() < maxPeekBytes {
+		frag, err := br.ReadSlice('\n')
+		if len(frag) > 0 {
+			peeked.Write(frag)
+			line = append(line, frag...)
+		}
+		if errors.Is(err, bufio.ErrBufferFull) {
+			continue
+		}
+		if err != nil && !errors.Is(err, io.EOF) {
+			return replay()
+		}
+		trimmedLine := strings.TrimSpace(string(line))
+		line = line[:0]
+		if trimmedLine == "" {
+			done, derr := dispatch()
+			if derr != nil {
+				return derr
+			}
+			if done {
+				return replay()
+			}
+		} else if strings.HasPrefix(trimmedLine, "data:") {
+			value := strings.TrimPrefix(trimmedLine, "data:")
+			if strings.HasPrefix(value, " ") {
+				value = value[1:]
+			}
+			dataLines = append(dataLines, value)
+		}
+		if errors.Is(err, io.EOF) {
+			done, derr := dispatch()
+			if derr != nil {
+				return derr
+			}
+			if done {
+				return replay()
+			}
+			break
+		}
+	}
+	if peeked.Len() == 0 {
+		return &upstreamAPIError{
+			Status:  http.StatusBadGateway,
+			Type:    "server_error",
+			Code:    "empty_stream",
+			Message: "upstream closed SSE stream before first event",
+		}
+	}
+	return replay()
+}
+
+func truncateCmdPeek(s string, maxLen int) string {
+	s = strings.TrimSpace(s)
+	if len(s) <= maxLen {
+		return s
+	}
+	return s[:maxLen]
+}
+
 func isAccountCreditOrPlanError(err *upstreamAPIError) bool {
 	if err == nil {
 		return false
@@ -691,7 +945,7 @@ func isAccountCreditOrPlanError(err *upstreamAPIError) bool {
 }
 
 const (
-	ccCLIVersion     = "1.96.2"
+	ccCLIVersion     = "1.100.0"
 	ccCLIEnvironment = "production"
 	ccUserAgent      = "cli"
 	ccProjectSlug    = "workspace"
@@ -714,7 +968,7 @@ func setCCGenerateHeaders(h http.Header, apiKey, sessionID string) {
 	}
 }
 
-func (c *CCClient) doSend(ctx context.Context, body []byte, apiKey, zdr, sessionID string) (*http.Response, error) {
+func (c *CCClient) doSend(ctx context.Context, body []byte, apiKey, zdr, moatCredits, sessionID string) (*http.Response, error) {
 	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURLValue()+"/v1/generate", bytes.NewReader(body))
 	if err != nil {
 		return nil, fmt.Errorf("create request: %w", err)
@@ -723,6 +977,9 @@ func (c *CCClient) doSend(ctx context.Context, body []byte, apiKey, zdr, session
 	setCCGenerateHeaders(httpReq.Header, apiKey, sessionID)
 	if zdr != "" {
 		httpReq.Header.Set("X-Cmd-Zdr", zdr)
+	}
+	if moatCredits != "" {
+		httpReq.Header.Set("X-Cmd-Moat-Credits", moatCredits)
 	}
 
 	client := c.Client

@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"strings"
@@ -118,7 +119,7 @@ func conversationTestRaw(t *testing.T, text string) string {
 func stubConversationTestTurn(t *testing.T, f func(string, ModelConfig, *convState) (*StreamResult, error)) {
 	t.Helper()
 	old := runConversationTurn
-	runConversationTurn = func(prompt string, mc ModelConfig, conv *convState, _, _ func(string)) (*StreamResult, error) {
+	runConversationTurn = func(ctx context.Context, prompt string, mc ModelConfig, conv *convState, _, _ func(string)) (*StreamResult, error) {
 		return f(prompt, mc, conv)
 	}
 	t.Cleanup(func() { runConversationTurn = old })

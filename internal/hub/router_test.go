@@ -825,3 +825,19 @@ func TestEncodeGatewayModelEntryDropsImpossibleOutputLimits(t *testing.T) {
 		t.Fatalf("expected valid max_output_tokens=128000 to be preserved, got %v", valid["max_output_tokens"])
 	}
 }
+
+func TestGatewayRouterCrossFailoverOn429(t *testing.T) {
+	router, _, allKey, _, _, cl, m3 := newThreeProviderTestRouter(t, true, false)
+	cl.handlerFn = func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = w.Write([]byte(`{"error":{"message":"rate limit exceeded"}}`))
+	}
+	rec := doJSONReq(t, router, http.MethodPost, "/v1/chat/completions", allKey, []byte(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected cross-failover from 429 claude to 200 mock3, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if cl.calls != 1 || m3.calls != 1 {
+		t.Fatalf("expected cl=1 m3=1 calls, got cl=%d m3=%d", cl.calls, m3.calls)
+	}
+}

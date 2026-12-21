@@ -209,7 +209,7 @@ func responsesStream(c *gin.Context, model string, prompt service.Prompt) {
 	stream.emit("response.output_item.added", gin.H{"output_index": 0, "item": item})
 	stream.emit("response.content_part.added", gin.H{"item_id": item["id"], "output_index": 0, "content_index": 0, "part": gin.H{"type": "output_text", "text": "", "annotations": []any{}}})
 
-	text, usage, err := runAndCollect("responses", model, true, prompt, func(text string) {
+	text, usage, err := runAndCollect(c.Request.Context(), "responses", model, true, prompt, func(text string) {
 		text = stripThinkingTags(text)
 		stream.emit("response.output_text.delta", gin.H{"item_id": item["id"], "output_index": 0, "content_index": 0, "delta": text})
 	})
@@ -344,7 +344,7 @@ func responsesToolStream(c *gin.Context, model string, prompt service.Prompt) {
 		stream.emit("response.output_text.delta", gin.H{"item_id": textItemID, "output_index": outputIndex, "content_index": 0, "delta": s})
 	}
 
-	rawText, usage, err := runTaggedStream("responses", model, prompt, func(ev TaggedStreamEvent) {
+	rawText, usage, err := runTaggedStream(c.Request.Context(), "responses", model, prompt, func(ev TaggedStreamEvent) {
 		switch ev.Type {
 		case EventBlockStart:
 			// Internal thinking is not exposed as Responses output_text.

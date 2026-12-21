@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -93,7 +94,7 @@ func TestXSRFRetryUpdatesTokenForConversationDeletion(t *testing.T) {
 	xsrfMu.Lock()
 	xsrfCache[xsrfKey(cookie, 0)] = xsrfEntry{token: oldToken, fetched: time.Now()}
 	xsrfMu.Unlock()
-	_, err = streamGenerateOnce("hi", "hi", ModelConfig{Mode: 1, PinAccountID: id}, nil, nil, nil, nil)
+	_, err = streamGenerateOnce(context.Background(), "hi", "hi", ModelConfig{Mode: 1, PinAccountID: id}, nil, nil, nil, nil)
 	if err != nil {
 		t.Fatalf("generation did not recover from the XSRF rejection: %v", err)
 	}

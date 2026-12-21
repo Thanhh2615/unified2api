@@ -285,7 +285,7 @@ func (p *KeyPool) AcquireOrder(opts AcquireOptions) ([]KeyConfig, time.Duration)
 		return nil, p.computeRetryAfterLocked(scopedEnabled, model, now)
 	}
 
-	ordered := p.orderEligibleLocked(eligible, opts.SessionID, now)
+	ordered := p.orderEligibleLocked(eligible, opts.SessionID, now, true)
 	limit := len(ordered)
 	if limit > MaxAttemptsPerRequest {
 		limit = MaxAttemptsPerRequest
@@ -326,9 +326,96 @@ func (p *KeyPool) AllCappedRetryAfter(model string, allowedKeyIDs []string, scop
 	return p.computeRetryAfterLocked(scopedEnabled, model, now)
 }
 
+// PoolSizeScoped returns the number of enabled keys matching scope.
+func (p *KeyPool) PoolSizeScoped(allowedKeyIDs []string, scopeEnforced bool) int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	count := 0
+	for _, ks := range p.keys {
+		if !ks.cfg.IsEnabled() {
+			continue
+		}
+		if scopeEnforced && !keyAllowedByScope(ks.cfg, allowedKeyIDs) {
+			continue
+		}
+		count++
+	}
+	return count
+}
+
+// AcquireNext dynamically picks the next eligible key not in excluded using the pool strategy.
+func (p *KeyPool) AcquireNext(opts AcquireOptions, excluded map[string]bool) (KeyConfig, bool, time.Duration) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	now := p.nowFn()
+	model := strings.TrimSpace(opts.Model)
+	p.refreshAllGroupsLocked(now)
+
+	var scopedEnabled []*keyRuntimeState
+	var eligible []*keyRuntimeState
+
+	for _, ks := range p.keys {
+		if !ks.cfg.IsEnabled() {
+			continue
+		}
+		if opts.ScopeEnforced && !keyAllowedByScope(ks.cfg, opts.AllowedKeyIDs) {
+			continue
+		}
+		scopedEnabled = append(scopedEnabled, ks)
+		if excluded[ks.cfg.ID] {
+			continue
+		}
+		if p.isKeyEligibleLocked(ks, model, now) {
+			eligible = append(eligible, ks)
+		}
+	}
+
+	if len(eligible) == 0 {
+		if len(scopedEnabled) == 0 {
+			return KeyConfig{}, false, 0
+		}
+		return KeyConfig{}, false, p.computeRetryAfterLocked(scopedEnabled, model, now)
+	}
+	ordered := p.orderEligibleLocked(eligible, opts.SessionID, now, len(excluded) == 0)
+	return ordered[0].cfg, true, 0
+}
+
+// MarkKeyCooldown places a key on a short monotonic cooldown without escalating auth strikes or CB state.
+func (p *KeyPool) MarkKeyCooldown(keyID string, dur time.Duration, reason string) {
+	if dur <= 0 {
+		return
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	ks, ok := p.byID[strings.TrimSpace(keyID)]
+	if !ok {
+		return
+	}
+	until := p.nowFn().Add(dur)
+	if ks.keyCooldown == nil || until.After(ks.keyCooldown.Until) {
+		ks.keyCooldown = &cooldownEntry{
+			Until:  until,
+			Reason: reason,
+			Steps:  1,
+		}
+		ks.lastError = reason
+	}
+}
+
 // AcquireSlot atomically checks RPM, concurrency, cooldown, daily cap, and CB state
 // without blocking, returning a release func on success.
 func (p *KeyPool) AcquireSlot(keyID, model string) (func(), bool) {
+	rel, ok := p.AcquireSlotWithRollback(keyID, model)
+	if !ok {
+		return nil, false
+	}
+	return func() { rel(true) }, true
+}
+
+// AcquireSlotWithRollback works like AcquireSlot, rolling back the RPM/usage reservation
+// when release(false) is called (for example after a local proxy failure before upstream I/O).
+func (p *KeyPool) AcquireSlotWithRollback(keyID, model string) (func(commitUsage bool), bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -362,7 +449,7 @@ func (p *KeyPool) AcquireSlot(keyID, model string) (func(), bool) {
 	ks.totalUsed++
 
 	var once sync.Once
-	release := func() {
+	release := func(commitUsage bool) {
 		once.Do(func() {
 			p.mu.Lock()
 			defer p.mu.Unlock()
@@ -371,6 +458,17 @@ func (p *KeyPool) AcquireSlot(keyID, model string) (func(), bool) {
 			}
 			if isHalfOpenProbe {
 				ks.halfOpenProbeInFlight = false
+			}
+			if !commitUsage {
+				for i := len(ks.rpmTimestamps) - 1; i >= 0; i-- {
+					if ks.rpmTimestamps[i].Equal(now) {
+						ks.rpmTimestamps = append(ks.rpmTimestamps[:i], ks.rpmTimestamps[i+1:]...)
+						break
+					}
+				}
+				if ks.totalUsed > 0 {
+					ks.totalUsed--
+				}
 			}
 		})
 	}
@@ -1079,7 +1177,7 @@ func (p *KeyPool) computeRetryAfterLocked(keys []*keyRuntimeState, model string,
 	return minWait
 }
 
-func (p *KeyPool) orderEligibleLocked(eligible []*keyRuntimeState, sessionID string, now time.Time) []*keyRuntimeState {
+func (p *KeyPool) orderEligibleLocked(eligible []*keyRuntimeState, sessionID string, now time.Time, advance bool) []*keyRuntimeState {
 	ordered := slices.Clone(eligible)
 	switch p.strategy {
 	case StrategyFillFirst:
@@ -1117,15 +1215,25 @@ func (p *KeyPool) orderEligibleLocked(eligible []*keyRuntimeState, sessionID str
 		}
 		totalWeight := 0
 		bestIdx := 0
-		for i, ks := range ordered {
-			w := ks.cfg.EffectiveWeight()
-			totalWeight += w
-			ks.swrrCurrentWeight += w
-			if ks.swrrCurrentWeight > ordered[bestIdx].swrrCurrentWeight {
-				bestIdx = i
+		if advance {
+			for i, ks := range ordered {
+				w := ks.cfg.EffectiveWeight()
+				totalWeight += w
+				ks.swrrCurrentWeight += w
+				if ks.swrrCurrentWeight > ordered[bestIdx].swrrCurrentWeight {
+					bestIdx = i
+				}
+			}
+			ordered[bestIdx].swrrCurrentWeight -= totalWeight
+		} else {
+			projected := make([]int, len(ordered))
+			for i, ks := range ordered {
+				projected[i] = ks.swrrCurrentWeight + ks.cfg.EffectiveWeight()
+				if projected[i] > projected[bestIdx] {
+					bestIdx = i
+				}
 			}
 		}
-		ordered[bestIdx].swrrCurrentWeight -= totalWeight
 		return rotateFromIndex(ordered, bestIdx)
 
 	case StrategySessionSticky:
@@ -1135,20 +1243,26 @@ func (p *KeyPool) orderEligibleLocked(eligible []*keyRuntimeState, sessionID str
 			if pin, ok := p.sessionPins[sessionHash]; ok {
 				for idx, ks := range ordered {
 					if ks.cfg.ID == pin.keyID {
-						p.sessionPins[sessionHash] = sessionPinEntry{keyID: pin.keyID, lastAt: now}
+						if advance {
+							p.sessionPins[sessionHash] = sessionPinEntry{keyID: pin.keyID, lastAt: now}
+						}
 						return rotateFromIndex(ordered, idx)
 					}
 				}
 			}
 			startIdx := int(binary.BigEndian.Uint64(sum[:8]) % uint64(len(ordered)))
-			p.recordSessionPinLocked(sessionHash, ordered[startIdx].cfg.ID, now)
+			if advance {
+				p.recordSessionPinLocked(sessionHash, ordered[startIdx].cfg.ID, now)
+			}
 			return rotateFromIndex(ordered, startIdx)
 		}
 		fallthrough
 
 	default: // StrategyRoundRobin
 		startIdx := int(p.rrCursor % uint64(len(ordered)))
-		p.rrCursor++
+		if advance {
+			p.rrCursor++
+		}
 		return rotateFromIndex(ordered, startIdx)
 	}
 }

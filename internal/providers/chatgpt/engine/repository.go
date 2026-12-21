@@ -26,8 +26,10 @@ type Repository struct {
 	sqlDB *sql.DB
 	path  string
 
-	rrMu   sync.Mutex
-	cursor uint64
+	rrMu       sync.Mutex
+	cursor     uint64
+	cooldownMu sync.Mutex
+	cooldowns  map[string]time.Time
 }
 
 func OpenRepository(dataDir string) (*Repository, error) {
@@ -54,7 +56,7 @@ func OpenRepository(dataDir string) (*Repository, error) {
 		_ = sqlDB.Close()
 		return nil, fmt.Errorf("migrate chatgpt sqlite: %w", err)
 	}
-	return &Repository{db: db, sqlDB: sqlDB, path: dbPath}, nil
+	return &Repository{db: db, sqlDB: sqlDB, path: dbPath, cooldowns: map[string]time.Time{}}, nil
 }
 
 func (r *Repository) Path() string { return r.path }
@@ -262,7 +264,48 @@ func (r *Repository) AccountLabels(ctx context.Context) map[string]string {
 	return out
 }
 
+func (r *Repository) MarkCooldown(id string, until time.Time) {
+	if id == "" || until.IsZero() {
+		return
+	}
+	r.cooldownMu.Lock()
+	defer r.cooldownMu.Unlock()
+	if r.cooldowns == nil {
+		r.cooldowns = map[string]time.Time{}
+	}
+	if cur, ok := r.cooldowns[id]; !ok || until.After(cur) {
+		r.cooldowns[id] = until.UTC()
+	}
+}
+
+func (r *Repository) ClearCooldown(id string) {
+	if id == "" {
+		return
+	}
+	r.cooldownMu.Lock()
+	delete(r.cooldowns, id)
+	r.cooldownMu.Unlock()
+}
+
+func (r *Repository) IsCooling(id string, now time.Time) bool {
+	if id == "" {
+		return false
+	}
+	r.cooldownMu.Lock()
+	defer r.cooldownMu.Unlock()
+	until, ok := r.cooldowns[id]
+	if !ok {
+		return false
+	}
+	if !until.After(now) {
+		delete(r.cooldowns, id)
+		return false
+	}
+	return true
+}
+
 func (r *Repository) RecordUsage(ctx context.Context, id string, promptTok, compTok int64) {
+	r.ClearCooldown(id)
 	now := time.Now().UTC()
 	_ = r.db.WithContext(ctx).Model(&Account{}).Where("id = ?", id).Updates(map[string]any{
 		"total_requests": gorm.Expr("total_requests + 1"),
@@ -294,9 +337,21 @@ func (r *Repository) NextActiveAccount(ctx context.Context, scope AccountScope, 
 	if err != nil {
 		return Account{}, err
 	}
-	candidates := make([]Account, 0, len(all))
-	for _, a := range all {
+	if len(all) == 0 {
+		return Account{}, ErrNotFound
+	}
+	now := time.Now().UTC()
+	r.rrMu.Lock()
+	start := int(r.cursor % uint64(len(all)))
+	r.cursor++
+	r.rrMu.Unlock()
+
+	for offset := 0; offset < len(all); offset++ {
+		a := all[(start+offset)%len(all)]
 		if !a.Enabled || a.Status == StatusDisabled || a.Status == StatusError {
+			continue
+		}
+		if r.IsCooling(a.ID, now) {
 			continue
 		}
 		if excludedIDs[a.ID] {
@@ -308,16 +363,9 @@ func (r *Repository) NextActiveAccount(ctx context.Context, scope AccountScope, 
 		if len(allowedPlans) > 0 && !allowedPlans[strings.ToLower(a.Plan)] {
 			continue
 		}
-		candidates = append(candidates, a)
+		return a, nil
 	}
-	if len(candidates) == 0 {
-		return Account{}, ErrNotFound
-	}
-	r.rrMu.Lock()
-	idx := int(r.cursor % uint64(len(candidates)))
-	r.cursor++
-	r.rrMu.Unlock()
-	return candidates[idx], nil
+	return Account{}, ErrNotFound
 }
 
 func (r *Repository) Stats(ctx context.Context) (PoolStats, int64, int64, int64) {

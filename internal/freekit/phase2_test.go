@@ -51,8 +51,8 @@ func TestClassifyForbiddenIsEntitlementNotAuth(t *testing.T) {
 	if !ce.Retryable {
 		t.Fatal("403 must stay retryable so another key is tried")
 	}
-	if ce.PenalizeKey {
-		t.Fatal("403 must not penalize the key: entitlement is not a credential fault")
+	if !ce.PenalizeKey || ce.RetryAfter != 5*time.Minute {
+		t.Fatalf("403 must cool down key for 5m without escalating auth strike: %+v", ce)
 	}
 }
 

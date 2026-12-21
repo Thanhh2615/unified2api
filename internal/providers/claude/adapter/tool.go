@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -14,6 +15,46 @@ type ToolCall struct {
 	ID        string
 	Name      string
 	Arguments string
+}
+
+func extractToolNames(tools []map[string]any) []string {
+	names := make([]string, 0, len(tools))
+	for _, tool := range tools {
+		fn := tool
+		if t, _ := tool["type"].(string); t == "function" {
+			if f, ok := tool["function"].(map[string]any); ok {
+				fn = f
+			}
+		}
+		if name, _ := fn["name"].(string); strings.TrimSpace(name) != "" {
+			names = append(names, strings.TrimSpace(name))
+		}
+	}
+	return names
+}
+
+func latestUserText(messages []Message) string {
+	for i := len(messages) - 1; i >= 0; i-- {
+		if messages[i].Role == "user" && strings.TrimSpace(messages[i].Content) != "" {
+			return strings.TrimSpace(messages[i].Content)
+		}
+	}
+	return ""
+}
+
+func buildToolAnchor(tools []map[string]any, parallel bool) string {
+	tag := "<tool_call>{\"name\":\"ToolName\",\"arguments\":{...}}</tool_call>"
+	if parallel {
+		tag = "<tool_calls>[{\"name\":\"ToolName\",\"arguments\":{...}}]</tool_calls>"
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "Tool protocol remains active (context.txt is only conversation history). Output only <think>...</think> and one terminal block: either %s or <final_answer>...</final_answer>.", tag)
+	if names := extractToolNames(tools); len(names) > 0 {
+		b.WriteString(" Available tools: ")
+		b.WriteString(strings.Join(names, ", "))
+		b.WriteString(".")
+	}
+	return b.String()
 }
 
 func buildToolPrompt(messages []Message, tools []map[string]any, parallel bool) service.Prompt {
@@ -35,7 +76,11 @@ func buildToolPrompt(messages []Message, tools []map[string]any, parallel bool) 
 			parts = append(parts, fmt.Sprintf("Verbatim JSON-string result from tool call_id=%s:\n<tool_result_json>%s</tool_result_json>", message.ToolCallID, result))
 		}
 	}
-	return service.Prompt{Text: strings.Join(parts, "\n\n")}
+	return service.Prompt{
+		Text:       strings.Join(parts, "\n\n"),
+		ToolAnchor: buildToolAnchor(tools, parallel),
+		LatestUser: latestUserText(messages),
+	}
 }
 
 func toolChoiceInstruction(raw json.RawMessage) string {
@@ -189,13 +234,13 @@ func argsJSON(args map[string]any) string {
 
 // runTaggedStream 消费 Runner 的文本回调，逐分片喂给标签流式解析器，
 // 把中间事件交给 onEvent 处理。返回 completion 结果与错误。
-func runTaggedStream(endpoint, model string, prompt service.Prompt, onEvent func(TaggedStreamEvent)) (string, repository.TextUsage, error) {
+func runTaggedStream(ctx context.Context, endpoint, model string, prompt service.Prompt, onEvent func(TaggedStreamEvent)) (string, repository.TextUsage, error) {
 	parser := NewTaggedStreamParser()
 	start := time.Now()
 	firstTokenMs := int64(0)
 	firstSeen := false
 	var output strings.Builder
-	res, err := runner.Complete(model, prompt, func(t string) {
+	res, err := runner.Complete(ctx, model, prompt, func(t string) {
 		if t != "" && !firstSeen {
 			firstSeen = true
 			firstTokenMs = time.Since(start).Milliseconds()

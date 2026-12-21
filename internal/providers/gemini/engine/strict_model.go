@@ -104,20 +104,26 @@ func coolingAccounts(mc ModelConfig) (map[int64]bool, time.Duration) {
 	return out, soonest
 }
 
-// pickAccountForModel 挑号，跳过 exclude（本次请求里已经被降级过的）和正在为 mc 冷却的号。
+// pickAccountForModelWithSlot 挑号，跳过 exclude（本次请求里已经被降级过的）和正在为 mc 冷却的号。
 // 返回的 skip 是两者合集，换号重取时要接着用它。
 //
 // 池里有号但全被跳过时报 *ModelDowngradedError，而不是返回 nil 让请求退成匿名：
 // 匿名对登录模型同样是降级，那正是开 strict_model 想避免的。
-func pickAccountForModel(mc ModelConfig, exclude map[int64]bool) (*CookieAccount, map[int64]bool, error) {
-	return pickAccountForModelInternal(mc, exclude, false)
+func pickAccountForModelWithSlot(mc ModelConfig, exclude map[int64]bool) (*CookieAccount, map[int64]bool, error) {
+	a, skip, _, _, err := pickAccountForModelInternal(mc, exclude, true)
+	return a, skip, err
 }
 
-func pickAccountForModelWithSlot(mc ModelConfig, exclude map[int64]bool) (*CookieAccount, map[int64]bool, error) {
+func pickAccountForModelWithSlotPrev(mc ModelConfig, exclude map[int64]bool) (*CookieAccount, map[int64]bool, time.Time, time.Time, error) {
 	return pickAccountForModelInternal(mc, exclude, true)
 }
 
-func pickAccountForModelInternal(mc ModelConfig, exclude map[int64]bool, acquireSlot bool) (*CookieAccount, map[int64]bool, error) {
+func pickAccountForModel(mc ModelConfig, exclude map[int64]bool) (*CookieAccount, map[int64]bool, error) {
+	a, skip, _, _, err := pickAccountForModelInternal(mc, exclude, false)
+	return a, skip, err
+}
+
+func pickAccountForModelInternal(mc ModelConfig, exclude map[int64]bool, acquireSlot bool) (*CookieAccount, map[int64]bool, time.Time, time.Time, error) {
 	skip := map[int64]bool{}
 	for id := range exclude {
 		skip[id] = true
@@ -131,35 +137,43 @@ func pickAccountForModelInternal(mc ModelConfig, exclude map[int64]bool, acquire
 		}
 	}
 	if acquireSlot {
-		if a, wait, reason := pickCookieAccountWithSlot(skip, time.Now()); a != nil {
-			return a, skip, nil
-		} else if wait > 0 && !(rtCfg().StrictModel && soonest > 0) {
-			return nil, skip, &RateLimitError{Reason: reason, ProxyID: -1, RetryAfter: wait}
+		now := time.Now()
+		if a, wait, reason, prev := pickCookieAccountWithSlotPrev(skip, now); a != nil {
+			return a, skip, prev, now, nil
+		} else if wait > 0 && (((reason == "account_pacing" || reason == "account_concurrent") && wait <= maxAccountPacingWait) || !(rtCfg().StrictModel && soonest > 0)) {
+			return nil, skip, time.Time{}, time.Time{}, &RateLimitError{Reason: reason, ProxyID: -1, RetryAfter: wait}
 		}
 	} else {
 		if a, ok := pickCookieAccountExcept(skip); ok && a != nil {
-			return a, skip, nil
+			return a, skip, time.Time{}, time.Time{}, nil
 		}
 	}
 	if len(skip) > 0 && hasCookie() {
 		if rtCfg().StrictModel {
-			return nil, skip, &ModelDowngradedError{Requested: mc.Upstream, RetryAfter: soonest}
+			return nil, skip, time.Time{}, time.Time{}, &ModelDowngradedError{Requested: mc.Upstream, RetryAfter: soonest}
 		}
 		if wait := earliestAccountCooldownWait(time.Now()); wait > 0 {
-			return nil, skip, &RateLimitError{Reason: "account_cooldown", ProxyID: -1, RetryAfter: wait}
+			return nil, skip, time.Time{}, time.Time{}, &RateLimitError{Reason: "account_cooldown", ProxyID: -1, RetryAfter: wait}
 		}
 	}
 	if hasCookie() {
 		if wait := earliestAccountCooldownWait(time.Now()); wait > 0 {
-			return nil, skip, &RateLimitError{Reason: "account_cooldown", ProxyID: -1, RetryAfter: wait}
+			return nil, skip, time.Time{}, time.Time{}, &RateLimitError{Reason: "account_cooldown", ProxyID: -1, RetryAfter: wait}
 		}
 	}
-	return nil, skip, nil
+	return nil, skip, time.Time{}, time.Time{}, nil
 }
 
 // retryOnAnotherAccount 判断一次降级要不要换号重来，要的话先把这个号记进冷却和 exclude。
 // 匿名降级没号可换；已经吐过内容的不能重来（客户端会收到两遍）。
 func retryOnAnotherAccount(res *StreamResult, err error, mc ModelConfig, exclude map[int64]bool) bool {
+	// 免费号读不下这么长的正文（请求没发出去）：换个号，池里可能有付费号。指定了号的不换。
+	var ptl *PromptTooLongError
+	if errors.As(err, &ptl) && ptl.Kind == limitFreeContext && res != nil && res.AccountID > 0 && mc.PinAccountID == 0 {
+		exclude[res.AccountID] = true
+		logf("[context] 账号 #%d 是免费号，正文约 %d token 超过它的上限，换号", res.AccountID, ptl.Tokens)
+		return true
+	}
 	var mde *ModelDowngradedError
 	if !errors.As(err, &mde) || mde.AccountID == 0 {
 		return false

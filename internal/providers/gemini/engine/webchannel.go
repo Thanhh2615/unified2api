@@ -413,12 +413,12 @@ func wcParseStatus(p json.RawMessage) *wcStatusError {
 // doWebChannelRequest 走新协议发一次请求，返回值跟 doGeminiRequest 对齐：
 // (HTTP 状态, 老格式的 raw, TTFB 毫秒, Set-Cookie, err)。下行错误按 wcStatusError.httpStatus
 // 映射成状态码，body 是错误文本，让上层的重试和 cookie 健康度逻辑原样生效。
-func doWebChannelRequest(r wcRequest, proxyURL string, onLine func(string) error) (int, []byte, int64, []string, error) {
-	status, raw, ttfb, sc, _, err := doWebChannelRequestWithHeaders(r, proxyURL, onLine)
+func doWebChannelRequest(ctx context.Context, r wcRequest, proxyURL string, onLine func(string) error) (int, []byte, int64, []string, error) {
+	status, raw, ttfb, sc, _, err := doWebChannelRequestWithHeaders(ctx, r, proxyURL, onLine)
 	return status, raw, ttfb, sc, err
 }
 
-func doWebChannelRequestWithHeaders(r wcRequest, proxyURL string, onLine func(string) error) (int, []byte, int64, []string, http.Header, error) {
+func doWebChannelRequestWithHeaders(ctx context.Context, r wcRequest, proxyURL string, onLine func(string) error) (int, []byte, int64, []string, http.Header, error) {
 	sendAt := time.Now()
 	apiKey, err := webChannelAPIKey(proxyURL)
 	if err != nil {
@@ -428,7 +428,7 @@ func doWebChannelRequestWithHeaders(r wcRequest, proxyURL string, onLine func(st
 	if timeout <= 0 {
 		timeout = 300 * time.Second
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	var setCookie []string
@@ -571,7 +571,9 @@ func doWebChannelRequestWithHeaders(r wcRequest, proxyURL string, onLine func(st
 	promptSent := false
 	sendPrompt := func() error {
 		promptSent = true
-		time.Sleep(wcPromptGap)
+		if err := sleepGeminiContext(ctx, wcPromptGap); err != nil {
+			return err
+		}
 		return post(1, ofs1)
 	}
 	ackTimer := time.NewTimer(wcAckWait)

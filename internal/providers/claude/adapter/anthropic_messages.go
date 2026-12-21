@@ -251,7 +251,7 @@ func (s *messageStream) stop(reason string, usage repository.TextUsage) {
 func anthropicStream(c *gin.Context, model string, prompt service.Prompt) {
 	stream := newMessageStream(c, model)
 	stream.open(gin.H{"type": "text", "text": ""})
-	_, usage, err := runAndCollect("messages", model, true, prompt, func(text string) {
+	_, usage, err := runAndCollect(c.Request.Context(), "messages", model, true, prompt, func(text string) {
 		stream.delta(gin.H{"type": "text_delta", "text": text})
 	})
 	stop := "end_turn"
@@ -316,7 +316,7 @@ func anthropicToolStream(c *gin.Context, model string, prompt service.Prompt) {
 	stream := newMessageStream(c, model)
 	stopReason := "end_turn"
 
-	_, usage, err := runTaggedStream("messages", model, prompt, func(ev TaggedStreamEvent) {
+	_, usage, err := runTaggedStream(c.Request.Context(), "messages", model, prompt, func(ev TaggedStreamEvent) {
 		switch ev.Type {
 		case EventBlockStart:
 			// thinking 与 text 一律输出为 Anthropic text 块：伪协议的 <think>

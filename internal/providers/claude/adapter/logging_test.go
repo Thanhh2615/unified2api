@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"context"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -21,7 +22,7 @@ func TestAdapterLogsEarlyRejectionsAndErrorStatusCodes(t *testing.T) {
 	t.Cleanup(func() { _ = repository.CloseDB() })
 
 	old := runner
-	runner = testRunner(func(string, service.Prompt, func(string)) (service.CompletionResult, error) {
+	runner = testRunner(func(context.Context, string, service.Prompt, func(string)) (service.CompletionResult, error) {
 		return service.CompletionResult{Account: "err@example.com", StatusCode: 0}, &service.CompletionError{
 			StatusCode: http.StatusServiceUnavailable,
 			Err:        errors.New("no accounts available"),

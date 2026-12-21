@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	Version        = "v0.4.2"
+	Version        = "v0.4.4"
 	DefaultBaseURL = "https://api.commandcode.ai"
 
 	NewModelsExpose = "expose"
@@ -23,6 +23,11 @@ const (
 	ZDROn          = "on"
 	ZDROff         = "off"
 	ZDRPassthrough = "passthrough"
+
+	MoatCreditsInherit     = "inherit"
+	MoatCreditsOn          = "on"
+	MoatCreditsOff         = "off"
+	MoatCreditsPassthrough = "passthrough"
 )
 
 // AccountConfig is one upstream Command Code credential.
@@ -32,6 +37,7 @@ type AccountConfig struct {
 	Enabled           *bool   `json:"enabled,omitempty" yaml:"enabled,omitempty"` // nil means enabled
 	PauseBelowCredits float64 `json:"pause_below_credits,omitempty" yaml:"pause_below_credits,omitempty"`
 	ZDR               string  `json:"zdr,omitempty" yaml:"zdr,omitempty"`
+	MoatCredits       string  `json:"moat_credits,omitempty" yaml:"moat_credits,omitempty"`
 }
 
 func (a AccountConfig) IsEnabled() bool {
@@ -58,10 +64,11 @@ type LegacyYAMLConfig struct {
 	Host          string                  `yaml:"host"`
 	Port          int                     `yaml:"port"`
 	CommandCode   struct {
-		APIKey   string          `yaml:"api_key,omitempty"`
-		BaseURL  string          `yaml:"base_url,omitempty"`
-		ZDR      string          `yaml:"zdr,omitempty"`
-		Accounts []AccountConfig `yaml:"accounts,omitempty"`
+		APIKey      string          `yaml:"api_key,omitempty"`
+		BaseURL     string          `yaml:"base_url,omitempty"`
+		ZDR         string          `yaml:"zdr,omitempty"`
+		MoatCredits string          `yaml:"moat_credits,omitempty"`
+		Accounts    []AccountConfig `yaml:"accounts,omitempty"`
 	} `yaml:"commandcode"`
 	ExcludeModels          []string `yaml:"exclude_models"`
 	ExposeModels           []string `yaml:"expose_models,omitempty"`
@@ -88,6 +95,7 @@ func ParseLegacyYAML(data []byte) (LegacyYAMLConfig, error) {
 type PersistedConfig struct {
 	BaseURL                string          `json:"base_url"`
 	ZDR                    string          `json:"zdr"`
+	MoatCredits            string          `json:"moat_credits"`
 	Accounts               []AccountConfig `json:"accounts"`
 	ExcludeModels          []string        `json:"exclude_models"`
 	ExposeModels           []string        `json:"expose_models"`
@@ -171,6 +179,11 @@ func normalizePersistedConfig(cfg PersistedConfig) PersistedConfig {
 	} else {
 		cfg.ZDR = ZDROff
 	}
+	if moat, ok := normalizeGlobalMoatCreditsMode(cfg.MoatCredits); ok && moat != MoatCreditsPassthrough {
+		cfg.MoatCredits = moat
+	} else {
+		cfg.MoatCredits = ""
+	}
 	if strings.EqualFold(strings.TrimSpace(cfg.NewModelsDefault), NewModelsHide) {
 		cfg.NewModelsDefault = NewModelsHide
 	} else {
@@ -219,6 +232,7 @@ type Config struct {
 	mu                     sync.RWMutex
 	baseURL                string
 	zdr                    string
+	moatCredits            string
 	excludeModels          []string
 	exposeModels           []string
 	newModelsDefault       string
@@ -232,6 +246,7 @@ func NewConfig(initial PersistedConfig, catalog *CatalogStore) *Config {
 	return &Config{
 		baseURL:                norm.BaseURL,
 		zdr:                    norm.ZDR,
+		moatCredits:            norm.MoatCredits,
 		excludeModels:          append([]string(nil), norm.ExcludeModels...),
 		exposeModels:           append([]string(nil), norm.ExposeModels...),
 		newModelsDefault:       norm.NewModelsDefault,
@@ -251,6 +266,12 @@ func (c *Config) Snapshot(accounts []AccountConfig) PersistedConfig {
 	if zdr == "" {
 		zdr = ZDROff
 	}
+	moatCredits := c.moatCredits
+	if mode, ok := normalizeGlobalMoatCreditsMode(moatCredits); !ok || mode == MoatCreditsPassthrough {
+		moatCredits = ""
+	} else {
+		moatCredits = mode
+	}
 	policy := c.newModelsDefault
 	if policy != NewModelsHide {
 		policy = NewModelsExpose
@@ -258,6 +279,7 @@ func (c *Config) Snapshot(accounts []AccountConfig) PersistedConfig {
 	return PersistedConfig{
 		BaseURL:                c.baseURL,
 		ZDR:                    zdr,
+		MoatCredits:            moatCredits,
 		Accounts:               accounts,
 		ExcludeModels:          append([]string{}, c.excludeModels...),
 		ExposeModels:           append([]string{}, c.exposeModels...),
@@ -450,6 +472,55 @@ func (c *Config) SetZDRMode(mode string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.zdr = norm
+}
+
+func normalizeGlobalMoatCreditsMode(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", MoatCreditsPassthrough:
+		return MoatCreditsPassthrough, true
+	case MoatCreditsOn, "true":
+		return MoatCreditsOn, true
+	case MoatCreditsOff, "false":
+		return MoatCreditsOff, true
+	default:
+		return "", false
+	}
+}
+
+func normalizeMoatCreditsMode(v string) (string, bool) {
+	switch strings.ToLower(strings.TrimSpace(v)) {
+	case "", MoatCreditsInherit:
+		return MoatCreditsInherit, true
+	case MoatCreditsOn:
+		return MoatCreditsOn, true
+	case MoatCreditsOff:
+		return MoatCreditsOff, true
+	default:
+		return "", false
+	}
+}
+
+func (c *Config) MoatCreditsMode() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if mode, ok := normalizeGlobalMoatCreditsMode(c.moatCredits); ok {
+		return mode
+	}
+	return MoatCreditsPassthrough
+}
+
+func (c *Config) SetMoatCreditsMode(mode string) {
+	norm, ok := normalizeGlobalMoatCreditsMode(mode)
+	if !ok {
+		norm = MoatCreditsPassthrough
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if norm == MoatCreditsPassthrough {
+		c.moatCredits = ""
+	} else {
+		c.moatCredits = norm
+	}
 }
 
 func normalizeExcludeModels(list []string) []string {

@@ -1351,8 +1351,41 @@ func (p *upstreamNodes) replacementLocked(failedProxy int, healthyOnly bool) int
 }
 
 type nodeCursor struct {
-	pool *upstreamNodes
-	next int
+	pool      *upstreamNodes
+	next      int
+	triedMask uint64
+	triedSet  map[int]struct{}
+}
+
+func (c *nodeCursor) isTried(i int) bool {
+	if i < 64 {
+		return (c.triedMask & (uint64(1) << i)) != 0
+	}
+	_, ok := c.triedSet[i]
+	return ok
+}
+
+func (c *nodeCursor) markTried(i int) {
+	if i < 64 {
+		c.triedMask |= uint64(1) << i
+		return
+	}
+	if c.triedSet == nil {
+		c.triedSet = make(map[int]struct{})
+	}
+	c.triedSet[i] = struct{}{}
+}
+
+func (p *upstreamNodes) HasBound() bool {
+	if p == nil {
+		return false
+	}
+	for _, n := range p.nodes {
+		if n.bound {
+			return true
+		}
+	}
+	return false
 }
 
 // Cursor reserves a different starting node for each concurrent request.
@@ -1393,6 +1426,9 @@ func (c *nodeCursor) Next() *upstreamNode {
 	choice, healthyChoice := -1, -1
 	for offset := range len(c.pool.nodes) {
 		i := (c.next + offset) % len(c.pool.nodes)
+		if c.isTried(i) {
+			continue
+		}
 		node := c.pool.nodes[i]
 		if node.rateLimitedUntil.Load() > now {
 			continue
@@ -1426,6 +1462,7 @@ func (c *nodeCursor) Next() *upstreamNode {
 	} else if choice < 0 {
 		return nil
 	}
+	c.markTried(choice)
 	c.next = (choice + 1) % len(c.pool.nodes)
 	return c.pool.nodes[choice]
 }
@@ -1480,13 +1517,31 @@ func (p *upstreamNodes) MarkNeutral(node *upstreamNode) {
 // 48h). On 429, rateLimitedUntil is also set so nodeCursor.Next never falls
 // back to a rate-limited key.
 func (p *upstreamNodes) MarkFailure(node *upstreamNode, resp *http.Response, err error) {
-	if err == nil && resp != nil && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusForbidden && resp.StatusCode != http.StatusTooManyRequests && resp.StatusCode < 500 {
+	if err == nil && resp != nil &&
+		resp.StatusCode != http.StatusUnauthorized &&
+		resp.StatusCode != http.StatusForbidden &&
+		resp.StatusCode != http.StatusPaymentRequired &&
+		resp.StatusCode != http.StatusRequestTimeout &&
+		resp.StatusCode != http.StatusTooManyRequests &&
+		resp.StatusCode < 500 {
 		return
 	}
 	now := time.Now().UTC()
 	failures := node.failures.Add(1)
 	multiplier := time.Duration(1 << min(failures-1, 3))
 	delay := p.cooldown * multiplier
+	if err == nil && resp != nil {
+		switch resp.StatusCode {
+		case http.StatusPaymentRequired:
+			if delay < 30*time.Minute {
+				delay = 30 * time.Minute
+			}
+		case http.StatusRequestTimeout:
+			if delay < 15*time.Second {
+				delay = 15 * time.Second
+			}
+		}
+	}
 	until := now.Add(delay)
 	if resp != nil {
 		sig := parseRateLimitSignal(resp, now)

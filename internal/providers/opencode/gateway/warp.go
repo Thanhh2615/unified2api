@@ -319,14 +319,12 @@ warpWalk:
 				break
 			}
 			if status == http.StatusTooManyRequests {
-				// Stop scanning on the first upstream 429 for this request so
-				// one rate-limited call does not rotate remaining WARP exits;
-				// doWARPAttempt already reported Retry-After to the pool.
 				lastErr = nil
-				if isTitle {
+				if isTitle || attempts >= limit {
 					break warpWalk
 				}
-				return resp, nil, attempts
+				// Rotate to a fresh WARP exit instead of stopping on the first rate-limited exit.
+				break
 			}
 			if peekNetworkAbuseBlock(resp) {
 				lastErr = errFreeTierIPBlocked
@@ -348,7 +346,7 @@ warpWalk:
 		if halted || ctx.Err() != nil {
 			break
 		}
-		if !leaseBlocked {
+		if !leaseBlocked && lastStatus != http.StatusTooManyRequests {
 			if proxyFallback {
 				deferredFailure = true
 				continue

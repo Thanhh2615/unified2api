@@ -179,7 +179,7 @@ func TestAnonymousRateLimitFailoverDailyBlacklistAndFailFast(t *testing.T) {
 		}
 	})
 
-	t.Run("all_proxies_blacklisted_fails_fast_with_zero_upstream_calls_and_skips_keys", func(t *testing.T) {
+	t.Run("all_proxies_blacklisted_fails_fast_with_zero_upstream_calls_and_falls_through_to_keys", func(t *testing.T) {
 		var anonHits, goHits, zenHits atomic.Int32
 		g, _ := newRateLimitTestGateway(t, rateLimitTestOpts{
 			anonymous: true,
@@ -198,42 +198,65 @@ func TestAnonymousRateLimitFailoverDailyBlacklistAndFailFast(t *testing.T) {
 				_, _ = io.WriteString(w, `{"error":{"message":"all exits limited"}}`)
 			case strings.HasPrefix(r.URL.Path, "/zen/go"):
 				goHits.Add(1)
-				writeTestSSEOK(w, "should-not-hit-go")
+				writeTestSSEOK(w, "ok-from-go-fallback")
 			default:
 				zenHits.Add(1)
 				writeTestSSEOK(w, "should-not-hit-zen")
 			}
 		})
 
-		// Request 1 tries both proxies (2 attempts), both return 429 -> returns 429, skips keys.
+		// Request 1 tries both anonymous proxies (2 attempts), both return 429 -> falls through to healthy Go tier.
 		rec1 := doChatGatewayRequest(t, g.Handler(), map[string]any{
 			"model":    testDeepSeekFreeModel,
 			"messages": []map[string]any{{"role": "user", "content": "exhaust"}},
 		})
-		if rec1.Code != http.StatusTooManyRequests {
-			t.Fatalf("req1 status = %d, want 429; body=%s", rec1.Code, rec1.Body.String())
+		if rec1.Code != http.StatusOK {
+			t.Fatalf("req1 status = %d, want 200 via Go fallback; body=%s", rec1.Code, rec1.Body.String())
 		}
-		if anonHits.Load() != 2 || goHits.Load() != 0 || zenHits.Load() != 0 {
-			t.Fatalf("req1 hits anon=%d go=%d zen=%d, want 2/0/0", anonHits.Load(), goHits.Load(), zenHits.Load())
+		if anonHits.Load() != 2 || goHits.Load() != 1 || zenHits.Load() != 0 {
+			t.Fatalf("req1 hits anon=%d go=%d zen=%d, want 2/1/0", anonHits.Load(), goHits.Load(), zenHits.Load())
 		}
 		if g.anonymous.Open() {
 			t.Fatal("429 must not open lane circuit breaker")
 		}
 
-		// Request 2 must fail fast with 0 upstream calls and positive Retry-After.
+		// Request 2 skips blacklisted anonymous proxies (0 anonHits) and goes straight to healthy Go tier.
 		rec2 := doChatGatewayRequest(t, g.Handler(), map[string]any{
 			"model":    testDeepSeekFreeModel,
 			"messages": []map[string]any{{"role": "user", "content": "fail-fast"}},
 		})
-		if rec2.Code != http.StatusTooManyRequests {
-			t.Fatalf("req2 status = %d, want 429; body=%s", rec2.Code, rec2.Body.String())
+		if rec2.Code != http.StatusOK {
+			t.Fatalf("req2 status = %d, want 200 via Go fallback; body=%s", rec2.Code, rec2.Body.String())
 		}
-		if anonHits.Load() != 2 || goHits.Load() != 0 || zenHits.Load() != 0 {
-			t.Fatalf("req2 must make 0 upstream calls; got anon=%d go=%d zen=%d", anonHits.Load(), goHits.Load(), zenHits.Load())
+		if anonHits.Load() != 2 || goHits.Load() != 2 || zenHits.Load() != 0 {
+			t.Fatalf("req2 must make 0 anonymous calls and use Go; got anon=%d go=%d zen=%d", anonHits.Load(), goHits.Load(), zenHits.Load())
 		}
-		ra, err := strconv.Atoi(rec2.Header().Get("Retry-After"))
+
+		// Anonymous-only route with no key tiers still fails fast with 429 and positive Retry-After.
+		anonOnly, _ := newRateLimitTestGateway(t, rateLimitTestOpts{
+			anonymous: true,
+			freeOnly:  true,
+			backoff:   &config.AnonymousBackoffConfig{Threshold: 2, BaseHours: 1, MaxHours: 24},
+		}, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Retry-After", "3600")
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusTooManyRequests)
+			_, _ = io.WriteString(w, `{"error":{"message":"all exits limited"}}`)
+		})
+		_ = doChatGatewayRequest(t, anonOnly.Handler(), map[string]any{
+			"model":    testDeepSeekFreeModel,
+			"messages": []map[string]any{{"role": "user", "content": "exhaust-anon"}},
+		})
+		recAnon := doChatGatewayRequest(t, anonOnly.Handler(), map[string]any{
+			"model":    testDeepSeekFreeModel,
+			"messages": []map[string]any{{"role": "user", "content": "fail-fast-anon"}},
+		})
+		if recAnon.Code != http.StatusTooManyRequests {
+			t.Fatalf("anonOnly req2 status = %d, want 429; body=%s", recAnon.Code, recAnon.Body.String())
+		}
+		ra, err := strconv.Atoi(recAnon.Header().Get("Retry-After"))
 		if err != nil || ra <= 0 {
-			t.Fatalf("req2 Retry-After = %q, want positive integer seconds", rec2.Header().Get("Retry-After"))
+			t.Fatalf("anonOnly Retry-After = %q, want >0", recAnon.Header().Get("Retry-After"))
 		}
 	})
 

@@ -209,16 +209,36 @@ func (m *ProxyManager) TLSClient(accountProxy string) (FHTTPDoer, error) {
 	return client, nil
 }
 
+func clearanceCacheKey(targetURL, effectiveProxy string) string {
+	host := "chatgpt.com"
+	if parsed, err := url.Parse(targetURL); err == nil && parsed.Hostname() != "" {
+		host = parsed.Hostname()
+	}
+	if strings.TrimSpace(effectiveProxy) == "" {
+		return host + "|direct"
+	}
+	return host + "|" + NormalizeProxyURL(effectiveProxy)
+}
+
 func (m *ProxyManager) UpstreamClearance(ctx context.Context, targetURL string) (string, map[string]string) {
+	return m.UpstreamClearanceForProxy(ctx, targetURL, "")
+}
+
+func (m *ProxyManager) UpstreamClearanceForProxy(ctx context.Context, targetURL, proxyURL string) (string, map[string]string) {
 	cfg := m.getCfg()
 	if cfg.ClearanceMode == ClearanceModeNone {
 		return "", nil
 	}
+	effectiveProxy := strings.TrimSpace(proxyURL)
+	if effectiveProxy == "" {
+		effectiveProxy = cfg.ProxyURL
+	}
+	key := clearanceCacheKey(targetURL, effectiveProxy)
 	m.mu.RLock()
-	bundle := m.clearance["chatgpt.com"]
+	bundle := m.clearance[key]
 	m.mu.RUnlock()
 	if time.Now().After(bundle.ExpiresAt) {
-		refreshed, err := m.RefreshClearance(ctx, targetURL)
+		refreshed, err := m.RefreshClearanceForProxy(ctx, targetURL, effectiveProxy)
 		if err == nil {
 			bundle = refreshed
 		}
@@ -227,6 +247,10 @@ func (m *ProxyManager) UpstreamClearance(ctx context.Context, targetURL string) 
 }
 
 func (m *ProxyManager) RefreshClearance(ctx context.Context, targetURL string) (Clearance, error) {
+	return m.RefreshClearanceForProxy(ctx, targetURL, "")
+}
+
+func (m *ProxyManager) RefreshClearanceForProxy(ctx context.Context, targetURL, proxyURL string) (Clearance, error) {
 	cfg := m.getCfg()
 	if cfg.ClearanceMode == ClearanceModeNone {
 		return Clearance{}, errors.New("clearance is disabled")
@@ -235,6 +259,11 @@ func (m *ProxyManager) RefreshClearance(ctx context.Context, targetURL string) (
 	if err != nil {
 		return Clearance{}, err
 	}
+	effectiveProxy := strings.TrimSpace(proxyURL)
+	if effectiveProxy == "" {
+		effectiveProxy = cfg.ProxyURL
+	}
+	key := clearanceCacheKey(targetURL, effectiveProxy)
 	if cfg.ClearanceMode == ClearanceModeManual {
 		cookies := parseCookieHeader(cfg.CFCookies)
 		if strings.TrimSpace(cfg.CFClearance) != "" {
@@ -246,7 +275,7 @@ func (m *ProxyManager) RefreshClearance(ctx context.Context, targetURL string) (
 			ExpiresAt: time.Now().Add(30 * time.Minute),
 		}
 		m.mu.Lock()
-		m.clearance[parsed.Hostname()] = bundle
+		m.clearance[key] = bundle
 		m.mu.Unlock()
 		return bundle, nil
 	}
@@ -258,8 +287,8 @@ func (m *ProxyManager) RefreshClearance(ctx context.Context, targetURL string) (
 		"url":        targetURL,
 		"maxTimeout": 60000,
 	}
-	if cfg.ProxyURL != "" {
-		reqBody["proxy"] = map[string]string{"url": NormalizeProxyURL(cfg.ProxyURL)}
+	if effectiveProxy != "" {
+		reqBody["proxy"] = map[string]string{"url": NormalizeProxyURL(effectiveProxy)}
 	}
 	raw, _ := json.Marshal(reqBody)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, cfg.FlareSolverrURL+"/v1", strings.NewReader(string(raw)))
@@ -301,7 +330,7 @@ func (m *ProxyManager) RefreshClearance(ctx context.Context, targetURL string) (
 		ExpiresAt: time.Now().Add(30 * time.Minute),
 	}
 	m.mu.Lock()
-	m.clearance[parsed.Hostname()] = bundle
+	m.clearance[key] = bundle
 	m.mu.Unlock()
 	return bundle, nil
 }

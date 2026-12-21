@@ -27,7 +27,7 @@ const (
 	defaultMaxBodyBytes int64          = 32 << 20
 	embeddedVersion                    = "v1.5.2"
 	embeddedCommit                     = "2e938ef0e3d030ceee7036a4cec8ee44d859d959"
-	embeddedForkCommit                 = "389637e2ab2551cb1ce4ace28e44b7dff425a298"
+	embeddedForkCommit                 = "b2411c358772d128fe169a97a1a621e410b430be"
 )
 
 var (

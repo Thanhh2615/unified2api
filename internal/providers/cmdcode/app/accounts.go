@@ -18,6 +18,7 @@ import (
 const (
 	defaultRateLimitCooldown = time.Minute
 	creditCooldownMin        = 10 * time.Minute
+	forbiddenCooldown        = time.Minute
 	authTransientCooldown    = 30 * time.Second
 	serverTransientCooldown  = 15 * time.Second
 	maxRateLimitCooldown     = 24 * time.Hour
@@ -37,11 +38,13 @@ type Account struct {
 	lastErrorAt      time.Time
 	lastUsedAt       time.Time
 	rateLimitedUntil time.Time
+	modelCooldowns   map[string]time.Time
 	authFailures     atomic.Int64
 	pauseBelow       float64
 	paused           bool
 	lastRemaining    *float64
 	zdr              string
+	moatCredits      string
 	onCooldown       func(accountID string, until time.Time)
 }
 
@@ -129,6 +132,29 @@ func (a *Account) SetZDRMode(mode string) {
 	}
 }
 
+func (a *Account) MoatCreditsMode() string {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.moatCredits == "" {
+		return MoatCreditsInherit
+	}
+	return a.moatCredits
+}
+
+func (a *Account) SetMoatCreditsMode(mode string) {
+	norm, ok := normalizeMoatCreditsMode(mode)
+	if !ok {
+		norm = MoatCreditsInherit
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if norm == MoatCreditsInherit {
+		a.moatCredits = ""
+	} else {
+		a.moatCredits = norm
+	}
+}
+
 func (a *Account) PauseThreshold() float64 {
 	a.mu.Lock()
 	defer a.mu.Unlock()
@@ -179,6 +205,40 @@ func (a *Account) setRateLimitUntilLocked(until time.Time) bool {
 	return false
 }
 
+func (a *Account) RecordModelCooldown(model string, d time.Duration) {
+	model = strings.TrimSpace(model)
+	if model == "" || d <= 0 {
+		return
+	}
+	until := time.Now().Add(d)
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	if a.modelCooldowns == nil {
+		a.modelCooldowns = map[string]time.Time{}
+	}
+	if prev, ok := a.modelCooldowns[model]; !ok || until.After(prev) {
+		a.modelCooldowns[model] = until
+	}
+}
+
+func (a *Account) IsModelCooling(model string, now time.Time) bool {
+	model = strings.TrimSpace(model)
+	if model == "" {
+		return false
+	}
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	until, ok := a.modelCooldowns[model]
+	if !ok {
+		return false
+	}
+	if !until.After(now) {
+		delete(a.modelCooldowns, model)
+		return false
+	}
+	return true
+}
+
 func (a *Account) RecordFailure(err error) {
 	now := time.Now()
 	a.Errors.Add(1)
@@ -202,7 +262,9 @@ func (a *Account) RecordFailure(err error) {
 				d = maxRateLimitCooldown
 			}
 			changed = a.setRateLimitUntilLocked(now.Add(d))
-		case upstreamErr.Status == http.StatusUnauthorized || upstreamErr.Status == http.StatusForbidden:
+		case upstreamErr.Status == http.StatusForbidden:
+			changed = a.setRateLimitUntilLocked(now.Add(forbiddenCooldown))
+		case upstreamErr.Status == http.StatusUnauthorized:
 			failures := a.authFailures.Add(1)
 			if failures < authErrorThreshold {
 				changed = a.setRateLimitUntilLocked(now.Add(authTransientCooldown))
@@ -274,6 +336,7 @@ type AccountView struct {
 	Paused            bool       `json:"paused"`
 	PauseBelowCredits float64    `json:"pause_below_credits"`
 	ZDR               string     `json:"zdr"`
+	MoatCredits       string     `json:"moat_credits"`
 	Status            string     `json:"status"`
 	Errors            int64      `json:"errors"`
 	AuthFailures      int        `json:"auth_failures"`
@@ -301,11 +364,15 @@ func (a *Account) View() AccountView {
 		Paused:            a.paused,
 		PauseBelowCredits: a.pauseBelow,
 		ZDR:               ZDRInherit,
+		MoatCredits:       MoatCreditsInherit,
 		Errors:            a.Errors.Load(),
 		AuthFailures:      int(a.authFailures.Load()),
 	}
 	if a.zdr != "" {
 		view.ZDR = a.zdr
+	}
+	if a.moatCredits != "" {
+		view.MoatCredits = a.moatCredits
 	}
 	if a.lastError != "" {
 		view.LastError = a.lastError
@@ -404,6 +471,7 @@ func NewAccountPool(list []AccountConfig) *AccountPool {
 		seen[id] = true
 		acct := newAccount(ac.Name, key, ac.IsEnabled(), ac.PauseBelowCredits)
 		acct.SetZDRMode(ac.ZDR)
+		acct.SetMoatCreditsMode(ac.MoatCredits)
 		pool.accounts = append(pool.accounts, acct)
 	}
 	return pool
@@ -641,6 +709,15 @@ func (p *AccountPool) SetZDR(id, mode string) bool {
 	return true
 }
 
+func (p *AccountPool) SetMoatCredits(id, mode string) bool {
+	a := p.Get(id)
+	if a == nil {
+		return false
+	}
+	a.SetMoatCreditsMode(mode)
+	return true
+}
+
 func (p *AccountPool) PausedCount() int {
 	return p.PausedCountScoped(AccountScope{}, nil)
 }
@@ -844,12 +921,17 @@ func (p *AccountPool) Config() []AccountConfig {
 		if zdr == ZDRInherit {
 			zdr = ""
 		}
+		moatCredits := a.MoatCreditsMode()
+		if moatCredits == MoatCreditsInherit {
+			moatCredits = ""
+		}
 		list = append(list, AccountConfig{
 			Name:              a.NameValue(),
 			APIKey:            a.KeyValue(),
 			Enabled:           &enabled,
 			PauseBelowCredits: a.PauseThreshold(),
 			ZDR:               zdr,
+			MoatCredits:       moatCredits,
 		})
 	}
 	return list
