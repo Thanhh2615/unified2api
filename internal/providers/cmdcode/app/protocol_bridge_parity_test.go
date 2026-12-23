@@ -54,6 +54,112 @@ func TestAnthropicThinkingDisabledWithoutOffEffortAndAdaptiveFallback(t *testing
 	}
 }
 
+func TestOpenAIReasoningEffortFallsBackToSupportedCatalogEffort(t *testing.T) {
+	var seenReasoningEfforts []string
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body CCRequest
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		seenReasoningEfforts = append(seenReasoningEfforts, body.Params.ReasoningEffort)
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"text-delta\",\"text\":\"ok\"}\n\ndata: {\"type\":\"finish\",\"finishReason\":\"stop\"}\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+
+	rt, err := NewRuntime(RuntimeOptions{
+		DataDir: t.TempDir(),
+		InitialConfig: PersistedConfig{
+			BaseURL:  upstream.URL,
+			Accounts: []AccountConfig{{Name: "main", APIKey: "cc-effort-key", Enabled: boolPtrParity(true)}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewRuntime: %v", err)
+	}
+	defer func() { _ = rt.Shutdown(context.Background()) }()
+
+	rt.Catalog().Set([]ModelInfo{
+		{ID: "stealth/crux-alpha:free", ReasoningEfforts: []string{"off", "high"}},
+		{ID: "claude-opus-custom", ReasoningEfforts: []string{"low", "high"}},
+		{ID: "off-only-model", ReasoningEfforts: []string{"off"}},
+		{ID: "no-effort-model"},
+	})
+
+	attempts := []struct {
+		path string
+		body string
+		want string
+	}{
+		{
+			"/v1/chat/completions",
+			`{"model":"crux-alpha:free","reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]}`,
+			"off",
+		},
+		{
+			"/v1/chat/completions",
+			`{"model":"crux-alpha:free","reasoning_effort":"low","messages":[{"role":"user","content":"hi"}]}`,
+			"off",
+		},
+		{
+			"/v1/responses",
+			`{"model":"crux-alpha:free","reasoning":{"effort":"xhigh"},"input":"hi"}`,
+			"high",
+		},
+		{
+			"/v1/chat/completions",
+			`{"model":"crux-alpha:free","reasoning_effort":"none","messages":[{"role":"user","content":"hi"}]}`,
+			"off",
+		},
+		{
+			"/v1/chat/completions",
+			`{"model":"crux-alpha:free","reasoning_effort":"minimal","messages":[{"role":"user","content":"hi"}]}`,
+			"off",
+		},
+		{
+			"/v1/chat/completions",
+			`{"model":"crux-alpha:free","reasoning_effort":"high","messages":[{"role":"user","content":"hi"}]}`,
+			"high",
+		},
+		{
+			"/v1/chat/completions",
+			`{"model":"claude-opus-custom","reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]}`,
+			"low",
+		},
+		{
+			"/v1/chat/completions",
+			`{"model":"off-only-model","reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]}`,
+			"off",
+		},
+		{
+			"/v1/chat/completions",
+			`{"model":"no-effort-model","reasoning_effort":"medium","messages":[{"role":"user","content":"hi"}]}`,
+			"medium",
+		},
+	}
+
+	for _, tc := range attempts {
+		req := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+		rec := httptest.NewRecorder()
+		switch tc.path {
+		case "/v1/chat/completions":
+			rt.HandleChatCompletions(rec, req, AccountScope{})
+		case "/v1/responses":
+			rt.HandleResponses(rec, req, AccountScope{})
+		}
+		if rec.Code != http.StatusOK {
+			t.Fatalf("%s %s returned %d, want 200 (body=%s)", tc.path, tc.body, rec.Code, rec.Body.String())
+		}
+	}
+
+	if len(seenReasoningEfforts) != len(attempts) {
+		t.Fatalf("upstream calls = %d, want %d (%v)", len(seenReasoningEfforts), len(attempts), seenReasoningEfforts)
+	}
+	for i, tc := range attempts {
+		if got := seenReasoningEfforts[i]; got != tc.want {
+			t.Fatalf("attempt %d (%s) forwarded reasoning_effort = %q, want %q", i, tc.body, got, tc.want)
+		}
+	}
+}
+
 func TestAnthropicContentFilterMapsToRefusal(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

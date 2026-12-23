@@ -1234,6 +1234,57 @@ func normalizeReasoningEffort(value string) (string, error) {
 	}
 }
 
+func resolveCatalogReasoningEffort(effort string, supported []string) string {
+	if effort == "" || len(supported) == 0 {
+		return effort
+	}
+	cleaned := make([]string, 0, len(supported))
+	for _, allowed := range supported {
+		trimmed := strings.ToLower(strings.TrimSpace(allowed))
+		if trimmed == "" {
+			continue
+		}
+		if trimmed == effort {
+			return effort
+		}
+		cleaned = append(cleaned, trimmed)
+	}
+	if len(cleaned) == 0 {
+		return effort
+	}
+	rank := map[string]int{"off": 0, "low": 1, "medium": 2, "high": 3, "xhigh": 4, "max": 5}
+	desired, hasDesired := rank[effort]
+	if hasDesired {
+		bestLower := ""
+		bestLowerRank := -1
+		for _, allowed := range cleaned {
+			allowedRank, ok := rank[allowed]
+			if !ok {
+				continue
+			}
+			if allowedRank < desired && allowedRank > bestLowerRank {
+				bestLower, bestLowerRank = allowed, allowedRank
+			}
+		}
+		if bestLower != "" {
+			return bestLower
+		}
+	}
+	for _, preferred := range []string{"high", "medium", "low", "xhigh", "max"} {
+		for _, allowed := range cleaned {
+			if allowed == preferred {
+				return allowed
+			}
+		}
+	}
+	for _, allowed := range cleaned {
+		if allowed != "off" {
+			return allowed
+		}
+	}
+	return cleaned[0]
+}
+
 func validateTemperature(temp *float64) error {
 	if temp == nil {
 		return nil
@@ -1314,19 +1365,7 @@ func openAIToCCWithCatalog(req *ChatRequest, catalog *CatalogStore) (CCRequest, 
 	resolvedModel := catalog.ResolveCanonical(req.Model)
 	modelInfo, hasModel := catalog.Lookup(resolvedModel)
 	if hasModel && len(modelInfo.ReasoningEfforts) > 0 && effort != "" {
-		supported := false
-		for _, allowed := range modelInfo.ReasoningEfforts {
-			if strings.EqualFold(strings.TrimSpace(allowed), effort) {
-				supported = true
-				break
-			}
-		}
-		if !supported {
-			return CCRequest{}, &invalidRequestError{message: fmt.Sprintf(
-				"reasoning_effort %q is not supported by model %q (supported: %s)",
-				effort, resolvedModel, strings.Join(modelInfo.ReasoningEfforts, ", "),
-			)}
-		}
+		effort = resolveCatalogReasoningEffort(effort, modelInfo.ReasoningEfforts)
 	}
 
 	cc := CCRequest{
