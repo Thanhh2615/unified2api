@@ -401,6 +401,104 @@ func writeGatewayJSON(w http.ResponseWriter, status int, payload any) {
 	_ = json.NewEncoder(w).Encode(payload)
 }
 
+var (
+	ErrModelDisabledTextOnly = errors.New("model is not enabled in text-only ChatGPT mode")
+	ErrNoAuthorizedAccount   = errors.New("no authorized ChatGPT account available for this key scope")
+)
+
+type AccountsRateLimitedError struct {
+	RetryAfter time.Duration
+	Message    string
+	Err        error
+}
+
+func (e *AccountsRateLimitedError) Unwrap() error { return e.Err }
+
+func (e *AccountsRateLimitedError) Error() string {
+	if strings.TrimSpace(e.Message) != "" {
+		return e.Message
+	}
+	return "all authorized ChatGPT accounts are rate-limited or cooling down"
+}
+
+func retryAfterSeconds(d time.Duration) int {
+	if d <= 0 {
+		return 0
+	}
+	secs := int((d + time.Second - 1) / time.Second)
+	if secs < 1 {
+		return 1
+	}
+	return secs
+}
+
+func classifyGatewayError(err error) (status int, errType string, code string, retryAfter int, msg string) {
+	if err == nil {
+		return http.StatusInternalServerError, "server_error", "internal_error", 0, "unexpected empty error"
+	}
+	msg = err.Error()
+	if errors.Is(err, ErrModelDisabledTextOnly) {
+		return http.StatusBadRequest, "invalid_request_error", "model_not_supported", 0, msg
+	}
+	if errors.Is(err, ErrNoAuthorizedAccount) {
+		return http.StatusForbidden, "permission_error", "no_authorized_account", 0, msg
+	}
+	var rlErr *AccountsRateLimitedError
+	if errors.As(err, &rlErr) {
+		return http.StatusTooManyRequests, "rate_limit_error", "insufficient_quota", retryAfterSeconds(rlErr.RetryAfter), msg
+	}
+	if IsRateLimitError(err) {
+		wait := 60 * time.Second
+		if d, ok := ParseRateLimitRetryAfter(err, time.Now().UTC()); ok {
+			wait = d
+		}
+		return http.StatusTooManyRequests, "rate_limit_error", "insufficient_quota", retryAfterSeconds(wait), msg
+	}
+	return http.StatusBadGateway, "upstream_error", "upstream_error", 0, msg
+}
+
+func writeMappedGatewayError(w http.ResponseWriter, err error) int {
+	status, errType, code, retryAfter, msg := classifyGatewayError(err)
+	if retryAfter > 0 {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
+	}
+	writeGatewayJSON(w, status, map[string]any{
+		"error": map[string]any{
+			"type":    errType,
+			"code":    code,
+			"message": msg,
+		},
+	})
+	return status
+}
+
+func writeMappedAnthropicError(w http.ResponseWriter, err error) int {
+	status, errType, code, retryAfter, msg := classifyGatewayError(err)
+	if retryAfter > 0 {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retryAfter))
+	}
+	anthType := "api_error"
+	switch status {
+	case http.StatusBadRequest:
+		anthType = "invalid_request_error"
+	case http.StatusForbidden:
+		anthType = "permission_error"
+	case http.StatusTooManyRequests:
+		anthType = "rate_limit_error"
+	default:
+		_ = errType
+	}
+	writeGatewayJSON(w, status, map[string]any{
+		"type": "error",
+		"error": map[string]any{
+			"type":    anthType,
+			"code":    code,
+			"message": msg,
+		},
+	})
+	return status
+}
+
 func writeGatewayError(w http.ResponseWriter, status int, errType, msg string) {
 	writeGatewayJSON(w, status, map[string]any{
 		"error": map[string]any{
@@ -523,6 +621,19 @@ func (rt *Runtime) runTextTurn(
 	return text, pTok, cTok, err
 }
 
+func effectiveRateLimitWait(retryWait time.Duration, lastErr error, now time.Time) time.Duration {
+	wait := retryWait
+	if d, ok := ParseRateLimitRetryAfter(lastErr, now); ok && d > 0 {
+		if wait <= 0 || d < wait {
+			wait = d
+		}
+	}
+	if wait <= 0 {
+		return 60 * time.Second
+	}
+	return wait
+}
+
 func (rt *Runtime) runTextTurnWithMeta(
 	ctx context.Context,
 	scope AccountScope,
@@ -537,7 +648,7 @@ func (rt *Runtime) runTextTurnWithMeta(
 		model = cfg.DefaultModel
 	}
 	if isDisallowedMediaModel(model) {
-		return "", 0, 0, turnMeta{}, fmt.Errorf("model %q is not enabled in text-only ChatGPT mode", model)
+		return "", 0, 0, turnMeta{}, fmt.Errorf("%w: %q", ErrModelDisabledTextOnly, model)
 	}
 	if cfg.SystemPrompt != "" {
 		messages = append([]map[string]any{{"role": "system", "content": cfg.SystemPrompt}}, messages...)
@@ -561,19 +672,26 @@ func (rt *Runtime) runTextTurnWithMeta(
 		if ctx.Err() != nil {
 			return "", promptTokens, 0, meta, ctx.Err()
 		}
-		acct, err := rt.repo.NextActiveAccount(ctx, scope, excluded, allowedPlans)
+		acct, reason, retryWait, err := rt.repo.NextActiveAccountDetailed(ctx, scope, excluded, allowedPlans)
 		if err != nil {
 			if len(allowedPlans) > 0 && !triedPlanFallback {
 				// Fall back to any active account if dynamic catalog didn't pin the model to a specific plan.
 				triedPlanFallback = true
 				allowedPlans = nil
-				acct, err = rt.repo.NextActiveAccount(ctx, scope, excluded, nil)
+				acct, reason, retryWait, err = rt.repo.NextActiveAccountDetailed(ctx, scope, excluded, nil)
 			}
 			if err != nil {
 				if lastErr != nil {
+					if IsRateLimitError(lastErr) {
+						wait := effectiveRateLimitWait(retryWait, lastErr, time.Now().UTC())
+						return "", promptTokens, 0, meta, &AccountsRateLimitedError{RetryAfter: wait, Message: lastErr.Error(), Err: lastErr}
+					}
 					return "", promptTokens, 0, meta, lastErr
 				}
-				return "", promptTokens, 0, meta, errors.New("no active ChatGPT account available in pool")
+				if reason == AccountSelectAllCooling {
+					return "", promptTokens, 0, meta, &AccountsRateLimitedError{RetryAfter: retryWait}
+				}
+				return "", promptTokens, 0, meta, ErrNoAuthorizedAccount
 			}
 		}
 		excluded[acct.ID] = true
@@ -581,45 +699,85 @@ func (rt *Runtime) runTextTurnWithMeta(
 		meta.Account = acctName
 		meta.Attempts = attempts + 1
 
-		// Refresh proactively if near expiration.
-		if refreshed, changed, rerr := rt.oauth.RefreshAccountToken(ctx, acct, false); rerr == nil && changed {
-			acct = refreshed
-			_, _ = rt.repo.UpdateAccountFields(ctx, acct.ID, map[string]any{
-				"access_token":    acct.AccessToken,
-				"refresh_token":   acct.RefreshToken,
-				"id_token":        acct.IDToken,
-				"expires_at":      acct.ExpiresAt,
-				"last_refresh_at": acct.LastRefreshAt,
-				"last_error":      "",
-			})
-			rt.logf("[ChatGPT] Proactive token refresh | Account = %s", acctName)
-			rt.notifySecretsChanged()
+		// Refresh proactively if near expiration (serialized per account).
+		activeBefore := acct.AccessToken
+		if strings.TrimSpace(acct.Email) != "" {
+			if token, _, rerr := rt.refreshTokenForEmail(ctx, acct.Email, "", false, proactiveRefreshWindow); rerr == nil && token != "" && token != activeBefore {
+				if latest, gerr := rt.repo.GetAccount(ctx, acct.ID); gerr == nil {
+					acct = latest
+					acctName = accountDisplayLabel(acct)
+					meta.Account = acctName
+				}
+			}
 		}
 
-		client := NewBackendClient(acct, cfg.ThinkingEffort, rt.proxy, rt.boot)
 		emitted := false
 		var out strings.Builder
-		rawBuf, cleanBuf := "", ""
-		convID, err := client.StartConversation(ctx, messages, model, effort, search, func(chunk string) error {
-			emitted = true
-			if search {
-				rawBuf += chunk
-				next := CleanSearchText(rawBuf)
-				if !strings.HasPrefix(next, cleanBuf) {
-					return nil
+		var client *BackendClient
+		var convID string
+		for tokenAttempt := 0; tokenAttempt < 2; tokenAttempt++ {
+			emitted = false
+			out.Reset()
+			rawBuf, cleanBuf := "", ""
+			client = rt.newBackendClient(acct, acct.AccessToken)
+			convID, err = client.StartConversation(ctx, messages, model, effort, search, func(chunk string) error {
+				emitted = true
+				if search {
+					rawBuf += chunk
+					next := CleanSearchText(rawBuf)
+					if !strings.HasPrefix(next, cleanBuf) {
+						return nil
+					}
+					chunk = strings.TrimPrefix(next, cleanBuf)
+					cleanBuf = next
+					if chunk == "" {
+						return nil
+					}
 				}
-				chunk = strings.TrimPrefix(next, cleanBuf)
-				cleanBuf = next
-				if chunk == "" {
-					return nil
+				out.WriteString(chunk)
+				if onDelta != nil {
+					return onDelta(chunk)
 				}
+				return nil
+			})
+			if err == nil || !IsInvalidTokenError(err) || emitted || ctx.Err() != nil || errors.Is(err, context.Canceled) {
+				break
 			}
-			out.WriteString(chunk)
-			if onDelta != nil {
-				return onDelta(chunk)
+			if tokenAttempt > 0 {
+				rt.markInvalidIfTokenMatches(ctx, acct.ID, acct.AccessToken, err.Error())
+				rt.logWarnf("[ChatGPT] Account token invalidated | Account = %s | Error = %v", acctName, err)
+				break
 			}
-			return nil
-		})
+			failedToken := acct.AccessToken
+			if strings.TrimSpace(acct.Email) == "" {
+				rt.markInvalidIfTokenMatches(ctx, acct.ID, failedToken, err.Error())
+				rt.logWarnf("[ChatGPT] Account token invalidated (empty email) | Account = %s | Error = %v", acctName, err)
+				break
+			}
+			refreshedToken, authFailed, rerr := rt.refreshTokenForEmail(ctx, acct.Email, failedToken, true, 0)
+			if ctx.Err() != nil || errors.Is(rerr, context.Canceled) {
+				rt.logWarnf("[ChatGPT] Token refresh canceled; account kept | Account = %s", acctName)
+				break
+			}
+			if rerr == nil && refreshedToken != "" && refreshedToken != failedToken {
+				if latest, gerr := rt.repo.GetAccount(ctx, acct.ID); gerr == nil {
+					acct = latest
+				} else {
+					acct.AccessToken = refreshedToken
+				}
+				acctName = accountDisplayLabel(acct)
+				meta.Account = acctName
+				rt.logf("[ChatGPT] Reactive token refresh recovered | Account = %s", acctName)
+				continue
+			}
+			if rerr != nil && !authFailed {
+				rt.logWarnf("[ChatGPT] Token refresh failed; account kept | Account = %s | Error = %v", acctName, rerr)
+			} else {
+				rt.markInvalidIfTokenMatches(ctx, acct.ID, failedToken, err.Error())
+				rt.logWarnf("[ChatGPT] Account token invalidated | Account = %s | Error = %v", acctName, err)
+			}
+			break
+		}
 		if err == nil {
 			compTokens := EstimateTokens(out.String())
 			rt.repo.RecordUsage(ctx, acct.ID, int64(promptTokens), int64(compTokens))
@@ -649,48 +807,17 @@ func (rt *Runtime) runTextTurnWithMeta(
 			rt.logErrf("[ChatGPT] Upstream error | Account = %s | Status = %d | Error = %v",
 				acctName, meta.UpstreamStatus, err)
 		}
-		if IsInvalidTokenError(err) {
-			refreshed, changed, rerr := rt.oauth.RefreshAccountToken(ctx, acct, true)
-			if ctx.Err() != nil {
-				if emitted {
-					return out.String(), promptTokens, EstimateTokens(out.String()), meta, err
-				}
-				return "", promptTokens, 0, meta, err
+		if IsRateLimitError(err) {
+			now := time.Now().UTC()
+			wait := 60 * time.Second
+			if d, ok := ParseRateLimitRetryAfter(err, now); ok {
+				wait = d
 			}
-			if rerr == nil && changed {
-				_, _ = rt.repo.UpdateAccountFields(ctx, acct.ID, map[string]any{
-					"access_token":    refreshed.AccessToken,
-					"refresh_token":   refreshed.RefreshToken,
-					"expires_at":      refreshed.ExpiresAt,
-					"last_refresh_at": refreshed.LastRefreshAt,
-					"last_error":      "",
-				})
-				delete(excluded, acct.ID)
-				rt.logf("[ChatGPT] Reactive token refresh recovered | Account = %s", acctName)
-				rt.notifySecretsChanged()
-				if !emitted {
-					continue
-				}
-				return out.String(), promptTokens, EstimateTokens(out.String()), meta, err
-			}
-			if rerr != nil && errors.Is(rerr, context.Canceled) {
-				rt.logWarnf("[ChatGPT] Token refresh canceled; account kept | Account = %s", acctName)
-			} else if rerr != nil && isTransientError(rerr) {
-				rt.repo.MarkCooldown(acct.ID, time.Now().UTC().Add(2*time.Minute))
-				rt.repo.RecordFailure(ctx, acct.ID, "", rerr.Error())
-			} else if cfg.AutoRemoveInvalid {
-				_ = rt.repo.DeleteAccount(ctx, acct.ID)
-				rt.logWarnf("[ChatGPT] Auto-removed invalid account | Account = %s", acctName)
-				rt.notifySecretsChanged()
-			} else {
-				rt.repo.RecordFailure(ctx, acct.ID, StatusError, err.Error())
-			}
-		} else if IsRateLimitError(err) {
-			rt.repo.MarkCooldown(acct.ID, time.Now().UTC().Add(60*time.Second))
-			rt.repo.RecordFailure(ctx, acct.ID, StatusRateLimited, err.Error())
-		} else {
+			_ = rt.repo.SetCooldown(ctx, acct.ID, now.Add(wait), err.Error())
+			rt.repo.RecordFailure(ctx, acct.ID, "", err.Error())
+		} else if !IsInvalidTokenError(err) {
 			if meta.UpstreamStatus == http.StatusForbidden || meta.UpstreamStatus >= 500 || isTransientError(err) {
-				rt.repo.MarkCooldown(acct.ID, time.Now().UTC().Add(2*time.Minute))
+				_ = rt.repo.SetCooldown(ctx, acct.ID, time.Now().UTC().Add(2*time.Minute), err.Error())
 			}
 			rt.repo.RecordFailure(ctx, acct.ID, "", err.Error())
 		}
@@ -751,15 +878,18 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 
 	if stream && !hasTools {
 		flusher, _ := w.(http.Flusher)
-		w.Header().Set("Content-Type", "text/event-stream")
-		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
-		w.WriteHeader(http.StatusOK)
-
 		sentRole := false
+		commitSSEHeaders := func() {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Connection", "keep-alive")
+			w.WriteHeader(http.StatusOK)
+		}
+
 		_, pTok, cTok, meta, err := rt.runTextTurnWithMeta(r.Context(), scope, model, messages, effort, search, func(chunk string) error {
 			delta := map[string]any{"content": chunk}
 			if !sentRole {
+				commitSSEHeaders()
 				delta["role"] = "assistant"
 				sentRole = true
 			}
@@ -776,15 +906,20 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 			}
 			return nil
 		})
+		if err != nil && !sentRole {
+			status := writeMappedGatewayError(w, err)
+			rt.logGatewayRequest(scope, "openai_chat_stream", model, meta.Account, firstNonZero(meta.UpstreamStatus, status), time.Since(started), pTok, cTok, err)
+			return
+		}
 		if err != nil {
 			rt.logGatewayRequest(scope, "openai_chat_stream", model, meta.Account, firstNonZero(meta.UpstreamStatus, http.StatusBadGateway), time.Since(started), pTok, cTok, err)
-		} else {
-			rt.logGatewayRequest(scope, "openai_chat_stream", model, meta.Account, http.StatusOK, time.Since(started), pTok, cTok, nil)
-		}
-		if err != nil && !sentRole {
 			errChunk, _ := json.Marshal(map[string]any{"error": map[string]any{"message": err.Error()}})
 			_, _ = fmt.Fprintf(w, "data: %s\n\n", errChunk)
 		} else {
+			if !sentRole {
+				commitSSEHeaders()
+			}
+			rt.logGatewayRequest(scope, "openai_chat_stream", model, meta.Account, http.StatusOK, time.Since(started), pTok, cTok, nil)
 			doneChunk, _ := json.Marshal(map[string]any{
 				"id":      cmplID,
 				"object":  "chat.completion.chunk",
@@ -804,8 +939,8 @@ func (rt *Runtime) HandleChatCompletions(w http.ResponseWriter, r *http.Request,
 
 	text, pTok, cTok, meta, err := rt.runTextTurnWithMeta(r.Context(), scope, model, messages, effort, search, nil)
 	if err != nil {
-		rt.logGatewayRequest(scope, "openai_chat", model, meta.Account, firstNonZero(meta.UpstreamStatus, http.StatusBadGateway), time.Since(started), pTok, cTok, err)
-		writeGatewayError(w, http.StatusBadGateway, "upstream_error", err.Error())
+		status := writeMappedGatewayError(w, err)
+		rt.logGatewayRequest(scope, "openai_chat", model, meta.Account, firstNonZero(meta.UpstreamStatus, status), time.Since(started), pTok, cTok, err)
 		return
 	}
 
@@ -900,8 +1035,8 @@ func (rt *Runtime) HandleResponses(w http.ResponseWriter, r *http.Request, scope
 
 	text, pTok, cTok, meta, err := rt.runTextTurnWithMeta(r.Context(), scope, model, messages, effort, search, nil)
 	if err != nil {
-		rt.logGatewayRequest(scope, "openai_responses", model, meta.Account, firstNonZero(meta.UpstreamStatus, http.StatusBadGateway), time.Since(started), pTok, cTok, err)
-		writeGatewayError(w, http.StatusBadGateway, "upstream_error", err.Error())
+		status := writeMappedGatewayError(w, err)
+		rt.logGatewayRequest(scope, "openai_responses", model, meta.Account, firstNonZero(meta.UpstreamStatus, status), time.Since(started), pTok, cTok, err)
 		return
 	}
 
@@ -1015,8 +1150,8 @@ func (rt *Runtime) HandleAnthropicMessages(w http.ResponseWriter, r *http.Reques
 
 	text, pTok, cTok, meta, err := rt.runTextTurnWithMeta(r.Context(), scope, model, messages, effort, search, nil)
 	if err != nil {
-		rt.logGatewayRequest(scope, "anthropic_messages", model, meta.Account, firstNonZero(meta.UpstreamStatus, http.StatusBadGateway), time.Since(started), pTok, cTok, err)
-		writeAnthropicError(w, http.StatusBadGateway, "api_error", err.Error())
+		status := writeMappedAnthropicError(w, err)
+		rt.logGatewayRequest(scope, "anthropic_messages", model, meta.Account, firstNonZero(meta.UpstreamStatus, status), time.Since(started), pTok, cTok, err)
 		return
 	}
 

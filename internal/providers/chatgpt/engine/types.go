@@ -144,12 +144,23 @@ type Account struct {
 	TotalRequests int64      `json:"total_requests"`
 	PromptTokens  int64      `json:"prompt_tokens"`
 	CompTokens    int64      `json:"completion_tokens"`
-	FailCount     int        `json:"fail_count"`
-	LastError     string     `gorm:"type:text" json:"last_error"`
-	LastUsedAt    *time.Time `json:"last_used_at,omitempty"`
-	LastRefreshAt *time.Time `json:"last_refresh_at,omitempty"`
-	CreatedAt     time.Time  `json:"created_at"`
-	UpdatedAt     time.Time  `json:"updated_at"`
+	FailCount      int        `json:"fail_count"`
+	LastError      string     `gorm:"type:text" json:"last_error"`
+	CooldownUntil  *time.Time `gorm:"index" json:"cooldown_until,omitempty"`
+	CooldownReason string     `gorm:"type:text" json:"cooldown_reason,omitempty"`
+	LastUsedAt     *time.Time `json:"last_used_at,omitempty"`
+	LastRefreshAt  *time.Time `json:"last_refresh_at,omitempty"`
+	CreatedAt      time.Time  `json:"created_at"`
+	UpdatedAt      time.Time  `json:"updated_at"`
+}
+
+// EffectiveStatus returns StatusRateLimited while an enabled active account is
+// inside an active cooldown window; otherwise it returns the persisted Status.
+func (a Account) EffectiveStatus(now time.Time) string {
+	if a.Enabled && a.Status == StatusActive && a.CooldownUntil != nil && a.CooldownUntil.After(now) {
+		return StatusRateLimited
+	}
+	return a.Status
 }
 
 // AccountView is the secret-safe API projection returned by admin endpoints.
@@ -171,6 +182,9 @@ type AccountView struct {
 	CompletionTokens int64      `json:"completion_tokens"`
 	FailCount        int        `json:"fail_count"`
 	LastError        string     `json:"last_error,omitempty"`
+	CooldownUntil    *time.Time `json:"cooldown_until,omitempty"`
+	CooldownReason   string     `json:"cooldown_reason,omitempty"`
+	CooldownActive   bool       `json:"cooldown_active,omitempty"`
 	LastUsedAt       *time.Time `json:"last_used_at,omitempty"`
 	LastRefreshAt    *time.Time `json:"last_refresh_at,omitempty"`
 	CreatedAt        time.Time  `json:"created_at"`
@@ -178,6 +192,15 @@ type AccountView struct {
 }
 
 func (a Account) View() AccountView {
+	now := time.Now().UTC()
+	cooling := a.CooldownUntil != nil && a.CooldownUntil.After(now)
+	var cdUntil *time.Time
+	cdReason := ""
+	if cooling {
+		t := a.CooldownUntil.UTC()
+		cdUntil = &t
+		cdReason = a.CooldownReason
+	}
 	return AccountView{
 		ID:               a.ID,
 		Email:            a.Email,
@@ -196,6 +219,9 @@ func (a Account) View() AccountView {
 		CompletionTokens: a.CompTokens,
 		FailCount:        a.FailCount,
 		LastError:        a.LastError,
+		CooldownUntil:    cdUntil,
+		CooldownReason:   cdReason,
+		CooldownActive:   cooling,
 		LastUsedAt:       a.LastUsedAt,
 		LastRefreshAt:    a.LastRefreshAt,
 		CreatedAt:        a.CreatedAt,

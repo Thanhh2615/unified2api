@@ -315,7 +315,7 @@ func NormalizeProviderKeyScope(s ProviderKeyScope) (ProviderKeyScope, error) {
 		}
 		return ProviderKeyScope{Mode: "accounts", Accounts: accounts}, nil
 	case "plans":
-		plans := cleanScopeValues(s.Plans)
+		plans := cleanPlanScopeValues(s.Plans)
 		if len(plans) == 0 {
 			return ProviderKeyScope{}, errors.New("plans scope requires at least one subscription plan")
 		}
@@ -362,6 +362,23 @@ func pruneProviderScopesByAllowed(providerScopes map[ProviderID]ProviderKeyScope
 	}
 	if len(out) == 0 {
 		return nil
+	}
+	return out
+}
+
+func cleanPlanScopeValues(items []string) []string {
+	out := make([]string, 0, len(items))
+	seen := make(map[string]struct{}, len(items))
+	for _, raw := range items {
+		item := strings.ToLower(strings.TrimSpace(raw))
+		if item == "" {
+			continue
+		}
+		if _, exists := seen[item]; exists {
+			continue
+		}
+		seen[item] = struct{}{}
+		out = append(out, item)
 	}
 	return out
 }

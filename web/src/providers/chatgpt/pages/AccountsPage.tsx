@@ -1,6 +1,7 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   Activity,
+  Brain,
   Check,
   Copy,
   Eye,
@@ -14,12 +15,20 @@ import {
   Upload,
 } from "lucide-react";
 import { chatgptApi } from "../api";
-import type { ChatGPTAccount, ChatGPTImportSource, ChatGPTOAuthStart } from "../types";
+import type {
+  ChatGPTAccount,
+  ChatGPTImportSource,
+  ChatGPTMemoryResponse,
+  ChatGPTOAuthStart,
+} from "../types";
 import {
   filterChatGPTAccounts,
   formatChatGPTPlanLabel,
+  isAccountCooling,
   resolveChatGPTStatusTone,
+  runChatGPTBatchAction,
   type ChatGPTAccountStatusFilter,
+  type ChatGPTBatchFailure,
 } from "../helpers";
 import { hubPoolApi } from "../../_shared/freekit/api";
 import type { SharedProxyProfile } from "../../_shared/freekit/types";
@@ -99,8 +108,31 @@ export function ChatGPTAccountsPage() {
     refreshToken?: string;
   } | null>(null);
   const [copiedToken, setCopiedToken] = useState(false);
+  const [memoryState, setMemoryState] = useState<ChatGPTMemoryResponse | null>(null);
+  const [memoryLoading, setMemoryLoading] = useState(false);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [memoryBusy, setMemoryBusy] = useState(false);
+  const [clearMemoryTarget, setClearMemoryTarget] = useState<ChatGPTAccount | null>(null);
+  const [clearingMemory, setClearingMemory] = useState(false);
+  const [clearingCooldownId, setClearingCooldownId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+  const [batchKind, setBatchKind] = useState<"memory_on" | "memory_off" | "clear" | null>(null);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
+  const [batchFailures, setBatchFailures] = useState<{
+    kind: "memory_on" | "memory_off" | "clear";
+    items: ChatGPTBatchFailure[];
+  } | null>(null);
+  const [batchClearConfirmOpen, setBatchClearConfirmOpen] = useState(false);
+  const memoryRequestSeq = useRef(0);
+  const loadingRef = useRef(false);
+  const reloadQueuedRef = useRef(false);
 
   const load = useCallback(async () => {
+    if (loadingRef.current) {
+      reloadQueuedRef.current = true;
+      return;
+    }
+    loadingRef.current = true;
     try {
       const [acctRes, srcRes, proxyRes] = await Promise.all([
         chatgptApi.listAccounts(),
@@ -111,6 +143,7 @@ export function ChatGPTAccountsPage() {
       setAccounts(list);
       setSources(srcRes.sources ?? []);
       setSharedProxies(proxyRes);
+      setSelectedIds((prev) => prev.filter((id) => list.some((a) => a.id === id)));
       setSelectedId((prev) => {
         if (prev && list.some((a) => a.id === prev)) return prev;
         return list[0]?.id ?? null;
@@ -118,12 +151,28 @@ export function ChatGPTAccountsPage() {
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
+      loadingRef.current = false;
       setLoading(false);
+      if (reloadQueuedRef.current) {
+        reloadQueuedRef.current = false;
+        void load();
+      }
     }
   }, [pushToast]);
 
   useEffect(() => {
     void load();
+  }, [load]);
+
+  useEffect(() => {
+    if (typeof document === "undefined") return;
+    const onVisible = () => {
+      if (document.visibilityState === "visible") {
+        void load();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
   }, [load]);
 
   const availablePlans = useMemo(() => {
@@ -143,6 +192,33 @@ export function ChatGPTAccountsPage() {
     () => accounts.find((a) => a.id === selectedId) ?? filtered[0] ?? null,
     [accounts, filtered, selectedId],
   );
+
+  const loadMemory = useCallback(async (accountId: string) => {
+    const seq = ++memoryRequestSeq.current;
+    setMemoryLoading(true);
+    setMemoryError(null);
+    try {
+      const res = await chatgptApi.getAccountMemory(accountId);
+      if (seq !== memoryRequestSeq.current) return;
+      setMemoryState(res);
+    } catch (err) {
+      if (seq !== memoryRequestSeq.current) return;
+      setMemoryState(null);
+      setMemoryError(err instanceof Error ? err.message : String(err));
+    } finally {
+      if (seq === memoryRequestSeq.current) setMemoryLoading(false);
+      await load();
+    }
+  }, [load]);
+
+  // Never auto-query upstream /memory on mount or row selection: a 401 + definitive
+  // refresh failure could otherwise trigger account invalidation/removal on mere viewing.
+  useEffect(() => {
+    memoryRequestSeq.current += 1;
+    setMemoryState(null);
+    setMemoryError(null);
+    setMemoryLoading(false);
+  }, [selectedAccount?.id]);
 
   useEffect(() => {
     if (!selectedAccount) return;
@@ -184,11 +260,11 @@ export function ChatGPTAccountsPage() {
         if (result.applied_count !== 1) throw new Error(result.items[0]?.reason || "Proxy assignment was not applied");
       }
       pushToast(t("chatgpt.accounts.metaSaved"), "ok");
-      await load();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
       setSavingMeta(false);
+      await load();
     }
   };
 
@@ -196,11 +272,30 @@ export function ChatGPTAccountsPage() {
     setBusyId(acc.id);
     try {
       await chatgptApi.patchAccount(acc.id, { enabled: !acc.enabled });
-      await load();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
       setBusyId(null);
+      await load();
+    }
+  };
+
+  const handleClearCooldown = async (acc: ChatGPTAccount) => {
+    setClearingCooldownId(acc.id);
+    try {
+      await chatgptApi.clearAccountCooldown(acc.id);
+      pushToast(
+        t("chatgpt.accounts.clearCooldownDone", acc.email || acc.name || acc.id),
+        "ok",
+      );
+    } catch (err) {
+      pushToast(
+        t("chatgpt.accounts.clearCooldownFail", err instanceof Error ? err.message : String(err)),
+        "bad",
+      );
+    } finally {
+      setClearingCooldownId(null);
+      await load();
     }
   };
 
@@ -214,11 +309,11 @@ export function ChatGPTAccountsPage() {
           : t("chatgpt.accounts.testFail", res.error || t("status.error")),
         res.ok ? "ok" : "bad",
       );
-      await load();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
       setBusyId(null);
+      await load();
     }
   };
 
@@ -232,11 +327,115 @@ export function ChatGPTAccountsPage() {
           : t("chatgpt.accounts.refreshFail", res.error || t("status.error")),
         res.ok ? "ok" : "bad",
       );
-      await load();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
       setBusyId(null);
+      await load();
+    }
+  };
+
+  const handleToggleMemory = async () => {
+    if (!selectedAccount || !memoryState || memoryBusy) return;
+    const target = selectedAccount;
+    const seq = ++memoryRequestSeq.current;
+    setMemoryBusy(true);
+    try {
+      const res = await chatgptApi.setAccountMemory(target.id, !memoryState.memory_enabled);
+      if (seq === memoryRequestSeq.current) {
+        setMemoryState(res);
+      }
+      const label = target.email || target.name || target.id;
+      pushToast(
+        t(
+          res.memory_enabled
+            ? "chatgpt.accounts.memoryEnabledToast"
+            : "chatgpt.accounts.memoryDisabledToast",
+          label,
+        ),
+        "ok",
+      );
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      pushToast(t("chatgpt.accounts.memoryUpdateFail", reason), "bad");
+    } finally {
+      setMemoryBusy(false);
+      await load();
+    }
+  };
+
+  const handleConfirmClearConversations = async () => {
+    if (!clearMemoryTarget) return;
+    const target = clearMemoryTarget;
+    setClearingMemory(true);
+    try {
+      await chatgptApi.clearAccountConversations(target.id);
+      setClearMemoryTarget(null);
+      pushToast(
+        t("chatgpt.accounts.clearConversationsDone", target.email || target.name || target.id),
+        "ok",
+      );
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      pushToast(t("chatgpt.accounts.clearConversationsFail", reason), "bad");
+    } finally {
+      setClearingMemory(false);
+      await load();
+    }
+  };
+
+  const runBatch = async (
+    kind: "memory_on" | "memory_off" | "clear",
+    ids: readonly string[],
+  ) => {
+    if (ids.length === 0 || batchKind !== null) return;
+    setBatchKind(kind);
+    setBatchProgress({ done: 0, total: ids.length });
+    setBatchFailures(null);
+    try {
+      const result = await runChatGPTBatchAction(
+        ids,
+        async (id) => {
+          if (kind === "memory_on") {
+            await chatgptApi.setAccountMemory(id, true);
+          } else if (kind === "memory_off") {
+            await chatgptApi.setAccountMemory(id, false);
+          } else {
+            await chatgptApi.clearAccountConversations(id);
+          }
+        },
+        (done, total) => setBatchProgress({ done, total }),
+      );
+      if (result.failed.length > 0) {
+        setBatchFailures({ kind, items: result.failed });
+      }
+      pushToast(
+        t("chatgpt.accounts.batchSummary", result.succeeded.length, result.failed.length),
+        result.failed.length > 0 ? "bad" : "ok",
+      );
+    } finally {
+      setBatchKind(null);
+      setBatchProgress(null);
+      await load();
+    }
+  };
+
+  const toggleRowSelection = (id: string) => {
+    setSelectedIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id],
+    );
+  };
+
+  const allFilteredSelected =
+    filtered.length > 0 && filtered.every((acc) => selectedIds.includes(acc.id));
+
+  const toggleSelectAllFiltered = () => {
+    if (allFilteredSelected) {
+      const filteredSet = new Set(filtered.map((a) => a.id));
+      setSelectedIds((prev) => prev.filter((id) => !filteredSet.has(id)));
+    } else {
+      const merged = new Set([...selectedIds, ...filtered.map((a) => a.id)]);
+      setSelectedIds(Array.from(merged));
     }
   };
 
@@ -248,11 +447,11 @@ export function ChatGPTAccountsPage() {
         t("chatgpt.accounts.refreshAllResult", res.checked, res.refreshed, res.failed),
         res.failed > 0 ? "bad" : "ok",
       );
-      await load();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
       setRefreshingAll(false);
+      await load();
     }
   };
 
@@ -262,11 +461,11 @@ export function ChatGPTAccountsPage() {
     try {
       await chatgptApi.deleteAccount(deleteAccountTarget.id);
       setDeleteAccountTarget(null);
-      await load();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
       setDeleting(false);
+      await load();
     }
   };
 
@@ -330,11 +529,11 @@ export function ChatGPTAccountsPage() {
       setOauthEmail("");
       setOauthOpen(false);
       pushToast(t("chatgpt.accounts.refreshOk"), "ok");
-      await load();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : String(err), "bad");
     } finally {
       setOauthBusy(false);
+      await load();
     }
   };
 
@@ -558,6 +757,75 @@ export function ChatGPTAccountsPage() {
         </span>
       </div>
 
+      {(selectedIds.length > 0 || batchProgress || batchFailures) && (
+        <div className="shrink-0 panel-surface px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            {selectedIds.length > 0 && (
+              <span className="font-semibold text-[var(--text-1)] tabular-nums">
+                {t("chatgpt.accounts.batchSelected", selectedIds.length)}
+              </span>
+            )}
+            {batchProgress && (
+              <span className="text-[var(--text-2)] tabular-nums">
+                {t("chatgpt.accounts.batchProgress", batchProgress.done, batchProgress.total)}
+              </span>
+            )}
+            {batchFailures && batchFailures.items.length > 0 && (
+              <button
+                type="button"
+                disabled={batchKind !== null}
+                onClick={() =>
+                  void runBatch(
+                    batchFailures.kind,
+                    batchFailures.items.map((item) => item.id),
+                  )
+                }
+                className="btn-danger inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-medium disabled:opacity-50"
+              >
+                <RefreshCw className="h-3 w-3" strokeWidth={1.75} />
+                <span>{t("chatgpt.accounts.batchRetryFailed", batchFailures.items.length)}</span>
+              </button>
+            )}
+          </div>
+          {selectedIds.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <button
+                type="button"
+                disabled={batchKind !== null}
+                onClick={() => void runBatch("memory_on", selectedIds)}
+                className="btn-secondary h-7 px-2.5 text-[11px] font-medium disabled:opacity-50"
+              >
+                {t("chatgpt.accounts.batchEnableMemory")}
+              </button>
+              <button
+                type="button"
+                disabled={batchKind !== null}
+                onClick={() => void runBatch("memory_off", selectedIds)}
+                className="btn-secondary h-7 px-2.5 text-[11px] font-medium disabled:opacity-50"
+              >
+                {t("chatgpt.accounts.batchDisableMemory")}
+              </button>
+              <button
+                type="button"
+                disabled={batchKind !== null}
+                onClick={() => setBatchClearConfirmOpen(true)}
+                className="btn-danger h-7 px-2.5 text-[11px] font-medium disabled:opacity-50"
+              >
+                {t("chatgpt.accounts.batchClearConversations")}
+              </button>
+              <button
+                type="button"
+                disabled={batchKind !== null}
+                onClick={() => setSelectedIds([])}
+                className="btn-secondary h-7 px-2 text-[11px] font-medium disabled:opacity-50"
+              >
+                {t("chatgpt.accounts.batchClearSel")}
+              </button>
+            </div>
+          )}
+        </div>
+      )}
+
       <div className="flex-1 min-h-0 grid grid-cols-1 xl:grid-cols-[minmax(0,1fr)_390px] gap-2.5 overflow-hidden">
         <section className="panel-surface flex flex-col min-h-0 overflow-hidden">
           {loading && accounts.length === 0 ? (
@@ -584,7 +852,16 @@ export function ChatGPTAccountsPage() {
               <table className="w-full text-left border-collapse text-xs">
                 <thead className="sticky top-0 z-10 bg-[var(--surface-2)] border-b border-[var(--border-1)] text-[11px] font-medium text-[var(--text-3)]">
                   <tr>
-                    <th className="px-3.5 py-2">{t("chatgpt.accounts.colEmail")}</th>
+                    <th className="w-8 pl-3 pr-1 py-2">
+                      <input
+                        type="checkbox"
+                        className="u-checkbox"
+                        aria-label={t("chatgpt.accounts.selectAll")}
+                        checked={allFilteredSelected}
+                        onChange={toggleSelectAllFiltered}
+                      />
+                    </th>
+                    <th className="px-3 py-2">{t("chatgpt.accounts.colEmail")}</th>
                     <th className="px-3 py-2">{t("chatgpt.accounts.colPlan")}</th>
                     <th className="px-3 py-2">{t("chatgpt.accounts.colStatus")}</th>
                     <th className="px-3 py-2">Proxy</th>
@@ -594,7 +871,11 @@ export function ChatGPTAccountsPage() {
                 <tbody className="divide-y divide-[var(--border-1)]">
                   {filtered.map((acc) => {
                     const isSelected = selectedAccount?.id === acc.id;
-                    const tone = resolveChatGPTStatusTone(acc.status, acc.enabled);
+                    const checked = selectedIds.includes(acc.id);
+                    const cooling = isAccountCooling(acc);
+                    const tone = cooling
+                      ? "warn"
+                      : resolveChatGPTStatusTone(acc.status, acc.enabled);
                     return (
                       <tr
                         key={acc.id}
@@ -605,7 +886,19 @@ export function ChatGPTAccountsPage() {
                             : "hover:bg-[var(--surface-2)]/60"
                         }`}
                       >
-                        <td className="px-3.5 py-2.5 max-w-[230px]">
+                        <td
+                          className="w-8 pl-3 pr-1 py-2.5"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="checkbox"
+                            className="u-checkbox"
+                            aria-label={t("chatgpt.accounts.selectRow", acc.email || acc.name || acc.id)}
+                            checked={checked}
+                            onChange={() => toggleRowSelection(acc.id)}
+                          />
+                        </td>
+                        <td className="px-3 py-2.5 max-w-[230px]">
                           <div className="flex items-center gap-2 min-w-0">
                             <StatusBar tone={tone} size="md" />
                             <div className="min-w-0">
@@ -623,7 +916,26 @@ export function ChatGPTAccountsPage() {
                           <Badge tone="accent">{formatChatGPTPlanLabel(acc.plan)}</Badge>
                         </td>
                         <td className="px-3 py-2.5 whitespace-nowrap">
-                          <StatusTag tone={tone}>{acc.enabled ? acc.status : t("common.disabled")}</StatusTag>
+                          <div className="flex flex-wrap items-center gap-1">
+                            <StatusTag tone={tone}>
+                              {acc.enabled ? acc.status : t("common.disabled")}
+                            </StatusTag>
+                            {cooling && (
+                              <span
+                                title={
+                                  acc.cooldown_reason ||
+                                  (acc.cooldown_until
+                                    ? t(
+                                        "chatgpt.accounts.cooldownUntil",
+                                        formatDateTime(acc.cooldown_until, locale),
+                                      )
+                                    : undefined)
+                                }
+                              >
+                                <Badge tone="warn">{t("chatgpt.accounts.cooldownBadge")}</Badge>
+                              </span>
+                            )}
+                          </div>
                         </td>
                         <td className="px-3 py-2.5 max-w-[140px]">
                           <span className="block truncate font-mono text-[11px] text-[var(--text-3)]">
@@ -654,8 +966,12 @@ export function ChatGPTAccountsPage() {
             </div>
           ) : (
             (() => {
-              const tone = resolveChatGPTStatusTone(selectedAccount.status, selectedAccount.enabled);
-              const isBusy = busyId === selectedAccount.id;
+              const selectedCooling = isAccountCooling(selectedAccount);
+              const tone = selectedCooling
+                ? "warn"
+                : resolveChatGPTStatusTone(selectedAccount.status, selectedAccount.enabled);
+              const isBusy =
+                busyId === selectedAccount.id || clearingCooldownId === selectedAccount.id;
               return (
                 <>
                   <div className="shrink-0 border-b border-[var(--border-1)] px-4 py-3 flex items-start justify-between gap-2">
@@ -671,6 +987,30 @@ export function ChatGPTAccountsPage() {
                           {selectedAccount.enabled ? selectedAccount.status : t("common.disabled")}
                         </StatusTag>
                         <Badge tone="accent">{formatChatGPTPlanLabel(selectedAccount.plan)}</Badge>
+                        {selectedCooling && (
+                          <span
+                            title={selectedAccount.cooldown_reason || undefined}
+                          >
+                            <Badge tone="warn">
+                              {selectedAccount.cooldown_until
+                                ? t(
+                                    "chatgpt.accounts.cooldownUntil",
+                                    formatDateTime(selectedAccount.cooldown_until, locale),
+                                  )
+                                : t("chatgpt.accounts.cooldownBadge")}
+                            </Badge>
+                          </span>
+                        )}
+                        {selectedCooling && (
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleClearCooldown(selectedAccount)}
+                            className="btn-secondary inline-flex h-5 items-center px-2 text-[10.5px] font-medium disabled:opacity-50"
+                          >
+                            {t("chatgpt.accounts.clearCooldown")}
+                          </button>
+                        )}
                       </div>
                     </div>
 
@@ -791,6 +1131,100 @@ export function ChatGPTAccountsPage() {
                             Expires: {formatDateTime(selectedAccount.expires_at, locale)}
                           </div>
                         ) : null}
+                      </div>
+                    </div>
+
+                    <div className="panel-subtle p-3 space-y-2.5 text-xs">
+                      <div className="flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-1.5 font-semibold text-[var(--text-1)]">
+                          <Brain className="h-3.5 w-3.5" strokeWidth={1.75} />
+                          <span>{t("chatgpt.accounts.memorySection")}</span>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={memoryLoading || memoryBusy || isBusy}
+                          onClick={() => void loadMemory(selectedAccount.id)}
+                          title={t("chatgpt.accounts.memoryQuery")}
+                          aria-label={t("chatgpt.accounts.memoryQuery")}
+                          className="btn-secondary inline-flex h-6 w-6 items-center justify-center p-0 disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${memoryLoading ? "animate-spin" : ""}`}
+                            strokeWidth={1.75}
+                          />
+                        </button>
+                      </div>
+                      <p className="text-[11px] leading-relaxed text-[var(--text-3)]">
+                        {t("chatgpt.accounts.memoryDesc")}
+                      </p>
+                      {memoryLoading ? (
+                        <div className="flex items-center gap-2 text-[11px] text-[var(--text-3)]">
+                          <RefreshCw className="h-3 w-3 animate-spin" strokeWidth={1.75} />
+                          <span>{t("chatgpt.accounts.memoryLoading")}</span>
+                        </div>
+                      ) : memoryError ? (
+                        <div className="text-[11px] text-[var(--bad)] break-all">
+                          {t("chatgpt.accounts.memoryLoadFailed", memoryError)}
+                        </div>
+                      ) : memoryState ? (
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <Badge tone={memoryState.memory_enabled ? "ok" : "neutral"}>
+                            {t(
+                              memoryState.memory_enabled
+                                ? "chatgpt.accounts.memoryEnabled"
+                                : "chatgpt.accounts.memoryDisabled",
+                            )}
+                          </Badge>
+                          {memoryState.memory_opted_out && (
+                            <span className="text-[11px] text-[var(--text-3)]">
+                              {t("chatgpt.accounts.memoryOptedOut")}
+                            </span>
+                          )}
+                        </div>
+                      ) : (
+                        <div className="text-[11px] text-[var(--text-3)]">
+                          {t("chatgpt.accounts.memoryQueryHint")}
+                        </div>
+                      )}
+                      <div className="flex flex-wrap gap-1.5">
+                        <button
+                          type="button"
+                          disabled={memoryLoading || memoryBusy || isBusy}
+                          onClick={() => void loadMemory(selectedAccount.id)}
+                          className="btn-secondary inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-medium disabled:opacity-50"
+                        >
+                          <RefreshCw
+                            className={`h-3 w-3 ${memoryLoading ? "animate-spin" : ""}`}
+                            strokeWidth={1.75}
+                          />
+                          <span>{t("chatgpt.accounts.memoryCheckBtn")}</span>
+                        </button>
+                        {memoryState && (
+                          <button
+                            type="button"
+                            disabled={memoryBusy || memoryLoading || isBusy}
+                            onClick={() => void handleToggleMemory()}
+                            className="btn-secondary inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-medium disabled:opacity-50"
+                          >
+                            <Power className="h-3 w-3" strokeWidth={1.75} />
+                            <span>
+                              {t(
+                                memoryState.memory_enabled
+                                  ? "chatgpt.accounts.memoryDisable"
+                                  : "chatgpt.accounts.memoryEnable",
+                              )}
+                            </span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          disabled={memoryBusy || isBusy}
+                          onClick={() => setClearMemoryTarget(selectedAccount)}
+                          className="btn-danger inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-medium disabled:opacity-50"
+                        >
+                          <Trash2 className="h-3 w-3" strokeWidth={1.75} />
+                          <span>{t("chatgpt.accounts.clearConversations")}</span>
+                        </button>
                       </div>
                     </div>
 
@@ -1120,6 +1554,36 @@ export function ChatGPTAccountsPage() {
           </div>
         )}
       </Modal>
+
+      <ConfirmModal
+        open={batchClearConfirmOpen}
+        danger
+        busy={batchKind === "clear"}
+        title={t("chatgpt.accounts.batchClearTitle")}
+        message={t("chatgpt.accounts.batchClearConfirm", selectedIds.length)}
+        confirmLabel={t("chatgpt.accounts.batchClearConversations")}
+        cancelLabel={t("common.cancel")}
+        onConfirm={() => {
+          setBatchClearConfirmOpen(false);
+          void runBatch("clear", selectedIds);
+        }}
+        onCancel={() => setBatchClearConfirmOpen(false)}
+      />
+
+      <ConfirmModal
+        open={Boolean(clearMemoryTarget)}
+        danger
+        busy={clearingMemory}
+        title={t("chatgpt.accounts.clearConversationsTitle")}
+        message={t(
+          "chatgpt.accounts.clearConversationsConfirm",
+          clearMemoryTarget?.email || clearMemoryTarget?.name || clearMemoryTarget?.id || "",
+        )}
+        confirmLabel={t("chatgpt.accounts.clearConversations")}
+        cancelLabel={t("common.cancel")}
+        onConfirm={() => void handleConfirmClearConversations()}
+        onCancel={() => setClearMemoryTarget(null)}
+      />
 
       <ConfirmModal
         open={Boolean(deleteAccountTarget)}

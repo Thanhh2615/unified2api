@@ -175,9 +175,7 @@ func (m *OAuthManager) Finish(ctx context.Context, sessionID, callback string) (
 			strField(result, "message"),
 			string(body),
 		)
-		if len(detail) > 300 {
-			detail = detail[:300]
-		}
+		detail = truncateRunes(detail, 300)
 		return Account{}, fmt.Errorf("openai rejected oauth code (HTTP %d): %s", resp.StatusCode, detail)
 	}
 
@@ -196,6 +194,35 @@ func (m *OAuthManager) Finish(ctx context.Context, sessionID, callback string) (
 	return acct, nil
 }
 
+var errOAuthMissingClientID = errors.New("refresh token failed: missing client_id")
+
+// OAuthRefreshError reports a failed /oauth/token response. Definitive is true
+// only when the response proves the refresh token is unusable, not for
+// network, proxy, rate-limit, or upstream 5xx failures.
+type OAuthRefreshError struct {
+	StatusCode int
+	Detail     string
+	Definitive bool
+}
+
+func (e *OAuthRefreshError) Error() string {
+	return fmt.Sprintf("oauth_refresh_http_%d: %s", e.StatusCode, e.Detail)
+}
+
+func isDefinitiveOAuthRefresh(status int, detail string) bool {
+	if status == http.StatusBadRequest || status == http.StatusUnauthorized {
+		return true
+	}
+	if status != http.StatusForbidden {
+		return false
+	}
+	lower := strings.ToLower(detail)
+	return strings.Contains(lower, "invalid_grant") ||
+		strings.Contains(lower, "invalid_token") ||
+		strings.Contains(lower, "revoked") ||
+		strings.Contains(lower, "refresh_token")
+}
+
 func (m *OAuthManager) RefreshAccountToken(ctx context.Context, acct Account, force bool) (Account, bool, error) {
 	if strings.TrimSpace(acct.RefreshToken) == "" {
 		return acct, false, nil
@@ -206,8 +233,8 @@ func (m *OAuthManager) RefreshAccountToken(ctx context.Context, acct Account, fo
 		return acct, false, nil
 	}
 	clientID, _ := claims["client_id"].(string)
-	if clientID == "" {
-		clientID = openAIPlatformClientID
+	if strings.TrimSpace(clientID) == "" {
+		return acct, false, errOAuthMissingClientID
 	}
 	form := url.Values{
 		"grant_type":    {"refresh_token"},
@@ -240,22 +267,46 @@ func (m *OAuthManager) RefreshAccountToken(ctx context.Context, acct Account, fo
 			strField(result, "message"),
 			string(body),
 		)
-		if len(detail) > 300 {
-			detail = detail[:300]
+		detail = truncateRunes(detail, 300)
+		return acct, false, &OAuthRefreshError{
+			StatusCode: resp.StatusCode,
+			Detail:     detail,
+			Definitive: isDefinitiveOAuthRefresh(resp.StatusCode, detail),
 		}
-		return acct, false, fmt.Errorf("oauth refresh failed (HTTP %d): %s", resp.StatusCode, detail)
 	}
+	prevEmail, prevID, prevPlan := acct.Email, acct.ID, acct.Plan
+	prevUserID, prevAccountID, prevName := acct.UserID, acct.AccountID, acct.Name
 	acct.AccessToken = newAccess
-	if rt, _ := result["refresh_token"].(string); rt != "" {
-		acct.RefreshToken = rt
+	if freshRefresh, _ := result["refresh_token"].(string); freshRefresh != "" {
+		acct.RefreshToken = freshRefresh
 	}
-	if it, _ := result["id_token"].(string); it != "" {
-		acct.IDToken = it
+	if idToken, _ := result["id_token"].(string); idToken != "" {
+		acct.IDToken = idToken
 	}
 	now := time.Now().UTC()
 	acct.LastRefreshAt = &now
 	acct.LastError = ""
-	_ = ApplyTokenClaims(&acct)
+	if err := ApplyTokenClaims(&acct); err != nil {
+		acct.Email, acct.ID, acct.Plan = prevEmail, prevID, prevPlan
+		acct.UserID, acct.AccountID, acct.Name = prevUserID, prevAccountID, prevName
+	} else {
+		// Keep the existing account identity while accepting refreshed plan claims.
+		if prevEmail != "" {
+			acct.Email = prevEmail
+			acct.ID = prevID
+		}
+		if acct.AccountID == "" {
+			acct.AccountID = prevAccountID
+		}
+		if acct.UserID == "" {
+			acct.UserID = prevUserID
+		}
+		if acct.Name == "" {
+			acct.Name = prevName
+		}
+		// ApplyTokenClaims preserves prevPlan whenever chatgpt_plan_type is missing,
+		// so an explicit "free" claim here reflects a real subscription downgrade.
+	}
 	return acct, true, nil
 }
 

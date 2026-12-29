@@ -154,3 +154,29 @@ func TestKeyStoreProviderScopesValidationCloningAndPruning(t *testing.T) {
 		t.Fatalf("expected claude sub-scope pruned when claude removed from scopes, got %+v", pruned.ProviderScopes)
 	}
 }
+
+func TestNormalizeProviderKeyScopeLowercasesPlansAndPreservesAccountCase(t *testing.T) {
+	plansScope, err := NormalizeProviderKeyScope(ProviderKeyScope{
+		Mode:  "plans",
+		Plans: []string{"Plus", "plus", " Self_Serve_Business_Prolite "},
+	})
+	if err != nil {
+		t.Fatalf("NormalizeProviderKeyScope(plans): %v", err)
+	}
+	wantPlans := []string{"plus", "self_serve_business_prolite"}
+	if !slices.Equal(plansScope.Plans, wantPlans) {
+		t.Fatalf("plans = %v, want %v", plansScope.Plans, wantPlans)
+	}
+
+	acctScope, err := NormalizeProviderKeyScope(ProviderKeyScope{
+		Mode:     "accounts",
+		Accounts: []string{"AccOne", "accone"},
+	})
+	if err != nil {
+		t.Fatalf("NormalizeProviderKeyScope(accounts): %v", err)
+	}
+	wantAccounts := []string{"AccOne", "accone"}
+	if !slices.Equal(acctScope.Accounts, wantAccounts) {
+		t.Fatalf("accounts = %v, want %v", acctScope.Accounts, wantAccounts)
+	}
+}

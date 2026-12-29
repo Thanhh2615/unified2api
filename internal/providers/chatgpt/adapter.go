@@ -15,8 +15,8 @@ import (
 
 const (
 	providerID      hub.ProviderID = "chatgpt"
-	embeddedVersion                = "v2.1.0"
-	embeddedCommit                 = "4b99d6435bcad15217e8a4dc5e5764b9aa30b3d7"
+	embeddedVersion                = "v2.2.1"
+	embeddedCommit                 = "b35f9180e3802ff53d818fb5c861da0775462d4b"
 )
 
 var (

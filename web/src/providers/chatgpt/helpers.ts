@@ -34,21 +34,66 @@ export function formatChatGPTPlanLabel(plan: string | undefined): string {
   return formatChatGPTPlan(plan, "Free");
 }
 
+export function isAccountCooling(
+  account: Pick<ChatGPTAccount, "cooldown_active" | "cooldown_until">,
+  nowMs = Date.now(),
+): boolean {
+  if (account.cooldown_active === true) return true;
+  if (!account.cooldown_until) return false;
+  const parsed = Date.parse(account.cooldown_until);
+  return Number.isFinite(parsed) && parsed > nowMs;
+}
+
+export interface ChatGPTBatchFailure {
+  id: string;
+  error: string;
+}
+
+export interface ChatGPTBatchResult {
+  succeeded: string[];
+  failed: ChatGPTBatchFailure[];
+}
+
+export async function runChatGPTBatchAction(
+  ids: readonly string[],
+  action: (id: string) => Promise<void>,
+  onProgress?: (done: number, total: number) => void,
+): Promise<ChatGPTBatchResult> {
+  const succeeded: string[] = [];
+  const failed: ChatGPTBatchFailure[] = [];
+  const total = ids.length;
+  for (let i = 0; i < total; i += 1) {
+    const id = ids[i];
+    if (id === undefined) continue;
+    try {
+      await action(id);
+      succeeded.push(id);
+    } catch (err) {
+      failed.push({ id, error: err instanceof Error ? err.message : String(err) });
+    }
+    onProgress?.(i + 1, total);
+  }
+  return { succeeded, failed };
+}
+
 export function filterChatGPTAccounts(
   accounts: readonly ChatGPTAccount[],
   opts: {
     search: string;
     statusFilter: ChatGPTAccountStatusFilter;
     planFilter: string;
+    nowMs?: number;
   },
 ): ChatGPTAccount[] {
   const q = opts.search.trim().toLowerCase();
+  const nowMs = opts.nowMs ?? Date.now();
   return accounts.filter((acc) => {
     const st = acc.status.toLowerCase();
+    const cooling = isAccountCooling(acc, nowMs) || st === "rate_limited" || st === "cooldown";
     if (opts.statusFilter === "active") {
-      if (!acc.enabled || st !== "active") return false;
+      if (!acc.enabled || st !== "active" || cooling) return false;
     } else if (opts.statusFilter === "cooling") {
-      if (st !== "rate_limited" && st !== "cooldown") return false;
+      if (!cooling) return false;
     } else if (opts.statusFilter === "disabled") {
       if (acc.enabled && st !== "disabled" && st !== "error" && st !== "auth_error") return false;
     }

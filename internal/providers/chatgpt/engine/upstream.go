@@ -9,6 +9,10 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -19,6 +23,10 @@ import (
 
 const (
 	chatGPTBaseURL      = "https://chatgpt.com"
+	userSettingsPath    = "/backend-api/settings/user"
+	accountUserSetting  = "/backend-api/settings/account_user_setting"
+	conversationsPath   = "/backend-api/conversations"
+	memoryFeatureName   = "m3m"
 	upstreamUserAgent   = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/157.0.0.0 Safari/537.36"
 	defaultDataBuild    = "5750d92c02e7d1b6aa2ea1ffdb1c1fb376272952"
 	upstreamRetryBudget = 4 * time.Second
@@ -31,14 +39,25 @@ type UpstreamHTTPError struct {
 	Context    string
 	StatusCode int
 	Body       string
+	RetryAfter time.Duration
 }
 
 func (e *UpstreamHTTPError) Error() string {
-	body := e.Body
-	if len(body) > 300 {
-		body = body[:300]
-	}
+	body := truncateRunes(e.Body, 300)
 	return fmt.Sprintf("%s failed: HTTP %d: %s", e.Context, e.StatusCode, body)
+}
+
+// UpstreamSSEError represents an inline error returned inside a ChatGPT Web SSE stream.
+type UpstreamSSEError struct {
+	Code        string
+	Message     string
+	RateLimited bool
+	RetryAfter  time.Duration
+}
+
+func (e *UpstreamSSEError) Error() string {
+	msg := truncateRunes(firstNonEmpty(e.Message, e.Code), 300)
+	return fmt.Sprintf("chatgpt sse completed without assistant text (upstream_error=%s)", msg)
 }
 
 func IsInvalidTokenError(err error) bool {
@@ -53,8 +72,163 @@ func IsInvalidTokenError(err error) bool {
 }
 
 func IsRateLimitError(err error) bool {
+	var rlErr *AccountsRateLimitedError
+	if errors.As(err, &rlErr) {
+		return true
+	}
 	var httpErr *UpstreamHTTPError
-	return errors.As(err, &httpErr) && httpErr.StatusCode == fhttp.StatusTooManyRequests
+	if errors.As(err, &httpErr) && httpErr.StatusCode == fhttp.StatusTooManyRequests {
+		return true
+	}
+	var sseErr *UpstreamSSEError
+	return errors.As(err, &sseErr) && sseErr.RateLimited
+}
+
+func clampRetryAfter(d time.Duration) (time.Duration, bool) {
+	if d <= 0 {
+		return 0, false
+	}
+	if d < time.Second {
+		return time.Second, true
+	}
+	if d > 24*time.Hour {
+		return 24 * time.Hour, true
+	}
+	return d, true
+}
+
+func parseRetryAfterHeader(raw string, now time.Time) time.Duration {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return 0
+	}
+	if secs, err := strconv.ParseInt(raw, 10, 64); err == nil && secs > 0 {
+		d, _ := clampRetryAfter(time.Duration(secs) * time.Second)
+		return d
+	}
+	if t, err := http.ParseTime(raw); err == nil && t.After(now) {
+		d, _ := clampRetryAfter(t.Sub(now))
+		return d
+	}
+	return 0
+}
+
+func parseJSONNumber(v any) (float64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return n, true
+	case int64:
+		return float64(n), true
+	case int:
+		return float64(n), true
+	case json.Number:
+		f, err := n.Float64()
+		return f, err == nil
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(n), 64)
+		return f, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func parseRetryAfterFromMap(m map[string]any, now time.Time) (time.Duration, bool) {
+	if m == nil {
+		return 0, false
+	}
+	for _, key := range []string{"resets_in_seconds", "clears_in", "retry_after"} {
+		if raw, ok := m[key]; ok {
+			if secs, ok := parseJSONNumber(raw); ok && secs > 0 {
+				return clampRetryAfter(time.Duration(secs * float64(time.Second)))
+			}
+		}
+	}
+	if raw, ok := m["resets_at"]; ok {
+		if ts, ok := parseJSONNumber(raw); ok && ts > 0 {
+			var t time.Time
+			if ts > 1e12 {
+				t = time.UnixMilli(int64(ts))
+			} else {
+				t = time.Unix(int64(ts), 0)
+			}
+			if t.After(now) {
+				return clampRetryAfter(t.Sub(now))
+			}
+		} else if s, ok := raw.(string); ok {
+			if t, err := time.Parse(time.RFC3339, strings.TrimSpace(s)); err == nil && t.After(now) {
+				return clampRetryAfter(t.Sub(now))
+			}
+		}
+	}
+	for _, nestedKey := range []string{"error", "detail", "data"} {
+		if nested, ok := m[nestedKey].(map[string]any); ok {
+			if d, ok := parseRetryAfterFromMap(nested, now); ok {
+				return d, true
+			}
+		}
+	}
+	return 0, false
+}
+
+// ParseRateLimitRetryAfter extracts a bounded retry delay from an HTTP Retry-After
+// header, embedded JSON reset metadata, or an inline SSE error.
+func ParseRateLimitRetryAfter(err error, now time.Time) (time.Duration, bool) {
+	if err == nil {
+		return 0, false
+	}
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	var sseErr *UpstreamSSEError
+	if errors.As(err, &sseErr) && sseErr.RetryAfter > 0 {
+		return clampRetryAfter(sseErr.RetryAfter)
+	}
+	var httpErr *UpstreamHTTPError
+	if errors.As(err, &httpErr) {
+		if httpErr.RetryAfter > 0 {
+			return clampRetryAfter(httpErr.RetryAfter)
+		}
+		if body := strings.TrimSpace(httpErr.Body); body != "" {
+			var obj map[string]any
+			if json.Unmarshal([]byte(body), &obj) == nil {
+				if d, ok := parseRetryAfterFromMap(obj, now); ok {
+					return d, true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func containsStandaloneDigits(s, token string) bool {
+	offset := 0
+	for {
+		idx := strings.Index(s[offset:], token)
+		if idx < 0 {
+			return false
+		}
+		start := offset + idx
+		end := start + len(token)
+		leftOK := start == 0 || s[start-1] < '0' || s[start-1] > '9'
+		rightOK := end == len(s) || s[end] < '0' || s[end] > '9'
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+}
+
+func isRateLimitMarker(text string) bool {
+	lower := strings.ToLower(strings.TrimSpace(text))
+	if lower == "" {
+		return false
+	}
+	for _, marker := range []string{"usage_cap", "rate_limit", "too_many_requests", "limit_reached", "quota", "insufficient_quota"} {
+		if strings.Contains(lower, marker) {
+			return true
+		}
+	}
+	return containsStandaloneDigits(lower, "429")
 }
 
 var transientErrFragments = []string{
@@ -90,6 +264,10 @@ func isTransientError(err error) bool {
 	var httpErr *UpstreamHTTPError
 	if errors.As(err, &httpErr) {
 		return httpErr.StatusCode >= 500
+	}
+	var oauthErr *OAuthRefreshError
+	if errors.As(err, &oauthErr) {
+		return !oauthErr.Definitive && (oauthErr.StatusCode >= 500 || oauthErr.StatusCode == http.StatusTooManyRequests)
 	}
 	lower := strings.ToLower(err.Error())
 	for _, frag := range transientErrFragments {
@@ -154,6 +332,145 @@ func NewBackendClient(acct Account, defaultEffort string, proxy *ProxyManager, b
 		version:       defaultDataBuild,
 		scripts:       []string{"https://chatgpt.com/backend-api/sentinel/sdk.js"},
 	}
+}
+
+func (u *BackendClient) WithBaseURL(baseURL string) *BackendClient {
+	if trimmed := strings.TrimRight(strings.TrimSpace(baseURL), "/"); trimmed != "" {
+		u.baseURL = trimmed
+	}
+	return u
+}
+
+// MemorySettings mirrors ChatGPT web's /backend-api/settings/user memory fields.
+type MemorySettings struct {
+	MemoryEnabled  bool  `json:"memory_enabled"`
+	MemoryOptedOut *bool `json:"memory_opted_out,omitempty"`
+}
+
+func (u *BackendClient) MemorySettings(ctx context.Context) (MemorySettings, error) {
+	resp, err := u.request(ctx, fhttp.MethodGet, userSettingsPath, nil, nil)
+	if err != nil {
+		return MemorySettings{}, err
+	}
+	defer resp.Body.Close()
+	var payload struct {
+		Settings struct {
+			Memory         *bool `json:"m3m"`
+			MemoryOptedOut *bool `json:"m3m_opted_out"`
+		} `json:"settings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return MemorySettings{}, err
+	}
+	if payload.Settings.Memory == nil {
+		return MemorySettings{}, errors.New("upstream settings/user response missing settings.m3m")
+	}
+	return MemorySettings{
+		MemoryEnabled:  *payload.Settings.Memory,
+		MemoryOptedOut: payload.Settings.MemoryOptedOut,
+	}, nil
+}
+
+func (u *BackendClient) SetMemoryEnabled(ctx context.Context, enabled bool) error {
+	path := accountUserSetting + "?feature=" + url.QueryEscape(memoryFeatureName) + "&value=" + strconv.FormatBool(enabled)
+	resp, err := u.request(ctx, fhttp.MethodPatch, path, nil, nil)
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
+func (u *BackendClient) ClearConversations(ctx context.Context) error {
+	resp, err := u.request(ctx, fhttp.MethodPatch, conversationsPath, map[string]any{"is_visible": false}, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil
+	}
+	var result struct {
+		Success *bool `json:"success"`
+	}
+	if err := json.Unmarshal(body, &result); err == nil && result.Success != nil && !*result.Success {
+		return errors.New("upstream did not confirm clearing all conversations")
+	}
+	return nil
+}
+
+func (u *BackendClient) AccountPlan(ctx context.Context) (string, string, error) {
+	resp, err := u.request(ctx, fhttp.MethodGet, "/backend-api/accounts/check/v4-2023-04-27", nil, nil)
+	if err != nil {
+		return "", "", err
+	}
+	defer resp.Body.Close()
+	var payload struct {
+		Accounts map[string]struct {
+			Account struct {
+				AccountID string `json:"account_id"`
+				PlanType  string `json:"plan_type"`
+			} `json:"account"`
+			Entitlement struct {
+				HasActiveSubscription bool `json:"has_active_subscription"`
+			} `json:"entitlement"`
+		} `json:"accounts"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
+		return "", "", err
+	}
+	pick := func(key string) (string, string, bool) {
+		entry, ok := payload.Accounts[key]
+		if !ok {
+			return "", "", false
+		}
+		plan := strings.ToLower(strings.TrimSpace(entry.Account.PlanType))
+		if plan == "" {
+			return "", "", false
+		}
+		return plan, strings.TrimSpace(entry.Account.AccountID), true
+	}
+	if u.accountID != "" {
+		if plan, id, ok := pick(u.accountID); ok {
+			return plan, id, nil
+		}
+	}
+	if plan, id, ok := pick("default"); ok {
+		return plan, id, nil
+	}
+	keys := make([]string, 0, len(payload.Accounts))
+	for k := range payload.Accounts {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, k := range keys {
+		entry := payload.Accounts[k]
+		plan := strings.ToLower(strings.TrimSpace(entry.Account.PlanType))
+		if plan != "" && plan != "free" && entry.Entitlement.HasActiveSubscription {
+			return plan, strings.TrimSpace(entry.Account.AccountID), nil
+		}
+	}
+	for _, k := range keys {
+		if plan, id, ok := pick(k); ok {
+			return plan, id, nil
+		}
+	}
+	return "", "", errors.New("upstream did not return valid account plan information")
+}
+
+func truncateRunes(s string, limit int) string {
+	if limit <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= limit {
+		return s
+	}
+	return string(runes[:limit])
 }
 
 func ConvertThinkingEffort(value string) string {
@@ -480,7 +797,12 @@ func (u *BackendClient) request(ctx context.Context, method, path string, payloa
 		if resp.StatusCode == fhttp.StatusUnauthorized {
 			return nil, ErrTokenInvalidated
 		}
-		return nil, &UpstreamHTTPError{Context: path, StatusCode: resp.StatusCode, Body: string(raw)}
+		return nil, &UpstreamHTTPError{
+			Context:    path,
+			StatusCode: resp.StatusCode,
+			Body:       string(raw),
+			RetryAfter: parseRetryAfterHeader(resp.Header.Get("Retry-After"), time.Now().UTC()),
+		}
 	}
 	return resp, nil
 }
@@ -610,7 +932,7 @@ func readConversationSSE(reader io.Reader, delta func(string) error) (string, er
 	scanner := bufio.NewScanner(reader)
 	scanner.Buffer(make([]byte, 64*1024), 16*1024*1024)
 	conversationID, current, messageID := "", "", ""
-	upstreamErr := ""
+	var upstreamErr *UpstreamSSEError
 	started := false
 
 	for scanner.Scan() {
@@ -627,9 +949,28 @@ func readConversationSSE(reader io.Reader, delta func(string) error) (string, er
 			continue
 		}
 		if v := event["error"]; v != nil {
-			upstreamErr = fmt.Sprint(v)
+			code := strField(event, "error_code")
+			msg := fmt.Sprint(v)
+			if errMap, ok := v.(map[string]any); ok {
+				code = firstNonEmpty(strField(errMap, "code"), strField(errMap, "type"), code)
+				msg = firstNonEmpty(strField(errMap, "message"), msg)
+			}
+			ra, _ := parseRetryAfterFromMap(event, time.Now().UTC())
+			upstreamErr = &UpstreamSSEError{
+				Code:        code,
+				Message:     msg,
+				RateLimited: isRateLimitMarker(code) || isRateLimitMarker(msg),
+				RetryAfter:  ra,
+			}
 		} else if v := event["error_code"]; v != nil {
-			upstreamErr = fmt.Sprint(v)
+			code := fmt.Sprint(v)
+			ra, _ := parseRetryAfterFromMap(event, time.Now().UTC())
+			upstreamErr = &UpstreamSSEError{
+				Code:        code,
+				Message:     code,
+				RateLimited: isRateLimitMarker(code),
+				RetryAfter:  ra,
+			}
 		}
 		if id, ok := event["conversation_id"].(string); ok && id != "" {
 			conversationID = id
@@ -681,8 +1022,8 @@ func readConversationSSE(reader io.Reader, delta func(string) error) (string, er
 		return conversationID, err
 	}
 	if current == "" {
-		if upstreamErr != "" {
-			return conversationID, fmt.Errorf("chatgpt sse completed without assistant text (upstream_error=%s)", upstreamErr)
+		if upstreamErr != nil {
+			return conversationID, upstreamErr
 		}
 		return conversationID, errors.New("chatgpt sse completed without assistant text")
 	}

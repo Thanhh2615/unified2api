@@ -296,7 +296,12 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			}
 		}
 		if body.Status != nil {
-			updates["status"] = strings.TrimSpace(*body.Status)
+			nextStatus := strings.TrimSpace(*body.Status)
+			if strings.EqualFold(nextStatus, StatusRateLimited) {
+				writeAdminError(w, http.StatusBadRequest, "rate_limited status is managed automatically via cooldown")
+				return
+			}
+			updates["status"] = nextStatus
 		}
 		if len(updates) == 0 {
 			if maskedProxySkipped {
@@ -325,6 +330,14 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			writeAdminError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
+		if body.Enabled != nil && *body.Enabled {
+			if cerr := rt.repo.ClearCooldownCtx(r.Context(), id); cerr != nil {
+				rt.logErrf("[ChatGPT] Clear cooldown on re-enable failed | ID = %s | Error = %v", id, cerr)
+			}
+			if fresh, ferr := rt.repo.GetAccount(r.Context(), id); ferr == nil {
+				updated = fresh
+			}
+		}
 		rt.logf("[ChatGPT] Account updated | Account = %s", accountDisplayLabel(updated))
 		if proxyMutated {
 			rt.notifySecretsChanged()
@@ -351,6 +364,28 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 			cb.RefreshSecrets()
 		}
 		writeGatewayJSON(w, http.StatusOK, map[string]any{"ok": true})
+	})
+
+	mux.HandleFunc("POST /accounts/{id}/cooldown/clear", func(w http.ResponseWriter, r *http.Request) {
+		id := r.PathValue("id")
+		if _, err := rt.repo.GetAccount(r.Context(), id); errors.Is(err, ErrNotFound) {
+			writeAdminError(w, http.StatusNotFound, "account not found")
+			return
+		} else if err != nil {
+			writeAdminError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		if err := rt.repo.ClearCooldownCtx(r.Context(), id); err != nil {
+			writeAdminError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		updated, err := rt.repo.GetAccount(r.Context(), id)
+		if err != nil {
+			writeAdminError(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		rt.logf("[ChatGPT] Account cooldown cleared | Account = %s", accountDisplayLabel(updated))
+		writeGatewayJSON(w, http.StatusOK, map[string]any{"ok": true, "account": updated.View()})
 	})
 
 	mux.HandleFunc("POST /accounts/{id}/test", func(w http.ResponseWriter, r *http.Request) {
@@ -384,6 +419,50 @@ func (rt *Runtime) AdminHandler(cb AdminCallbacks) http.Handler {
 		writeGatewayJSON(w, http.StatusOK, map[string]any{
 			"ok":      true,
 			"changed": changed,
+			"account": acct.View(),
+		})
+	})
+
+	mux.HandleFunc("GET /accounts/{id}/memory", func(w http.ResponseWriter, r *http.Request) {
+		settings, acct, err := rt.QueryMemory(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeAccountActionError(w, err)
+			return
+		}
+		writeGatewayJSON(w, http.StatusOK, memorySettingsResponse(settings, acct))
+	})
+
+	mux.HandleFunc("PUT /accounts/{id}/memory", func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Enabled *bool `json:"enabled"`
+		}
+		if err := decodeAdminBody(r, &body); err != nil {
+			writeAdminError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if body.Enabled == nil {
+			writeAdminError(w, http.StatusBadRequest, "enabled boolean is required")
+			return
+		}
+		settings, acct, err := rt.SetMemoryEnabled(r.Context(), r.PathValue("id"), *body.Enabled)
+		if err != nil {
+			writeAccountActionError(w, err)
+			return
+		}
+		rt.logf("[ChatGPT] Memory setting updated | Account = %s | Enabled = %t",
+			accountDisplayLabel(acct), settings.MemoryEnabled)
+		writeGatewayJSON(w, http.StatusOK, memorySettingsResponse(settings, acct))
+	})
+
+	mux.HandleFunc("POST /accounts/{id}/conversations/clear", func(w http.ResponseWriter, r *http.Request) {
+		acct, err := rt.ClearConversations(r.Context(), r.PathValue("id"))
+		if err != nil {
+			writeAccountActionError(w, err)
+			return
+		}
+		rt.logf("[ChatGPT] Conversations cleared | Account = %s", accountDisplayLabel(acct))
+		writeGatewayJSON(w, http.StatusOK, map[string]any{
+			"cleared": true,
 			"account": acct.View(),
 		})
 	})
@@ -817,6 +896,29 @@ func decodeAdminBody(r *http.Request, dst any) error {
 		return nil
 	}
 	return json.Unmarshal(raw, dst)
+}
+
+func memorySettingsResponse(settings MemorySettings, acct Account) map[string]any {
+	resp := map[string]any{
+		"memory_enabled": settings.MemoryEnabled,
+		"account":        acct.View(),
+	}
+	if settings.MemoryOptedOut != nil {
+		resp["memory_opted_out"] = *settings.MemoryOptedOut
+	}
+	return resp
+}
+
+func writeAccountActionError(w http.ResponseWriter, err error) {
+	if errors.Is(err, ErrNotFound) {
+		writeAdminError(w, http.StatusNotFound, "account not found")
+		return
+	}
+	if errors.Is(err, ErrTokenInvalidated) {
+		writeAdminError(w, http.StatusBadGateway, "account token is invalid; re-authenticate or import fresh credentials")
+		return
+	}
+	writeAdminError(w, http.StatusBadGateway, err.Error())
 }
 
 func writeAdminError(w http.ResponseWriter, status int, msg string) {

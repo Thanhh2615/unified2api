@@ -41,6 +41,9 @@ export interface ChatGPTAccount {
   completion_tokens: number;
   fail_count: number;
   last_error?: string;
+  cooldown_until?: string;
+  cooldown_reason?: string;
+  cooldown_active?: boolean;
   last_used_at?: string;
   last_refresh_at?: string;
   created_at: string;
@@ -149,4 +152,15 @@ export interface ChatGPTTestAllResult {
   healthy: number;
   failed: number;
   results?: Array<{ id: string; email?: string; ok: boolean; error?: string }>;
+}
+
+export interface ChatGPTMemoryResponse {
+  memory_enabled: boolean;
+  memory_opted_out?: boolean;
+  account: ChatGPTAccount;
+}
+
+export interface ChatGPTClearConversationsResponse {
+  cleared: boolean;
+  account: ChatGPTAccount;
 }

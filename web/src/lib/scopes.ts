@@ -93,6 +93,8 @@ export function formatChatGPTPlan(plan: string | undefined, fallback = ""): stri
       return "Edu";
     case "go":
       return "Go";
+    case "self_serve_business_prolite":
+      return "Business Pro Lite";
     default:
       return raw;
   }

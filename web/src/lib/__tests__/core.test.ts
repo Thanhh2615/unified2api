@@ -28,6 +28,7 @@ import {
   extractClaudeScopeDraft,
   extractCmdCodeScopeDraft,
   extractCodeBuddyScopeDraft,
+  formatChatGPTPlan,
   matchesKeySearch,
   summarizeChatGPTScope,
   summarizeClaudeScope,
@@ -885,5 +886,7 @@ describe("Claude API key scope helpers", () => {
     expect(matchesKeySearch(row, "international")).toBe(true);
     expect(matchesKeySearch(row, "plus")).toBe(true);
     expect(matchesKeySearch(row, "enterprise")).toBe(false);
+    expect(formatChatGPTPlan("self_serve_business_prolite")).toBe("Business Pro Lite");
+    expect(formatChatGPTPlan("Self_Serve_Business_Prolite")).toBe("Business Pro Lite");
   });
 });

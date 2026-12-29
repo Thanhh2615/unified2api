@@ -20,6 +20,7 @@ type RuntimeOptions struct {
 	HTTPClient       *http.Client
 	TLSClient        FHTTPDoer
 	AuthBaseURL      string
+	BackendBaseURL   string
 }
 
 type RefreshSummary struct {
@@ -42,6 +43,12 @@ type Runtime struct {
 	onSave           func(PersistedConfig) error
 	onSecretsChanged func()
 	isEnabled        func() bool
+	backendBaseURL   string
+
+	refreshLocksMu sync.Mutex
+	refreshLocks   map[string]*sync.Mutex
+	planSyncMu     sync.Mutex
+	planSyncCursor int
 
 	cfgMu sync.RWMutex
 	cfg   PersistedConfig
@@ -82,11 +89,15 @@ func NewRuntime(opts RuntimeOptions) (*Runtime, error) {
 		cfg:              cfg,
 		catalog:          StaticFallbackModels(),
 		planMap:          map[string]map[string]bool{},
+		refreshLocks:     map[string]*sync.Mutex{},
 	}
 	rt.proxy = NewProxyManager(rt.ConfigSnapshot, opts.HTTPClient, opts.TLSClient)
 	rt.oauth = NewOAuthManager(rt.proxy)
 	if trimmed := strings.TrimRight(strings.TrimSpace(opts.AuthBaseURL), "/"); trimmed != "" {
 		rt.oauth.authBase = trimmed
+	}
+	if trimmed := strings.TrimRight(strings.TrimSpace(opts.BackendBaseURL), "/"); trimmed != "" {
+		rt.backendBaseURL = trimmed
 	}
 	rt.logf("[ChatGPT] Runtime initialized [DB = %s]", repo.Path())
 	return rt, nil
@@ -217,9 +228,9 @@ func (rt *Runtime) backgroundLoop(ctx context.Context) {
 				continue
 			}
 			lastRefresh = time.Now()
-			summary := rt.RefreshAllAccounts(ctx, false)
-			if summary.Refreshed > 0 || summary.Failed > 0 {
-				rt.logf("[ChatGPT] Auto-refresh sweep completed | Checked = %d, Refreshed = %d, Failed = %d, Removed = %d",
+			summary := rt.RefreshScheduled(ctx)
+			if summary.Refreshed > 0 || summary.Failed > 0 || summary.Removed > 0 {
+				rt.logf("[ChatGPT] Scheduled refresh sweep completed | Checked = %d, Refreshed = %d, Failed = %d, Removed = %d",
 					summary.Checked, summary.Refreshed, summary.Failed, summary.Removed)
 			}
 			_, _ = rt.RefreshCatalog(ctx)
@@ -471,11 +482,9 @@ func (rt *Runtime) RefreshCatalog(ctx context.Context) (int, error) {
 		return 0, errors.New("no active ChatGPT account available to query upstream models")
 	}
 
-	cfg := rt.ConfigSnapshot()
+	var firstErr error
 	merged := map[string]ModelInfo{}
 	planMap := map[string]map[string]bool{}
-
-	var firstErr error
 	liveCount := 0
 	for _, plan := range planOrder {
 		if ctx.Err() != nil {
@@ -492,7 +501,13 @@ func (rt *Runtime) RefreshCatalog(ctx context.Context) (int, error) {
 				planErr = ctx.Err()
 				break
 			}
-			client := NewBackendClient(acct, cfg.ThinkingEffort, rt.proxy, rt.boot)
+			if strings.TrimSpace(acct.Email) != "" {
+				_, _, _ = rt.refreshTokenForEmail(ctx, acct.Email, "", false, proactiveRefreshWindow)
+				if latest, gerr := rt.repo.GetAccount(ctx, acct.ID); gerr == nil {
+					acct = latest
+				}
+			}
+			client := rt.newBackendClient(acct, acct.AccessToken)
 			rawModels, merr := client.ListModels(ctx)
 			if merr != nil {
 				planErr = merr
@@ -584,83 +599,326 @@ func (rt *Runtime) RefreshCatalog(ctx context.Context) (int, error) {
 	return len(list), nil
 }
 
-func (rt *Runtime) TestAccount(ctx context.Context, id string) (string, error) {
-	acct, err := rt.repo.GetAccount(ctx, id)
-	if err != nil {
-		return "", err
+const proactiveRefreshWindow = 24 * time.Hour
+
+func tokenAccountID(token string) string {
+	claims := DecodeJWTClaims(token)
+	auth, _ := claims["https://api.openai.com/auth"].(map[string]any)
+	accountID, _ := auth["chatgpt_account_id"].(string)
+	return strings.TrimSpace(accountID)
+}
+
+func (rt *Runtime) newBackendClient(acct Account, token string) *BackendClient {
+	if strings.TrimSpace(token) == "" {
+		token = acct.AccessToken
 	}
-	cfg := rt.ConfigSnapshot()
-	client := NewBackendClient(acct, cfg.ThinkingEffort, rt.proxy, rt.boot)
-	email, err := client.Me(ctx)
+	acct.AccessToken = token
+	if strings.TrimSpace(acct.AccountID) == "" {
+		acct.AccountID = tokenAccountID(token)
+	}
+	client := NewBackendClient(acct, rt.ConfigSnapshot().ThinkingEffort, rt.proxy, rt.boot)
+	if rt.backendBaseURL != "" {
+		client.WithBaseURL(rt.backendBaseURL)
+	}
+	return client
+}
+
+func (rt *Runtime) accountRefreshLock(email string) *sync.Mutex {
+	key := strings.ToLower(strings.TrimSpace(email))
+	rt.refreshLocksMu.Lock()
+	defer rt.refreshLocksMu.Unlock()
+	if rt.refreshLocks == nil {
+		rt.refreshLocks = map[string]*sync.Mutex{}
+	}
+	lock, ok := rt.refreshLocks[key]
+	if !ok {
+		lock = &sync.Mutex{}
+		rt.refreshLocks[key] = lock
+	}
+	return lock
+}
+
+func (rt *Runtime) recordRefreshError(ctx context.Context, id string, message string) {
+	if id == "" || strings.TrimSpace(message) == "" {
+		return
+	}
+	_, _ = rt.repo.UpdateAccountFields(ctx, id, map[string]any{"last_error": message})
+}
+
+func isDefinitiveRefreshAuthFailure(err error) bool {
+	var oauthErr *OAuthRefreshError
+	return errors.As(err, &oauthErr) && oauthErr.Definitive
+}
+
+func (rt *Runtime) handleDefinitiveRefreshFailure(ctx context.Context, acct Account, rerr error) (removed bool) {
+	if !isDefinitiveRefreshAuthFailure(rerr) {
+		return false
+	}
+	if rt.ConfigSnapshot().AutoRemoveInvalid {
+		if deleted, derr := rt.repo.DeleteAccountIfTokenMatches(ctx, acct.ID, acct.AccessToken); derr == nil && deleted {
+			rt.logWarnf("[ChatGPT] Invalid account removed | Account = %s", accountDisplayLabel(acct))
+			rt.notifySecretsChanged()
+			return true
+		}
+		return false
+	}
+	_, _ = rt.repo.MarkInvalidIfTokenMatches(ctx, acct.ID, acct.AccessToken, rerr.Error())
+	return false
+}
+
+func (rt *Runtime) markInvalidIfTokenMatches(ctx context.Context, id string, failedToken string, reason string) bool {
+	if id == "" {
+		return false
+	}
+	current, err := rt.repo.GetAccount(ctx, id)
+	if err != nil || current.Status == StatusDisabled || !current.Enabled || current.AccessToken != failedToken {
+		return false
+	}
+	if rt.ConfigSnapshot().AutoRemoveInvalid {
+		deleted, derr := rt.repo.DeleteAccountIfTokenMatches(ctx, id, failedToken)
+		if derr == nil && deleted {
+			rt.logWarnf("[ChatGPT] Invalid account removed | Account = %s", accountDisplayLabel(current))
+			rt.notifySecretsChanged()
+			return true
+		}
+		return false
+	}
+	marked, merr := rt.repo.MarkInvalidIfTokenMatches(ctx, id, failedToken, reason)
+	if merr == nil && marked {
+		rt.logWarnf("[ChatGPT] Account token invalidated | Account = %s | Error = %s",
+			accountDisplayLabel(current), truncateRunes(reason, 300))
+	}
+	return marked
+}
+
+// refreshTokenForEmail serializes OAuth refresh-token rotation per account email
+// so concurrent requests cannot replay a rotated refresh token. authFailed is
+// true only for definitive authentication failures (missing refresh token when
+// forced, or explicit 400/401/403 token rejection); network, proxy, timeout, and
+// upstream 5xx failures must never invalidate or delete an account.
+func (rt *Runtime) refreshTokenForEmail(ctx context.Context, email string, failedToken string, force bool, expiryWindow time.Duration) (string, bool, error) {
+	email = strings.ToLower(strings.TrimSpace(email))
+	if email == "" {
+		return "", false, ErrNotFound
+	}
+	lock := rt.accountRefreshLock(email)
+	lock.Lock()
+	defer lock.Unlock()
+
+	current, err := rt.repo.GetAccountByEmail(ctx, email)
 	if err != nil {
-		status := ""
+		return "", false, err
+	}
+	if failedToken != "" && current.AccessToken != failedToken {
+		return current.AccessToken, false, nil
+	}
+	if !force && expiryWindow > 0 && !tokenExpiresWithin(current.AccessToken, expiryWindow) {
+		return current.AccessToken, false, nil
+	}
+	if strings.TrimSpace(current.RefreshToken) == "" {
+		errMsg := "refresh token failed: account has no refresh_token"
+		rt.recordRefreshError(ctx, current.ID, errMsg)
+		return current.AccessToken, force, errors.New(errMsg)
+	}
+	refreshed, changed, err := rt.oauth.RefreshAccountToken(ctx, current, true)
+	if err != nil {
+		authFailed := false
+		if errors.Is(err, errOAuthMissingClientID) {
+			authFailed = force
+		} else if isDefinitiveRefreshAuthFailure(err) {
+			authFailed = true
+		}
+		if !errors.Is(err, context.Canceled) && ctx.Err() == nil {
+			rt.recordRefreshError(ctx, current.ID, err.Error())
+			if !authFailed && isTransientError(err) {
+				_ = rt.repo.SetCooldown(ctx, current.ID, time.Now().UTC().Add(2*time.Minute), err.Error())
+			}
+		}
+		return current.AccessToken, authFailed, err
+	}
+	if !changed {
+		return current.AccessToken, false, nil
+	}
+	saved, replaced, serr := rt.repo.ReplaceAccountTokenIfMatches(ctx, current.ID, current.AccessToken, refreshed)
+	if serr != nil {
+		rt.recordRefreshError(ctx, current.ID, serr.Error())
+		return current.AccessToken, false, serr
+	}
+	if replaced {
+		rt.logf("[ChatGPT] Token refreshed | Account = %s | Plan = %s",
+			accountDisplayLabel(saved), firstNonEmpty(saved.Plan, "unknown"))
+		rt.notifySecretsChanged()
+	}
+	return saved.AccessToken, false, nil
+}
+
+func (rt *Runtime) withAccountBackend(ctx context.Context, id string, fn func(client *BackendClient) error) (Account, error) {
+	item, err := rt.repo.GetAccount(ctx, id)
+	if err != nil {
+		return Account{}, err
+	}
+	if strings.TrimSpace(item.Email) != "" {
+		_, _, _ = rt.refreshTokenForEmail(ctx, item.Email, "", false, proactiveRefreshWindow)
+		if latest, gerr := rt.repo.GetAccount(ctx, id); gerr == nil {
+			item = latest
+		}
+	}
+	activeToken := item.AccessToken
+	client := rt.newBackendClient(item, activeToken)
+	err = fn(client)
+	if err != nil && IsInvalidTokenError(err) {
+		if strings.TrimSpace(item.Email) == "" {
+			rt.markInvalidIfTokenMatches(ctx, item.ID, activeToken, err.Error())
+			return item, err
+		}
+		refreshed, authFailed, refreshErr := rt.refreshTokenForEmail(ctx, item.Email, activeToken, true, 0)
+		if refreshErr == nil && refreshed != "" && refreshed != activeToken {
+			if latest, gerr := rt.repo.GetAccount(ctx, id); gerr == nil {
+				item = latest
+			} else {
+				item.AccessToken = refreshed
+			}
+			activeToken = refreshed
+			client = rt.newBackendClient(item, activeToken)
+			err = fn(client)
+		} else if refreshErr != nil && (!authFailed || errors.Is(refreshErr, context.Canceled)) {
+			// Network, proxy, timeout, or canceled refresh: keep the account intact.
+			return item, err
+		}
+	}
+	if err != nil {
 		if IsInvalidTokenError(err) {
-			status = StatusError
-		} else if IsRateLimitError(err) {
-			status = StatusRateLimited
+			rt.markInvalidIfTokenMatches(ctx, item.ID, activeToken, err.Error())
 		}
-		rt.repo.RecordFailure(ctx, acct.ID, status, err.Error())
-		if status == StatusRateLimited {
-			rt.logWarnf("[ChatGPT] Account probe rate-limited | Account = %s | Error = %v", accountDisplayLabel(acct), err)
+		return item, err
+	}
+	return item, nil
+}
+
+func (rt *Runtime) QueryMemory(ctx context.Context, id string) (MemorySettings, Account, error) {
+	var settings MemorySettings
+	item, err := rt.withAccountBackend(ctx, id, func(client *BackendClient) error {
+		var callErr error
+		settings, callErr = client.MemorySettings(ctx)
+		return callErr
+	})
+	return settings, item, err
+}
+
+func (rt *Runtime) SetMemoryEnabled(ctx context.Context, id string, enabled bool) (MemorySettings, Account, error) {
+	var settings MemorySettings
+	item, err := rt.withAccountBackend(ctx, id, func(client *BackendClient) error {
+		if setErr := client.SetMemoryEnabled(ctx, enabled); setErr != nil {
+			return setErr
+		}
+		var readErr error
+		settings, readErr = client.MemorySettings(ctx)
+		if readErr != nil {
+			return fmt.Errorf("failed to read back memory state: %w", readErr)
+		}
+		return nil
+	})
+	return settings, item, err
+}
+
+func (rt *Runtime) ClearConversations(ctx context.Context, id string) (Account, error) {
+	return rt.withAccountBackend(ctx, id, func(client *BackendClient) error {
+		return client.ClearConversations(ctx)
+	})
+}
+
+func (rt *Runtime) TestAccount(ctx context.Context, id string) (string, error) {
+	var email string
+	item, err := rt.withAccountBackend(ctx, id, func(client *BackendClient) error {
+		var callErr error
+		email, callErr = client.Me(ctx)
+		return callErr
+	})
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			return "", err
+		}
+		if IsRateLimitError(err) {
+			now := time.Now().UTC()
+			wait := 60 * time.Second
+			if d, ok := ParseRateLimitRetryAfter(err, now); ok {
+				wait = d
+			}
+			_ = rt.repo.SetCooldown(ctx, item.ID, now.Add(wait), err.Error())
+			rt.repo.RecordFailure(ctx, item.ID, "", err.Error())
+			rt.logWarnf("[ChatGPT] Account probe rate-limited | Account = %s | Cooldown = %s | Error = %v",
+				accountDisplayLabel(item), wait.Round(time.Second), err)
 		} else {
-			rt.logErrf("[ChatGPT] Account probe failed | Account = %s | Error = %v", accountDisplayLabel(acct), err)
+			if !IsInvalidTokenError(err) {
+				rt.repo.RecordFailure(ctx, item.ID, "", err.Error())
+			}
+			rt.logErrf("[ChatGPT] Account probe failed | Account = %s | Error = %v", accountDisplayLabel(item), err)
 		}
 		return "", err
 	}
-	_, _ = rt.repo.UpdateAccountFields(ctx, acct.ID, map[string]any{
-		"status":     StatusActive,
-		"fail_count": 0,
-		"last_error": "",
-	})
-	resolvedEmail := firstNonEmpty(email, acct.Email)
-	rt.logf("[ChatGPT] Account probe passed | Account = %s", firstNonEmpty(resolvedEmail, accountDisplayLabel(acct)))
+	if item.Enabled && item.Status != StatusDisabled {
+		_, _ = rt.repo.UpdateAccountFields(ctx, item.ID, map[string]any{
+			"status":     StatusActive,
+			"fail_count": 0,
+			"last_error": "",
+		})
+	}
+	plan, planAccountID, planErr := rt.newBackendClient(item, item.AccessToken).AccountPlan(ctx)
+	if planErr == nil && plan != "" && (plan != strings.ToLower(strings.TrimSpace(item.Plan)) || (planAccountID != "" && item.AccountID == "")) {
+		if updated, uerr := rt.repo.UpdateAccountPlanIfTokenMatches(ctx, item.ID, item.AccessToken, plan, planAccountID); uerr == nil && updated {
+			rt.logf("[ChatGPT] Account plan synced | Account = %s | Plan = %s", accountDisplayLabel(item), plan)
+		}
+	}
+	resolvedEmail := firstNonEmpty(email, item.Email)
+	rt.logf("[ChatGPT] Account probe passed | Account = %s", firstNonEmpty(resolvedEmail, accountDisplayLabel(item)))
 	return resolvedEmail, nil
 }
 
+func sameTimePtr(a, b *time.Time) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+	return a.Equal(*b)
+}
+
 func (rt *Runtime) RefreshAccount(ctx context.Context, id string, force bool) (Account, bool, error) {
-	acct, err := rt.repo.GetAccount(ctx, id)
+	before, err := rt.repo.GetAccount(ctx, id)
 	if err != nil {
 		return Account{}, false, err
 	}
-	if strings.TrimSpace(acct.RefreshToken) == "" {
-		return acct, false, errors.New("account has no refresh_token")
+	if strings.TrimSpace(before.RefreshToken) == "" {
+		return before, false, errors.New("account has no refresh_token")
 	}
-	refreshed, changed, err := rt.oauth.RefreshAccountToken(ctx, acct, force)
-	if err != nil {
-		if ctx.Err() != nil || errors.Is(err, context.Canceled) {
-			rt.logWarnf("[ChatGPT] Token refresh canceled; account kept | Account = %s", accountDisplayLabel(acct))
-		} else if isTransientError(err) {
-			rt.repo.MarkCooldown(acct.ID, time.Now().UTC().Add(2*time.Minute))
-			rt.repo.RecordFailure(ctx, acct.ID, "", err.Error())
+	failedToken := ""
+	window := proactiveRefreshWindow
+	if force {
+		failedToken = before.AccessToken
+		window = 0
+	}
+	_, _, rerr := rt.refreshTokenForEmail(ctx, before.Email, failedToken, force, window)
+	latest, gerr := rt.repo.GetAccount(ctx, id)
+	if gerr != nil {
+		latest = before
+	}
+	if rerr != nil {
+		if errors.Is(rerr, context.Canceled) || ctx.Err() != nil {
+			rt.logWarnf("[ChatGPT] Token refresh canceled; account kept | Account = %s", accountDisplayLabel(before))
 		} else {
-			rt.repo.RecordFailure(ctx, acct.ID, StatusError, err.Error())
+			rt.logErrf("[ChatGPT] Token refresh failed | Account = %s | Error = %v", accountDisplayLabel(before), rerr)
+			if isDefinitiveRefreshAuthFailure(rerr) {
+				rt.handleDefinitiveRefreshFailure(ctx, before, rerr)
+				if refreshedAcct, gerr := rt.repo.GetAccount(ctx, id); gerr == nil {
+					latest = refreshedAcct
+				}
+			}
 		}
-		rt.logErrf("[ChatGPT] Token refresh failed | Account = %s | Error = %v", accountDisplayLabel(acct), err)
-		return acct, false, err
+		return latest, false, rerr
 	}
-	if !changed {
-		return acct, false, nil
-	}
-	updated, uerr := rt.repo.UpdateAccountFields(ctx, acct.ID, map[string]any{
-		"access_token":    refreshed.AccessToken,
-		"refresh_token":   refreshed.RefreshToken,
-		"id_token":        refreshed.IDToken,
-		"plan":            refreshed.Plan,
-		"user_id":         refreshed.UserID,
-		"account_id":      refreshed.AccountID,
-		"expires_at":      refreshed.ExpiresAt,
-		"status":          StatusActive,
-		"fail_count":      0,
-		"last_error":      "",
-		"last_refresh_at": refreshed.LastRefreshAt,
-	})
-	if uerr != nil {
-		rt.logErrf("[ChatGPT] Token persistence failed | Account = %s | Error = %v", accountDisplayLabel(acct), uerr)
-		return refreshed, true, uerr
-	}
-	rt.logf("[ChatGPT] Token refreshed | Account = %s | Plan = %s", accountDisplayLabel(updated), firstNonEmpty(updated.Plan, "unknown"))
-	rt.notifySecretsChanged()
-	return updated, true, nil
+	changed := latest.AccessToken != before.AccessToken ||
+		latest.RefreshToken != before.RefreshToken ||
+		latest.IDToken != before.IDToken ||
+		!sameTimePtr(latest.LastRefreshAt, before.LastRefreshAt)
+	return latest, changed, nil
 }
 
 func (rt *Runtime) RefreshAllAccounts(ctx context.Context, force bool) RefreshSummary {
@@ -670,7 +928,6 @@ func (rt *Runtime) RefreshAllAccounts(ctx context.Context, force bool) RefreshSu
 		summary.Errors = append(summary.Errors, err.Error())
 		return summary
 	}
-	cfg := rt.ConfigSnapshot()
 	for _, a := range accts {
 		if !a.Enabled || strings.TrimSpace(a.RefreshToken) == "" {
 			continue
@@ -680,16 +937,126 @@ func (rt *Runtime) RefreshAllAccounts(ctx context.Context, force bool) RefreshSu
 		if rerr != nil {
 			summary.Failed++
 			summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %v", a.Email, rerr))
-			if cfg.AutoRemoveInvalid && strings.Contains(strings.ToLower(rerr.Error()), "invalid_grant") {
-				if rt.repo.DeleteAccount(ctx, a.ID) == nil {
+			if isDefinitiveRefreshAuthFailure(rerr) {
+				// RefreshAccount already called handleDefinitiveRefreshFailure; count removal if gone.
+				if _, gerr := rt.repo.GetAccount(ctx, a.ID); errors.Is(gerr, ErrNotFound) {
 					summary.Removed++
-					rt.notifySecretsChanged()
 				}
 			}
 			continue
 		}
 		if changed {
 			summary.Refreshed++
+		}
+	}
+	return summary
+}
+
+func refreshKeepaliveAnchor(item Account) time.Time {
+	if item.LastRefreshAt != nil && !item.LastRefreshAt.IsZero() {
+		return *item.LastRefreshAt
+	}
+	if item.LastUsedAt != nil && !item.LastUsedAt.IsZero() {
+		return *item.LastUsedAt
+	}
+	return item.CreatedAt
+}
+
+func refreshKeepaliveDue(item Account, now time.Time) bool {
+	anchor := refreshKeepaliveAnchor(item)
+	return anchor.IsZero() || now.Sub(anchor) >= 3*24*time.Hour
+}
+
+// RefreshScheduled is the low-noise background maintenance sweep: refresh OAuth
+// accounts expiring within 24 hours, keepalive at most three oldest idle OAuth
+// accounts every three days, and opportunistically sync one free-plan account's
+// real subscription plan. It never whole-pool refreshes healthy accounts.
+func (rt *Runtime) RefreshScheduled(ctx context.Context) RefreshSummary {
+	var summary RefreshSummary
+	accts, err := rt.repo.ListAccounts(ctx)
+	if err != nil {
+		summary.Errors = append(summary.Errors, err.Error())
+		return summary
+	}
+	now := time.Now().UTC()
+	var expiring []Account
+	var keepalive []Account
+	var planSync []Account
+	expiringEmails := map[string]bool{}
+	for _, item := range accts {
+		if !item.Enabled || item.Status == StatusDisabled || strings.TrimSpace(item.Email) == "" {
+			continue
+		}
+		emailKey := strings.ToLower(strings.TrimSpace(item.Email))
+		if strings.TrimSpace(item.RefreshToken) != "" && tokenExpiresWithin(item.AccessToken, proactiveRefreshWindow) {
+			expiring = append(expiring, item)
+			expiringEmails[emailKey] = true
+		} else if strings.TrimSpace(item.RefreshToken) != "" && refreshKeepaliveDue(item, now) {
+			keepalive = append(keepalive, item)
+		}
+		plan := strings.ToLower(strings.TrimSpace(item.Plan))
+		cooling := rt.repo.IsCooling(item.ID, now) || (item.CooldownUntil != nil && item.CooldownUntil.After(now))
+		if item.Status == StatusActive && !cooling && (plan == "" || plan == "free") {
+			planSync = append(planSync, item)
+		}
+	}
+	for _, item := range expiring {
+		if ctx.Err() != nil {
+			return summary
+		}
+		summary.Checked++
+		_, changed, rerr := rt.RefreshAccount(ctx, item.ID, false)
+		if rerr != nil {
+			summary.Failed++
+			summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %v", item.Email, rerr))
+			continue
+		}
+		if changed {
+			summary.Refreshed++
+		}
+	}
+	sort.Slice(keepalive, func(i, j int) bool {
+		return refreshKeepaliveAnchor(keepalive[i]).Before(refreshKeepaliveAnchor(keepalive[j]))
+	})
+	keepaliveCount := 0
+	for _, item := range keepalive {
+		if ctx.Err() != nil || keepaliveCount == 3 {
+			break
+		}
+		if expiringEmails[strings.ToLower(strings.TrimSpace(item.Email))] {
+			continue
+		}
+		summary.Checked++
+		keepaliveCount++
+		_, changed, rerr := rt.RefreshAccount(ctx, item.ID, true)
+		if rerr != nil {
+			summary.Failed++
+			summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %v", item.Email, rerr))
+			continue
+		}
+		if changed {
+			summary.Refreshed++
+		}
+	}
+	if len(planSync) > 0 && ctx.Err() == nil {
+		rt.planSyncMu.Lock()
+		idx := rt.planSyncCursor % len(planSync)
+		rt.planSyncCursor++
+		rt.planSyncMu.Unlock()
+		target := planSync[idx]
+		var plan, accountID string
+		latest, perr := rt.withAccountBackend(ctx, target.ID, func(client *BackendClient) error {
+			var callErr error
+			plan, accountID, callErr = client.AccountPlan(ctx)
+			return callErr
+		})
+		if perr == nil && plan != "" {
+			currentPlan := strings.ToLower(strings.TrimSpace(latest.Plan))
+			if plan != currentPlan || (accountID != "" && latest.AccountID == "") {
+				if updated, uerr := rt.repo.UpdateAccountPlanIfTokenMatches(ctx, latest.ID, latest.AccessToken, plan, accountID); uerr == nil && updated {
+					rt.logf("[ChatGPT] Account plan synced | Account = %s | Plan = %s", accountDisplayLabel(latest), plan)
+				}
+			}
 		}
 	}
 	return summary

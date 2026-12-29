@@ -1,9 +1,11 @@
 import { apiRequest } from "../../lib/api";
 import type {
   ChatGPTAccount,
+  ChatGPTClearConversationsResponse,
   ChatGPTImportResult,
   ChatGPTImportSource,
   ChatGPTLogEntry,
+  ChatGPTMemoryResponse,
   ChatGPTModelsResponse,
   ChatGPTOAuthStart,
   ChatGPTOverview,
@@ -70,6 +72,33 @@ export const chatgptApi = {
       {
         method: "POST",
         body: JSON.stringify({ password }),
+      },
+    ),
+
+  getAccountMemory: (id: string) =>
+    apiRequest<ChatGPTMemoryResponse>(`${BASE}/accounts/${encodeURIComponent(id)}/memory`),
+
+  setAccountMemory: (id: string, enabled: boolean) =>
+    apiRequest<ChatGPTMemoryResponse>(`${BASE}/accounts/${encodeURIComponent(id)}/memory`, {
+      method: "PUT",
+      body: JSON.stringify({ enabled }),
+    }),
+
+  clearAccountConversations: (id: string) =>
+    apiRequest<ChatGPTClearConversationsResponse>(
+      `${BASE}/accounts/${encodeURIComponent(id)}/conversations/clear`,
+      {
+        method: "POST",
+        body: "{}",
+      },
+    ),
+
+  clearAccountCooldown: (id: string) =>
+    apiRequest<{ ok: boolean; account: ChatGPTAccount }>(
+      `${BASE}/accounts/${encodeURIComponent(id)}/cooldown/clear`,
+      {
+        method: "POST",
+        body: "{}",
       },
     ),
 

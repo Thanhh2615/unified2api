@@ -584,7 +584,7 @@ export function KeyScopesModal({
                         accounts={chatgptAccounts}
                         labels={chatgptScopeLabels}
                         formatPlan={formatChatGPTPlan}
-                        presetPlans={["free", "plus", "pro", "team"]}
+                        presetPlans={["free", "plus", "pro", "team", "self_serve_business_prolite"]}
                       />
                     )}
                   </>
