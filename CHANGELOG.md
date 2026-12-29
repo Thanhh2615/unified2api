@@ -2,6 +2,36 @@
 
 All notable changes to `unified2api` are documented in this file.
 
+## v1.1.5 · 2026-12-29
+
+### Added
+
+- **Command Code `v0.4.5` & MOAT Controls (`peach0x33a/cmdcode2api` @ `5477f94`, catalog @ `88f3eaa`):**
+  - Synced `internal/providers/cmdcode/app/allowances.json` from `origin/chore/catalog` (`captured: "2026-12-28"`).
+  - Added global `moat_credits` mode (`off` | `on` | `passthrough`, defaulting to `"passthrough"` on both backend and frontend) on `ConfigPage`, per-account `MOAT` override badges and `quota.moat` summary, `MoatCredits` preservation in `importer.go`, billing-cycle `AccountUsageSection` (excluding cache tokens from all-time total), persistent `cycleSourceById`/`historyOpenById` state, and mobile Overview → Accounts deep-link.
+- **ChatGPT `v2.2.1` Cooldowns, Explicit Memory & Batch Actions (`basketikun/chatgpt2api` @ `b35f918`):**
+  - Added persistent SQLite `cooldown_until`/`cooldown_reason` columns with startup `RecoverLegacyRateLimitedAccounts`, `POST /accounts/{id}/cooldown/clear`, `Retry-After` / JSON reset / inline SSE rate-limit classification, `403` vs `429 + Retry-After` vs `400` gateway semantics, and deferred SSE headers until the first token.
+  - Added explicit `Query memory` (removing automatic `GET /memory` on mount/selection), independent `Clear conversations`, cooldown clear UI, trailing reload queueing via `reloadQueuedRef`, `memoryRequestSeq` staleness guard on `PUT /memory`, `visibilitychange` refresh (guarded when `document` is undefined), and multi-select batch enable/disable memory & clear conversations with progress and retry-failed controls.
+  - Added lowercase-deduplicated `plans` scope normalization in `internal/hub/keys.go` and `self_serve_business_prolite` (`Business Pro Lite`) preset/label in Hub key scopes.
+- **Browser Bridge Health Check & MV3 Extension Localization:**
+  - Added `POST /api/hub/bridge/health` and bearer-only health verification with strict loopback/Origin checks (`internal/hub/admin.go`, `internal/hub/bridge.go`), MV3 extension `i18n.js`, and popup UI restyle (`extension/`).
+- **Collapsed Sidebar Group Toggle (`web/src/components/TopNav.tsx`, `web/src/lib/sidebarGroups.ts`):**
+  - Supported opening and toggling active provider groups directly inside the collapsed sidebar rail with unit tests.
+
+### Fixed
+
+- **CodeBuddy `v1.4.3` Metadata & Selective `maiphucgiang/codebuddy2api` (`v1.5.8–v1.5.12`) Reliability Ports:**
+  - Updated `orangeboyChen/codebuddy2api` embedded commit to `ef64ce874bfbf9df7746c41d7a87a6cf2d709c18` and refreshed stale `gemini` (`v4.37.0`) documentation references.
+  - Ported assistant `reasoning_content` → `reasoning` backfill, `kimi-k3.2-flash` empty-history cleanup (rejecting all-empty post-cleanup history with HTTP `400`), empty text-block omission beside images in Responses/Anthropic adapters, and finite/malformed billing number validation in `quota.go`.
+- **Command Code Pool & Routing Eligibility:**
+  - Switched `AccountAvailableModels` to `AccountEligibleForModelRouting`, kept `ModelAllowedForQuota` compatible with standalone inactive-status checks, and made `PoolUnionModels` fail closed (`map[string]bool{}`) when all synced accounts are inactive zero-credit non-MOAT (returning `nil` only before quota info is synced).
+- **ChatGPT Engine Hardening:**
+  - Narrowed `isRateLimitMarker` to reject non-rate-limit substrings such as `context_length_exceeded` and `14290` (matching `429` only as a standalone numeric token), serialized DB-first cooldown writes without clobbering longer active `cooldown_reason`, counted RAM-only cooling accounts in `Stats()`, guarded empty-email 401 refresh in `withAccountBackend`, skipped cooling accounts in round-robin `planSync`, surfaced `min(retryWait, d)` in `effectiveRateLimitWait`, logged `ClearCooldownCtx` errors on re-enable PATCH, and moved `await load()` into `finally` across account actions.
+- **Shared SSRF Hardening (`internal/webtools/fetch.go`):**
+  - Replaced `isBlockedIP` with `net/netip` checks covering all 17 upstream `a01bb3e` IANA non-public ranges (NAT64, SIIT, TEST-NET, etc.) plus Teredo (`2001::/32`) and 6to4 (`2002::/16`).
+- **Log Stream Cursor Reset & Bounded Replay (`opencode`, `freekit`):**
+  - Added `LatestSequence()` and `normalizeLogAfter()` emitting an SSE `reset` event when a reconnecting cursor exceeds the restarted broker sequence, bounded initial `after=0` replay to 500 events, and updated `UnifiedLogsPage`/`diagnosticLogs`/`logStore` tests.
+
 ## v1.1.4 · 2026-12-18
 
 ### Added
