@@ -4,6 +4,8 @@ import {
   computeDragSlotTops,
   moveGroupOrder,
   normalizeGroupOrder,
+  resolveActiveSidebarGroupId,
+  toggleCollapsedSidebarGroup,
   type DragGroupRect,
 } from "../sidebarGroups";
 
@@ -93,6 +95,23 @@ describe("computeDragSlotTops and computeDragTargetIndex", () => {
     const layout = computeDragSlotTops(mixedRects, gap, 0, endTarget);
     expect(layout.order).toEqual([1, 2, 0]);
     expect(layout.slotTops[0]).toBe(200 + gap + 160 + gap);
+  });
+});
+
+describe("collapsed sidebar accordion helpers", () => {
+  it("resolves free mirror provider sections to the free group", () => {
+    const isFree = (id: string) => id === "claude" || id === "gemini";
+    expect(resolveActiveSidebarGroupId("claude", true, isFree)).toBe("free");
+    expect(resolveActiveSidebarGroupId("free", true, isFree)).toBe("free");
+    expect(resolveActiveSidebarGroupId("hub", true, isFree)).toBe("hub");
+    expect(resolveActiveSidebarGroupId("claude", false, isFree)).toBe("claude");
+  });
+
+  it("opens only the clicked group and collapses it on second click", () => {
+    expect(toggleCollapsedSidebarGroup("free", "hub")).toBe("hub");
+    expect(toggleCollapsedSidebarGroup("hub", "opencode")).toBe("opencode");
+    expect(toggleCollapsedSidebarGroup("opencode", "opencode")).toBeNull();
+    expect(toggleCollapsedSidebarGroup(null, "cmdcode")).toBe("cmdcode");
   });
 });
 

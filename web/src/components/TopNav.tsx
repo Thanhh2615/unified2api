@@ -46,6 +46,8 @@ import {
   normalizeGroupOrder,
   persistSidebarOrder,
   readSidebarOrder,
+  resolveActiveSidebarGroupId,
+  toggleCollapsedSidebarGroup,
   computeDragSlotTops,
   computeDragTargetIndex,
   type DragGroupRect,
@@ -328,9 +330,11 @@ function SidebarNavContent({
   activeTab,
   modules,
   collapsed,
+  collapsedOpenGroupId,
   openGroups,
   groupOrder,
   onToggleGroup,
+  onToggleCollapsedGroup,
   onReorderGroup,
   onNavigate,
 }: {
@@ -338,9 +342,11 @@ function SidebarNavContent({
   activeTab: string;
   modules: readonly ProviderModule[];
   collapsed: boolean;
+  collapsedOpenGroupId: string | null;
   openGroups: SidebarGroupState;
   groupOrder: readonly string[];
   onToggleGroup: (groupId: string) => void;
+  onToggleCollapsedGroup: (groupId: string) => void;
   onReorderGroup: (sourceId: string, targetId: string) => void;
   onNavigate: (section: string, tab: string, query?: Record<string, string | undefined>) => void;
 }) {
@@ -655,20 +661,68 @@ function SidebarNavContent({
             }`}
           >
             {collapsed ? (
-              <button
-                type="button"
-                onClick={() => onNavigate(group.id, group.tabs[0]?.id ?? "overview")}
-                title={group.label}
-                aria-label={group.label}
-                aria-current={group.active ? "page" : undefined}
-                className={`mx-auto flex h-9 w-9 items-center justify-center rounded-[var(--r-md)] border transition-colors duration-150 ${
-                  group.active
-                    ? "border-[var(--nav-active-border)] bg-[var(--nav-active-bg)] text-[var(--nav-active-text)]"
-                    : "border-transparent text-[var(--nav-item-text)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
-                }`}
-              >
-                <GroupIcon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
-              </button>
+              (() => {
+                const isCollapsedGroupOpen = collapsedOpenGroupId === group.id;
+                return (
+                  <div className="flex flex-col items-center">
+                    <button
+                      type="button"
+                      data-collapsed-group={group.id}
+                      onClick={() => onToggleCollapsedGroup(group.id)}
+                      title={group.label}
+                      aria-label={group.label}
+                      aria-expanded={isCollapsedGroupOpen}
+                      aria-controls={`collapsed-group-${group.id}`}
+                      aria-current={group.active ? "page" : undefined}
+                      className={`mx-auto flex h-9 w-9 items-center justify-center rounded-[var(--r-md)] border transition-colors duration-150 ${
+                        group.active
+                          ? "border-[var(--nav-active-border)] bg-[var(--nav-active-bg)] text-[var(--nav-active-text)]"
+                          : isCollapsedGroupOpen
+                            ? "border-[var(--border-2)] bg-[var(--surface-2)] text-[var(--text-1)]"
+                            : "border-transparent text-[var(--nav-item-text)] hover:bg-[var(--surface-2)] hover:text-[var(--text-1)]"
+                      }`}
+                    >
+                      <GroupIcon className="h-4 w-4 shrink-0" strokeWidth={1.75} />
+                    </button>
+
+                    {isCollapsedGroupOpen && group.tabs.length > 0 && (
+                      <div
+                        id={`collapsed-group-${group.id}`}
+                        className="mt-1 flex flex-col items-center gap-0.5 rounded-[var(--r-md)] bg-[var(--surface-2)]/60 p-0.5"
+                      >
+                        {group.tabs.map((tab) => {
+                          const Icon = tab.icon;
+                          const isActive =
+                            group.id === "free"
+                              ? (activeSection === "free" && activeTab === tab.id) ||
+                                (isFreeMirrorProviderId(activeSection) &&
+                                  resolveFreeMirrorTabId(activeTab) === tab.id)
+                              : activeSection === group.id && activeTab === tab.id;
+                          const label = t(tab.labelKey);
+                          return (
+                            <button
+                              key={`${group.id}-${tab.id}`}
+                              type="button"
+                              data-collapsed-subtab={`${group.id}:${tab.id}`}
+                              onClick={() => onNavigate(group.id, tab.id)}
+                              title={label}
+                              aria-label={label}
+                              aria-current={isActive ? "page" : undefined}
+                              className={`flex h-7 w-7 items-center justify-center rounded-[var(--r-sm)] border transition-colors duration-150 ${
+                                isActive
+                                  ? "border-[var(--nav-active-border)] bg-[var(--nav-active-bg)] text-[var(--nav-active-text)]"
+                                  : "border-transparent text-[var(--text-3)] hover:bg-[var(--surface)] hover:text-[var(--text-1)]"
+                              }`}
+                            >
+                              <Icon className="h-3.5 w-3.5 shrink-0" strokeWidth={1.75} />
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                );
+              })()
             ) : (
               <>
                 <SidebarGroupHeader
@@ -763,6 +817,11 @@ export function AppSidebar({
 
   const availableGroupIds = useMemo(() => buildAvailableGroupIds(modules), [modules]);
   const defaultCollapsedMap = useMemo(() => buildDefaultCollapsedMap(modules), [modules]);
+  const hasFreeGroup = useMemo(() => modules.some(isModuleInFreeMirrorGroup), [modules]);
+  const activeGroupId = useMemo(
+    () => resolveActiveSidebarGroupId(activeSection, hasFreeGroup, isFreeMirrorProviderId),
+    [activeSection, hasFreeGroup],
+  );
   const [groupOrder, setGroupOrder] = useState<string[]>(readSidebarOrder);
   const orderedGroupIds = useMemo(
     () => normalizeGroupOrder(groupOrder, availableGroupIds),
@@ -770,6 +829,15 @@ export function AppSidebar({
   );
 
   const [openGroups, setOpenGroups] = useState<SidebarGroupState>(readSidebarGroups);
+  const [collapsedOpenGroupId, setCollapsedOpenGroupId] = useState<string | null>(activeGroupId);
+
+  useEffect(() => {
+    setCollapsedOpenGroupId(activeGroupId);
+  }, [activeGroupId, collapsed]);
+
+  const toggleCollapsedGroup = useCallback((groupId: string) => {
+    setCollapsedOpenGroupId((prev) => toggleCollapsedSidebarGroup(prev, groupId));
+  }, []);
   const toggleGroup = useCallback(
     (groupId: string) => {
       setOpenGroups((prev) => {
@@ -897,9 +965,11 @@ export function AppSidebar({
           activeTab={activeTab}
           modules={modules}
           collapsed={collapsed}
+          collapsedOpenGroupId={collapsedOpenGroupId}
           openGroups={openGroups}
           groupOrder={orderedGroupIds}
           onToggleGroup={toggleGroup}
+          onToggleCollapsedGroup={toggleCollapsedGroup}
           onReorderGroup={reorderGroups}
           onNavigate={onNavigate}
         />
@@ -991,9 +1061,11 @@ export function AppSidebar({
               activeTab={activeTab}
               modules={modules}
               collapsed={false}
+              collapsedOpenGroupId={collapsedOpenGroupId}
               openGroups={openGroups}
               groupOrder={orderedGroupIds}
               onToggleGroup={toggleGroup}
+              onToggleCollapsedGroup={toggleCollapsedGroup}
               onReorderGroup={reorderGroups}
               onNavigate={handleMobileNavigate}
             />

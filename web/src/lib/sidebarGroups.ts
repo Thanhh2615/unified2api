@@ -147,3 +147,21 @@ export function readSidebarOrder(): string[] {
 export function persistSidebarOrder(order: readonly string[]): void {
   persistOrderToStorage(SIDEBAR_ORDER_KEY, order);
 }
+
+export function resolveActiveSidebarGroupId(
+  activeSection: string,
+  hasFreeGroup: boolean,
+  isFreeProvider: (section: string) => boolean,
+): string {
+  if (hasFreeGroup && (activeSection === "free" || isFreeProvider(activeSection))) {
+    return "free";
+  }
+  return activeSection;
+}
+
+export function toggleCollapsedSidebarGroup(
+  currentOpenGroupId: string | null,
+  clickedGroupId: string,
+): string | null {
+  return currentOpenGroupId === clickedGroupId ? null : clickedGroupId;
+}
