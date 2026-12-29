@@ -4,12 +4,18 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"unified2api/internal/fsutil"
 )
+
+// usageNow is a var so tests can inject deterministic timestamps.
+var usageNow = time.Now
+
+const maxAccountCycleHistory = 60
 
 type usageRecorder interface {
 	Record(prompt, completion, cacheRead, cacheWrite int)
@@ -27,11 +33,249 @@ type UsageTracker struct {
 	filePath string
 	saveMu   sync.Mutex
 
-	accMu      sync.Mutex
-	accounts   map[string]*UsageCounters
-	clientKeys map[string]*UsageCounters
-	quotas     map[string]*QuotaSnapshot
-	cooldowns  map[string]time.Time
+	accMu         sync.Mutex
+	accounts      map[string]*UsageCounters
+	clientKeys    map[string]*UsageCounters
+	accountCycles map[string]*accountCycleState
+	quotas        map[string]*QuotaSnapshot
+	cooldowns     map[string]time.Time
+}
+
+// BillingCycleSnapshot captures local usage (and archived upstream summary,
+// when available) for one account billing period.
+type BillingCycleSnapshot struct {
+	PeriodStart     *time.Time `json:"period_start,omitempty"`
+	PeriodEnd       *time.Time `json:"period_end,omitempty"`
+	FirstRecordedAt *time.Time `json:"first_recorded_at,omitempty"`
+	LastRecordedAt  *time.Time `json:"last_recorded_at,omitempty"`
+	UsageSnapshotEntry
+	Upstream *QuotaUsage `json:"upstream,omitempty"`
+}
+
+func (b BillingCycleSnapshot) hasAnyData() bool {
+	return b.UsageSnapshotEntry.hasData() || quotaUsageHasData(b.Upstream)
+}
+
+func (b BillingCycleSnapshot) clone() BillingCycleSnapshot {
+	return BillingCycleSnapshot{
+		PeriodStart:        cloneTimePtr(b.PeriodStart),
+		PeriodEnd:          cloneTimePtr(b.PeriodEnd),
+		FirstRecordedAt:    cloneTimePtr(b.FirstRecordedAt),
+		LastRecordedAt:     cloneTimePtr(b.LastRecordedAt),
+		UsageSnapshotEntry: b.UsageSnapshotEntry,
+		Upstream:           cloneQuotaUsage(b.Upstream),
+	}
+}
+
+// AccountCyclesSnapshot holds an account's current billing-cycle bucket and
+// archived past cycles (newest first).
+type AccountCyclesSnapshot struct {
+	Current *BillingCycleSnapshot  `json:"current,omitempty"`
+	History []BillingCycleSnapshot `json:"history,omitempty"`
+}
+
+type accountCycleBucket struct {
+	periodStart     *time.Time
+	periodEnd       *time.Time
+	firstRecordedAt *time.Time
+	lastRecordedAt  *time.Time
+	counters        UsageCounters
+}
+
+func (b *accountCycleBucket) isAnchored() bool {
+	return b.periodStart != nil || b.periodEnd != nil
+}
+
+func (b *accountCycleBucket) snapshot() BillingCycleSnapshot {
+	return BillingCycleSnapshot{
+		PeriodStart:        cloneTimePtr(b.periodStart),
+		PeriodEnd:          cloneTimePtr(b.periodEnd),
+		FirstRecordedAt:    cloneTimePtr(b.firstRecordedAt),
+		LastRecordedAt:     cloneTimePtr(b.lastRecordedAt),
+		UsageSnapshotEntry: b.counters.snapshot(),
+	}
+}
+
+type accountCycleState struct {
+	current *accountCycleBucket
+	history []BillingCycleSnapshot
+}
+
+func (s *accountCycleState) snapshot() *AccountCyclesSnapshot {
+	if s == nil {
+		return nil
+	}
+	var out AccountCyclesSnapshot
+	if s.current != nil {
+		cur := s.current.snapshot()
+		out.Current = &cur
+	}
+	if len(s.history) > 0 {
+		out.History = make([]BillingCycleSnapshot, len(s.history))
+		for i, h := range s.history {
+			out.History[i] = h.clone()
+		}
+	}
+	if out.Current == nil && len(out.History) == 0 {
+		return nil
+	}
+	return &out
+}
+
+func normalizePeriodTime(t *time.Time) *time.Time {
+	if t == nil || t.IsZero() {
+		return nil
+	}
+	v := t.UTC().Truncate(time.Second)
+	return &v
+}
+
+func cloneTimePtr(t *time.Time) *time.Time {
+	if t == nil {
+		return nil
+	}
+	v := *t
+	return &v
+}
+
+func cloneQuotaUsage(u *QuotaUsage) *QuotaUsage {
+	if u == nil {
+		return nil
+	}
+	cp := *u
+	if u.AverageCost != nil {
+		avg := *u.AverageCost
+		cp.AverageCost = &avg
+	}
+	return &cp
+}
+
+func cloneQuotaMoat(m *QuotaMoat) *QuotaMoat {
+	if m == nil {
+		return nil
+	}
+	cp := *m
+	if m.CurrentPeriodEnd != nil {
+		t := *m.CurrentPeriodEnd
+		cp.CurrentPeriodEnd = &t
+	}
+	if m.Discounts != nil {
+		cp.Discounts = append([]QuotaMoatDiscount(nil), m.Discounts...)
+	}
+	return &cp
+}
+
+func quotaBillingPeriod(snap *QuotaSnapshot) (start, end *time.Time) {
+	if snap == nil || snap.Plan == nil {
+		return nil, nil
+	}
+	return normalizePeriodTime(snap.Plan.CurrentPeriodStart), normalizePeriodTime(snap.Plan.CurrentPeriodEnd)
+}
+
+func sameBillingPeriod(s1, e1, s2, e2 *time.Time) bool {
+	if s1 != nil && s2 != nil {
+		return s1.Equal(*s2)
+	}
+	if e1 != nil && e2 != nil {
+		return e1.Equal(*e2)
+	}
+	return false
+}
+
+func quotaUsageHasData(u *QuotaUsage) bool {
+	return u != nil && (u.TotalCount > 0 || u.TotalTokensIn > 0 || u.TotalTokensOut > 0 || u.TotalCredits > 0 || u.TotalCost > 0)
+}
+
+func cycleSortTime(c BillingCycleSnapshot) time.Time {
+	for _, t := range []*time.Time{c.PeriodStart, c.PeriodEnd, c.LastRecordedAt, c.FirstRecordedAt} {
+		if t != nil {
+			return *t
+		}
+	}
+	return time.Time{}
+}
+
+func addUsageEntry(dst *UsageSnapshotEntry, src UsageSnapshotEntry) {
+	dst.Requests += src.Requests
+	dst.PromptTokens += src.PromptTokens
+	dst.CompletionTokens += src.CompletionTokens
+	dst.CacheReadTokens += src.CacheReadTokens
+	dst.CacheWriteTokens += src.CacheWriteTokens
+}
+
+func mergeCycleSnapshot(dst *BillingCycleSnapshot, src BillingCycleSnapshot) {
+	addUsageEntry(&dst.UsageSnapshotEntry, src.UsageSnapshotEntry)
+	if dst.PeriodStart == nil && src.PeriodStart != nil {
+		dst.PeriodStart = cloneTimePtr(src.PeriodStart)
+	}
+	if dst.PeriodEnd == nil && src.PeriodEnd != nil {
+		dst.PeriodEnd = cloneTimePtr(src.PeriodEnd)
+	}
+	if src.FirstRecordedAt != nil && (dst.FirstRecordedAt == nil || src.FirstRecordedAt.Before(*dst.FirstRecordedAt)) {
+		dst.FirstRecordedAt = cloneTimePtr(src.FirstRecordedAt)
+	}
+	if src.LastRecordedAt != nil && (dst.LastRecordedAt == nil || src.LastRecordedAt.After(*dst.LastRecordedAt)) {
+		dst.LastRecordedAt = cloneTimePtr(src.LastRecordedAt)
+	}
+	if dst.Upstream == nil && src.Upstream != nil {
+		dst.Upstream = cloneQuotaUsage(src.Upstream)
+	}
+}
+
+func appendCycleHistory(history *[]BillingCycleSnapshot, entry BillingCycleSnapshot) {
+	if !entry.hasAnyData() {
+		return
+	}
+	cloned := entry.clone()
+	h := *history
+	if cloned.PeriodStart != nil || cloned.PeriodEnd != nil {
+		for i := range h {
+			if sameBillingPeriod(h[i].PeriodStart, h[i].PeriodEnd, cloned.PeriodStart, cloned.PeriodEnd) {
+				merged := h[i].clone()
+				mergeCycleSnapshot(&merged, cloned)
+				copy(h[1:i+1], h[0:i])
+				h[0] = merged
+				if len(h) > maxAccountCycleHistory {
+					h = h[:maxAccountCycleHistory]
+				}
+				*history = h
+				return
+			}
+		}
+	}
+	h = append([]BillingCycleSnapshot{cloned}, h...)
+	if len(h) > maxAccountCycleHistory {
+		h = h[:maxAccountCycleHistory]
+	}
+	*history = h
+}
+
+func mergeCycleHistorySlice(history *[]BillingCycleSnapshot, items []BillingCycleSnapshot) {
+	for _, item := range items {
+		if !item.hasAnyData() {
+			continue
+		}
+		cloned := item.clone()
+		merged := false
+		if cloned.PeriodStart != nil || cloned.PeriodEnd != nil {
+			for i := range *history {
+				if sameBillingPeriod((*history)[i].PeriodStart, (*history)[i].PeriodEnd, cloned.PeriodStart, cloned.PeriodEnd) {
+					mergeCycleSnapshot(&(*history)[i], cloned)
+					merged = true
+					break
+				}
+			}
+		}
+		if !merged {
+			*history = append(*history, cloned)
+		}
+	}
+	sort.SliceStable(*history, func(i, j int) bool {
+		return cycleSortTime((*history)[i]).After(cycleSortTime((*history)[j]))
+	})
+	if len(*history) > maxAccountCycleHistory {
+		*history = (*history)[:maxAccountCycleHistory]
+	}
 }
 
 type UsageCounters struct {
@@ -122,8 +366,104 @@ func (r *mirrorUsageRecorder) Record(prompt, completion, cacheRead, cacheWrite i
 	if c := r.tracker.accountCounter(r.accountID); c != nil {
 		c.add(prompt, completion, cacheRead, cacheWrite)
 	}
+	if r.accountID != "" {
+		r.tracker.recordAccountCycle(r.accountID, prompt, completion, cacheRead, cacheWrite)
+	}
 	if c := r.tracker.clientKeyCounter(r.clientKeyID); c != nil {
 		c.add(prompt, completion, cacheRead, cacheWrite)
+	}
+}
+
+func (u *UsageTracker) recordAccountCycle(id string, prompt, completion, cacheRead, cacheWrite int) {
+	now := usageNow().UTC()
+	u.accMu.Lock()
+	defer u.accMu.Unlock()
+	u.ensureMapsLocked()
+	st := u.accountCycles[id]
+	if st == nil {
+		st = &accountCycleState{}
+		u.accountCycles[id] = st
+	}
+	if st.current == nil {
+		start, end := quotaBillingPeriod(u.quotas[id])
+		st.current = &accountCycleBucket{
+			periodStart: start,
+			periodEnd:   end,
+		}
+	}
+	if st.current.firstRecordedAt == nil {
+		st.current.firstRecordedAt = cloneTimePtr(&now)
+	}
+	st.current.lastRecordedAt = cloneTimePtr(&now)
+	st.current.counters.add(prompt, completion, cacheRead, cacheWrite)
+}
+
+func (u *UsageTracker) syncAccountCycleLocked(id string, prev, next *QuotaSnapshot) {
+	newStart, newEnd := quotaBillingPeriod(next)
+	if newStart == nil && newEnd == nil {
+		return
+	}
+	st := u.accountCycles[id]
+	if st == nil {
+		st = &accountCycleState{}
+		u.accountCycles[id] = st
+	}
+	if st.current == nil {
+		st.current = &accountCycleBucket{
+			periodStart: newStart,
+			periodEnd:   newEnd,
+		}
+		return
+	}
+
+	if !st.current.isAnchored() {
+		hasData := st.current.counters.snapshot().hasData()
+		if !hasData || newStart == nil || st.current.firstRecordedAt == nil || !st.current.firstRecordedAt.Before(*newStart) {
+			st.current.periodStart = newStart
+			st.current.periodEnd = newEnd
+			return
+		}
+		appendCycleHistory(&st.history, st.current.snapshot())
+		st.current = &accountCycleBucket{
+			periodStart: newStart,
+			periodEnd:   newEnd,
+		}
+		return
+	}
+
+	if sameBillingPeriod(st.current.periodStart, st.current.periodEnd, newStart, newEnd) {
+		if newStart != nil {
+			st.current.periodStart = newStart
+		}
+		if newEnd != nil {
+			st.current.periodEnd = newEnd
+		}
+		return
+	}
+
+	// Prevent out-of-order refreshes for the same credential from rolling back
+	// to an older billing period. On API-key replacement DropQuota ran first so
+	// prev is nil and switching to a different credential's earlier period is allowed.
+	if prev != nil {
+		if st.current.periodStart != nil && newStart != nil && newStart.Before(*st.current.periodStart) {
+			return
+		}
+		if st.current.periodStart == nil && newStart == nil && st.current.periodEnd != nil && newEnd != nil && newEnd.Before(*st.current.periodEnd) {
+			return
+		}
+	}
+
+	archived := st.current.snapshot()
+	if prev != nil && prev.Usage != nil {
+		prevStart, prevEnd := quotaBillingPeriod(prev)
+		if sameBillingPeriod(prevStart, prevEnd, st.current.periodStart, st.current.periodEnd) {
+			archived.Upstream = cloneQuotaUsage(prev.Usage)
+		}
+	}
+	appendCycleHistory(&st.history, archived)
+	st.current = &accountCycleBucket{
+		periodStart: newStart,
+		periodEnd:   newEnd,
 	}
 }
 
@@ -162,6 +502,9 @@ func (u *UsageTracker) ensureMapsLocked() {
 	if u.clientKeys == nil {
 		u.clientKeys = make(map[string]*UsageCounters)
 	}
+	if u.accountCycles == nil {
+		u.accountCycles = make(map[string]*accountCycleState)
+	}
 	if u.quotas == nil {
 		u.quotas = make(map[string]*QuotaSnapshot)
 	}
@@ -188,10 +531,22 @@ func (u *UsageTracker) ClientKeyUsage(id string) UsageSnapshotEntry {
 	return u.countersFor(&u.clientKeys, id)
 }
 
+// AccountCycles returns a deep copy of an account's billing-cycle usage
+// snapshot, or nil if no cycle state exists yet.
+func (u *UsageTracker) AccountCycles(id string) *AccountCyclesSnapshot {
+	if u == nil {
+		return nil
+	}
+	u.accMu.Lock()
+	defer u.accMu.Unlock()
+	return u.accountCycles[id].snapshot()
+}
+
 func (u *UsageTracker) DropAccount(id string) {
 	u.accMu.Lock()
 	defer u.accMu.Unlock()
 	delete(u.accounts, id)
+	delete(u.accountCycles, id)
 	delete(u.quotas, id)
 	delete(u.cooldowns, id)
 }
@@ -205,6 +560,8 @@ func (u *UsageTracker) Quota(id string) *QuotaSnapshot {
 	return u.quotas[id]
 }
 
+// SetQuota stores an account's latest quota snapshot and synchronizes its
+// billing-cycle bucket against the snapshot's plan period.
 func (u *UsageTracker) SetQuota(id string, snap *QuotaSnapshot) {
 	if u == nil || id == "" || snap == nil {
 		return
@@ -212,7 +569,9 @@ func (u *UsageTracker) SetQuota(id string, snap *QuotaSnapshot) {
 	u.accMu.Lock()
 	defer u.accMu.Unlock()
 	u.ensureMapsLocked()
+	prev := u.quotas[id]
 	u.quotas[id] = snap
+	u.syncAccountCycleLocked(id, prev, snap)
 }
 
 func (u *UsageTracker) DropQuota(id string) {
@@ -275,6 +634,27 @@ func (u *UsageTracker) cooldownSnapshot(now time.Time) map[string]time.Time {
 	return out
 }
 
+func (u *UsageTracker) accountCyclesSnapshot() map[string]*AccountCyclesSnapshot {
+	u.accMu.Lock()
+	defer u.accMu.Unlock()
+	if len(u.accountCycles) == 0 {
+		return nil
+	}
+	out := make(map[string]*AccountCyclesSnapshot, len(u.accountCycles))
+	for id, st := range u.accountCycles {
+		if snap := st.snapshot(); snap != nil {
+			out[id] = snap
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// MoveAccount migrates counters and billing-cycle history when an account's key
+// (and therefore ID) changes. Counters are merged if the target already has any.
+// Quotas are intentionally not migrated because they belong to the old credential.
 func (u *UsageTracker) MoveAccount(oldID, newID string) {
 	if oldID == "" || newID == "" || oldID == newID {
 		return
@@ -282,21 +662,55 @@ func (u *UsageTracker) MoveAccount(oldID, newID string) {
 	u.accMu.Lock()
 	defer u.accMu.Unlock()
 	u.ensureMapsLocked()
-	old := u.accounts[oldID]
-	if old == nil {
-		return
+	if old := u.accounts[oldID]; old != nil {
+		delete(u.accounts, oldID)
+		target := u.accounts[newID]
+		if target == nil {
+			u.accounts[newID] = old
+		} else {
+			target.Requests.Add(old.Requests.Load())
+			target.PromptTokens.Add(old.PromptTokens.Load())
+			target.CompletionTokens.Add(old.CompletionTokens.Load())
+			target.CacheReadTokens.Add(old.CacheReadTokens.Load())
+			target.CacheWriteTokens.Add(old.CacheWriteTokens.Load())
+		}
 	}
-	delete(u.accounts, oldID)
-	target := u.accounts[newID]
-	if target == nil {
-		u.accounts[newID] = old
-		return
+	if oldCycle := u.accountCycles[oldID]; oldCycle != nil {
+		delete(u.accountCycles, oldID)
+		targetCycle := u.accountCycles[newID]
+		if targetCycle == nil {
+			u.accountCycles[newID] = oldCycle
+		} else {
+			var toArchive []BillingCycleSnapshot
+			toArchive = append(toArchive, oldCycle.history...)
+			if oldCycle.current != nil {
+				oldCur := oldCycle.current.snapshot()
+				if targetCycle.current == nil {
+					targetCycle.current = oldCycle.current
+				} else if targetCycle.current.isAnchored() && oldCycle.current.isAnchored() &&
+					sameBillingPeriod(targetCycle.current.periodStart, targetCycle.current.periodEnd, oldCycle.current.periodStart, oldCycle.current.periodEnd) {
+					targetCur := targetCycle.current.snapshot()
+					mergeCycleSnapshot(&targetCur, oldCur)
+					targetCycle.current.periodStart = targetCur.PeriodStart
+					targetCycle.current.periodEnd = targetCur.PeriodEnd
+					targetCycle.current.firstRecordedAt = targetCur.FirstRecordedAt
+					targetCycle.current.lastRecordedAt = targetCur.LastRecordedAt
+					targetCycle.current.counters.restore(targetCur.UsageSnapshotEntry)
+				} else if !targetCycle.current.isAnchored() && !oldCycle.current.isAnchored() {
+					targetCur := targetCycle.current.snapshot()
+					mergeCycleSnapshot(&targetCur, oldCur)
+					targetCycle.current.firstRecordedAt = targetCur.FirstRecordedAt
+					targetCycle.current.lastRecordedAt = targetCur.LastRecordedAt
+					targetCycle.current.counters.restore(targetCur.UsageSnapshotEntry)
+				} else if oldCur.hasAnyData() {
+					toArchive = append(toArchive, oldCur)
+				}
+			}
+			if len(toArchive) > 0 {
+				mergeCycleHistorySlice(&targetCycle.history, toArchive)
+			}
+		}
 	}
-	target.Requests.Add(old.Requests.Load())
-	target.PromptTokens.Add(old.PromptTokens.Load())
-	target.CompletionTokens.Add(old.CompletionTokens.Load())
-	target.CacheReadTokens.Add(old.CacheReadTokens.Load())
-	target.CacheWriteTokens.Add(old.CacheWriteTokens.Load())
 }
 
 func (u *UsageTracker) Snapshot() UsageSnapshot {
@@ -346,10 +760,15 @@ type UsageSnapshotEntry struct {
 	CacheWriteTokens int64 `json:"cache_write_tokens"`
 }
 
+func (e UsageSnapshotEntry) hasData() bool {
+	return e.Requests > 0 || e.PromptTokens > 0 || e.CompletionTokens > 0 || e.CacheReadTokens > 0 || e.CacheWriteTokens > 0
+}
+
 type persistedUsage struct {
 	UsageSnapshot
-	Quotas    map[string]*QuotaSnapshot `json:"quotas,omitempty"`
-	Cooldowns map[string]time.Time      `json:"cooldowns,omitempty"`
+	Quotas        map[string]*QuotaSnapshot         `json:"quotas,omitempty"`
+	Cooldowns     map[string]time.Time              `json:"cooldowns,omitempty"`
+	AccountCycles map[string]*AccountCyclesSnapshot `json:"account_cycles,omitempty"`
 }
 
 func (s UsageSnapshot) TotalTokens() int64 {
@@ -392,6 +811,42 @@ func LoadUsage(filePath string) *UsageTracker {
 	for id, q := range snap.Quotas {
 		u.quotas[id] = q
 	}
+	for id, cyc := range snap.AccountCycles {
+		if cyc == nil {
+			continue
+		}
+		st := &accountCycleState{}
+		if cyc.Current != nil {
+			b := &accountCycleBucket{
+				periodStart:     normalizePeriodTime(cyc.Current.PeriodStart),
+				periodEnd:       normalizePeriodTime(cyc.Current.PeriodEnd),
+				firstRecordedAt: cloneTimePtr(cyc.Current.FirstRecordedAt),
+				lastRecordedAt:  cloneTimePtr(cyc.Current.LastRecordedAt),
+			}
+			b.counters.restore(cyc.Current.UsageSnapshotEntry)
+			st.current = b
+		}
+		if len(cyc.History) > 0 {
+			normalized := make([]BillingCycleSnapshot, 0, len(cyc.History))
+			for _, h := range cyc.History {
+				hc := h.clone()
+				hc.PeriodStart = normalizePeriodTime(hc.PeriodStart)
+				hc.PeriodEnd = normalizePeriodTime(hc.PeriodEnd)
+				normalized = append(normalized, hc)
+			}
+			mergeCycleHistorySlice(&st.history, normalized)
+		}
+		if st.current != nil || len(st.history) > 0 {
+			u.accountCycles[id] = st
+		}
+	}
+	// Seed anchored current cycles for legacy usage.json files that already
+	// have cached quota snapshots but no account_cycles section yet.
+	for id, q := range u.quotas {
+		if st := u.accountCycles[id]; st == nil || st.current == nil {
+			u.syncAccountCycleLocked(id, nil, q)
+		}
+	}
 	now := time.Now()
 	for id, until := range snap.Cooldowns {
 		if until.After(now) {
@@ -413,6 +868,7 @@ func (u *UsageTracker) Save() error {
 		UsageSnapshot: u.Snapshot(),
 		Quotas:        u.quotaSnapshot(),
 		Cooldowns:     u.cooldownSnapshot(time.Now()),
+		AccountCycles: u.accountCyclesSnapshot(),
 	}
 	data, err := json.MarshalIndent(snap, "", "  ")
 	if err != nil {

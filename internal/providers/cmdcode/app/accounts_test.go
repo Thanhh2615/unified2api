@@ -403,3 +403,25 @@ func TestRetryAfterFromRateLimitHandlesUnixMsAndOverflow(t *testing.T) {
 		t.Fatalf("402 RateLimit-Reset: got %q, want 600", up402.RetryAfter)
 	}
 }
+
+func TestAccountMatchesScopePlansRequiresActiveSubscription(t *testing.T) {
+	acct := newAccount("main", "key-plan-scope", true, 0)
+	scope := AccountScope{Mode: "plans", Plans: []string{"individual-pro"}}
+
+	for _, status := range []string{"", "active", "trialing", "past_due"} {
+		lookup := func(string) *QuotaSnapshot {
+			return &QuotaSnapshot{Plan: &QuotaPlan{PlanID: "individual-pro", Status: status}}
+		}
+		if !AccountMatchesScope(acct, scope, lookup) {
+			t.Fatalf("status=%q: expected account to match plan scope", status)
+		}
+	}
+	for _, status := range []string{"canceled", "paused", "unpaid"} {
+		lookup := func(string) *QuotaSnapshot {
+			return &QuotaSnapshot{Plan: &QuotaPlan{PlanID: "individual-pro", Status: status}}
+		}
+		if AccountMatchesScope(acct, scope, lookup) {
+			t.Fatalf("status=%q: inactive subscription must not match plan scope", status)
+		}
+	}
+}

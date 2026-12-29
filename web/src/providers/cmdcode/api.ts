@@ -22,12 +22,13 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function normalizeSettingsPayload(payload: unknown): CmdCodeSettings {
+export function normalizeSettingsPayload(payload: unknown): CmdCodeSettings {
   const src = isRecord(payload) && isRecord(payload["settings"]) ? payload["settings"] : payload;
   if (!isRecord(src)) {
     return {
       base_url: "",
       zdr: "off",
+      moat_credits: "passthrough",
       disable_session_identity: false,
       debug: false,
       new_models_default: "expose",
@@ -37,6 +38,8 @@ function normalizeSettingsPayload(payload: unknown): CmdCodeSettings {
   }
   const zdrRaw = src["zdr"];
   const zdr = zdrRaw === "on" || zdrRaw === "passthrough" ? zdrRaw : "off";
+  const moatRaw = src["moat_credits"];
+  const moatCredits = moatRaw === "on" || moatRaw === "off" ? moatRaw : "passthrough";
   const newModelsRaw = src["new_models_default"];
   const newModelsDefault = newModelsRaw === "hide" ? "hide" : "expose";
   const toStrArray = (v: unknown): string[] =>
@@ -45,6 +48,7 @@ function normalizeSettingsPayload(payload: unknown): CmdCodeSettings {
   return {
     base_url: typeof src["base_url"] === "string" ? src["base_url"] : "",
     zdr,
+    moat_credits: moatCredits,
     disable_session_identity: src["disable_session_identity"] === true,
     debug: src["debug"] === true,
     new_models_default: newModelsDefault,

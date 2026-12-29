@@ -540,7 +540,7 @@ func (c *CCClient) Send(ctx context.Context, req *ChatRequest, scope AccountScop
 	if c.Quota != nil && hasModel && len(candidates) > 0 {
 		quotaAllowed := make([]*Account, 0, len(candidates))
 		for _, acct := range candidates {
-			if ModelAllowedForQuota(modelInfo, c.Quota.Get(acct.IDValue())) {
+			if AccountEligibleForModelRouting(modelInfo, c.Quota.Get(acct.IDValue())) {
 				quotaAllowed = append(quotaAllowed, acct)
 			}
 		}
@@ -945,7 +945,7 @@ func isAccountCreditOrPlanError(err *upstreamAPIError) bool {
 }
 
 const (
-	ccCLIVersion     = "1.100.0"
+	ccCLIVersion     = "1.100.1"
 	ccCLIEnvironment = "production"
 	ccUserAgent      = "cli"
 	ccProjectSlug    = "workspace"

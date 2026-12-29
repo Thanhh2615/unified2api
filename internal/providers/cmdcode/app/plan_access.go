@@ -5,7 +5,7 @@ import (
 	"strings"
 )
 
-// Official command-code@1.100.0 plan rank order.
+// Official command-code@1.100.1 plan rank order.
 var planRankOrder = []string{
 	"individual-go",
 	"individual-go-v1",
@@ -95,17 +95,16 @@ func PlanMatchesScope(planID, scopePlan string) bool {
 	return false
 }
 
-// ModelAllowedForQuota implements official command-code@1.100.0 evaluateModelAccess
+// ModelAllowedForQuota implements official command-code@1.100.1 evaluateModelAccess
 // against an account's cached QuotaSnapshot.
 func ModelAllowedForQuota(m ModelInfo, snap *QuotaSnapshot) bool {
-	if snap != nil && ((snap.PurchasedCredits != nil && *snap.PurchasedCredits > 0) ||
-		(snap.FreeCredits != nil && *snap.FreeCredits > 0)) {
+	if hasSpendableExtraCredits(snap) {
 		return true
 	}
 
 	var planID string
-	if snap != nil && snap.Plan != nil {
-		planID = snap.Plan.PlanID
+	if snap != nil {
+		planID = snap.ActivePlanID()
 	}
 	userKey, knownUserPlan := canonicalPlanKey(planID)
 	if !knownUserPlan {
@@ -131,6 +130,20 @@ func ModelAllowedForQuota(m ModelInfo, snap *QuotaSnapshot) bool {
 	return planAllowedCategories[userKey][category]
 }
 
+func hasSpendableExtraCredits(snap *QuotaSnapshot) bool {
+	return snap != nil && ((snap.PurchasedCredits != nil && *snap.PurchasedCredits > 0) ||
+		(snap.FreeCredits != nil && *snap.FreeCredits > 0))
+}
+
+// AccountEligibleForModelRouting rejects inactive subscriptions that have no
+// spendable extra credits or MOAT membership, then defers to ModelAllowedForQuota.
+func AccountEligibleForModelRouting(m ModelInfo, snap *QuotaSnapshot) bool {
+	if snap != nil && snap.Plan != nil && snap.ActivePlanID() == "" && !hasSpendableExtraCredits(snap) && !snap.HasMoat() {
+		return false
+	}
+	return ModelAllowedForQuota(m, snap)
+}
+
 // AccountAvailableModels returns the non-hidden catalog model IDs allowed for snap.
 func AccountAvailableModels(snap *QuotaSnapshot, catalog []ModelInfo) []string {
 	out := make([]string, 0, len(catalog))
@@ -138,7 +151,7 @@ func AccountAvailableModels(snap *QuotaSnapshot, catalog []ModelInfo) []string {
 		if m.Hidden {
 			continue
 		}
-		if ModelAllowedForQuota(m, snap) {
+		if AccountEligibleForModelRouting(m, snap) {
 			out = append(out, m.ID)
 		}
 	}
@@ -149,10 +162,14 @@ func snapshotHasPlanOrCreditInfo(snap *QuotaSnapshot) bool {
 	if snap == nil {
 		return false
 	}
-	if snap.Plan != nil && strings.TrimSpace(snap.Plan.PlanID) != "" {
+	if snap.ActivePlanID() != "" {
 		return true
 	}
 	return snap.MonthlyCredits != nil || snap.PurchasedCredits != nil || snap.FreeCredits != nil
+}
+
+func snapshotContributesToUnion(snap *QuotaSnapshot) bool {
+	return snap != nil && (snap.ActivePlanID() != "" || hasSpendableExtraCredits(snap) || snap.HasMoat())
 }
 
 // PoolIntersectModels returns the set of non-hidden model IDs allowed by every
@@ -189,16 +206,25 @@ func PoolIntersectModels(snaps []*QuotaSnapshot, catalog []ModelInfo) map[string
 }
 
 // PoolUnionModels returns the set of non-hidden model IDs allowed by at least
-// one account snapshot carrying plan or credit info. It returns nil when no
-// account has quota info yet so callers do not hide all models before refresh.
+// one account snapshot carrying an active plan, spendable extra credits, or
+// MOAT membership. It returns nil only when no account has plan/credit info
+// yet; if accounts have synced quota info and none are eligible, it returns
+// an empty non-nil map (fail-closed).
 func PoolUnionModels(snaps []*QuotaSnapshot, catalog []ModelInfo) map[string]bool {
 	active := make([]*QuotaSnapshot, 0, len(snaps))
+	hasSyncedInfo := false
 	for _, s := range snaps {
 		if snapshotHasPlanOrCreditInfo(s) {
+			hasSyncedInfo = true
+		}
+		if snapshotContributesToUnion(s) {
 			active = append(active, s)
 		}
 	}
 	if len(active) == 0 {
+		if hasSyncedInfo {
+			return map[string]bool{}
+		}
 		return nil
 	}
 

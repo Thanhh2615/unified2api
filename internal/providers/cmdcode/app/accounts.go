@@ -506,11 +506,15 @@ func AccountMatchesScope(acct *Account, scope AccountScope, quotaLookup func(acc
 			return false
 		}
 		snap := quotaLookup(acct.IDValue())
-		if snap == nil || snap.Plan == nil || strings.TrimSpace(snap.Plan.PlanID) == "" {
+		if snap == nil {
+			return false
+		}
+		planID := snap.ActivePlanID()
+		if planID == "" {
 			return false
 		}
 		for _, wantPlan := range scope.Plans {
-			if PlanMatchesScope(snap.Plan.PlanID, wantPlan) {
+			if PlanMatchesScope(planID, wantPlan) {
 				return true
 			}
 		}

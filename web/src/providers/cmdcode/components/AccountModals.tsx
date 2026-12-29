@@ -1,14 +1,20 @@
 import { useEffect, useId, useState, type FormEvent } from "react";
 import { Check, Copy, KeyRound } from "lucide-react";
 import { cmdcodeApi } from "../api";
-import { buildAddAccountPayload, buildUpdateAccountPayload } from "../helpers";
-import type { CmdCodeAccount, CmdCodeAccountZDR, CmdCodeRevealResult } from "../types";
+import { accountMoatMembership, buildAddAccountPayload, buildUpdateAccountPayload } from "../helpers";
+import type {
+  CmdCodeAccount,
+  CmdCodeAccountZDR,
+  CmdCodeMoatCredits,
+  CmdCodeRevealResult,
+} from "../types";
 import { useI18n } from "../../../i18n";
 import { copyText } from "../../../lib/format";
 import { Modal } from "../../../components/Modal";
 import { useToast } from "../../../components/Toast";
 
 const ZDR_OPTIONS: readonly CmdCodeAccountZDR[] = ["inherit", "on", "off"];
+const MOAT_OPTIONS: readonly CmdCodeMoatCredits[] = ["inherit", "on", "off"];
 
 function ZdrSelector({
   value,
@@ -224,8 +230,16 @@ export function EditAccountModal({
   const [apiKey, setApiKey] = useState("");
   const [pauseBelow, setPauseBelow] = useState("0");
   const [zdr, setZdr] = useState<CmdCodeAccountZDR>("inherit");
+  const [moatCredits, setMoatCredits] = useState<CmdCodeMoatCredits>("inherit");
   const [error, setError] = useState("");
   const [saving, setSaving] = useState(false);
+
+  const showMoat = Boolean(
+    account &&
+      (accountMoatMembership(account) === "with-plan" ||
+        account.moat_credits === "on" ||
+        account.moat_credits === "off"),
+  );
 
   useEffect(() => {
     if (account) {
@@ -233,6 +247,7 @@ export function EditAccountModal({
       setApiKey("");
       setPauseBelow(String(account.pause_below_credits ?? 0));
       setZdr(account.zdr ?? "inherit");
+      setMoatCredits(account.moat_credits ?? "inherit");
       setError("");
     }
   }, [account]);
@@ -245,6 +260,7 @@ export function EditAccountModal({
       apiKey,
       pauseBelowCredits: pauseBelow,
       zdr,
+      moatCredits: showMoat ? moatCredits : undefined,
     });
     if (!built.ok) {
       setError(t("cc.accounts.modal.pauseFloorInvalid"));
@@ -345,6 +361,41 @@ export function EditAccountModal({
           <ZdrSelector value={zdr} onChange={setZdr} />
           <p className="text-[11px] text-[var(--text-3)]">{t("cc.accounts.modal.zdrHint")}</p>
         </div>
+
+        {showMoat && (
+          <div className="space-y-1">
+            <span className="block text-xs font-medium text-[var(--text-2)]">
+              {t("cc.accounts.modal.moat")}
+            </span>
+            <div className="seg-track grid w-full grid-cols-3 gap-1 p-1">
+              {MOAT_OPTIONS.map((opt) => {
+                const active = moatCredits === opt;
+                const label =
+                  opt === "inherit"
+                    ? t("cc.accounts.moat.inherit")
+                    : opt === "on"
+                      ? t("cc.accounts.moat.on")
+                      : t("cc.accounts.moat.off");
+                return (
+                  <button
+                    key={opt}
+                    type="button"
+                    aria-pressed={active}
+                    onClick={() => setMoatCredits(opt)}
+                    className={`seg-tab px-2 py-1 text-xs transition-colors ${
+                      active ? "seg-tab-active font-semibold" : "font-medium"
+                    }`}
+                  >
+                    {label}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="text-[11px] text-[var(--text-3)]">
+              {t("cc.accounts.modal.moatHint")}
+            </p>
+          </div>
+        )}
 
         {error && (
           <div role="alert" className="rounded-[var(--r-md)] bg-[var(--bad-bg)] px-3 py-1.5 text-xs text-[var(--bad)]">

@@ -17,9 +17,14 @@ import {
 import { cmdcodeApi } from "../api";
 import {
   accountStatusTone,
+  CMDCODE_OPEN_DETAIL_STORAGE_KEY,
+  CMDCODE_SELECTED_ACCOUNT_STORAGE_KEY,
+  formatCmdCodeDateTimeWithYear,
+  formatCmdCodePeriodRange,
   formatCmdCodePlan,
   formatUSD,
   quotaProgressTone,
+  resolveCurrentCycle,
 } from "../helpers";
 import type { CmdCodeAccount, CmdCodeOverview } from "../types";
 import { useI18n } from "../../../i18n";
@@ -59,6 +64,7 @@ export function CmdCodeOverviewPage() {
   const [livePoll, setLivePoll] = useState(true);
   const [lastRefreshed, setLastRefreshed] = useState("");
   const [copiedPath, setCopiedPath] = useState("");
+  const [cycleSource, setCycleSource] = useState<"local" | "upstream">("local");
 
   const load = useCallback(
     async (signal?: AbortSignal, silent = false) => {
@@ -223,6 +229,25 @@ export function CmdCodeOverviewPage() {
     ],
     [locale, t],
   );
+
+  const periodLabels = {
+    from: (shortDate: string) => t("cc.accounts.cycle.periodFrom", shortDate),
+    until: (shortDate: string) => t("cc.accounts.cycle.periodUntil", shortDate),
+    historyFallback: t("cc.accounts.cycle.historyFallback"),
+    unavailable: t("cc.accounts.cycle.periodUnavailable"),
+    unsynced: t("cc.accounts.cycle.periodUnsynced"),
+  };
+  const openAccountDetail = (accountId: string) => {
+    try {
+      window.localStorage.setItem(CMDCODE_SELECTED_ACCOUNT_STORAGE_KEY, accountId);
+      window.localStorage.setItem(CMDCODE_OPEN_DETAIL_STORAGE_KEY, "1");
+    } catch {
+      // Ignore storage quota / private-browsing failures.
+    }
+    if (window.location.hash !== "#cmdcode/accounts") {
+      window.location.hash = "#cmdcode/accounts";
+    }
+  };
 
   return (
     <div className="flex-1 min-h-0 flex flex-col gap-2.5">
@@ -468,21 +493,180 @@ export function CmdCodeOverviewPage() {
           </div>
         </section>
 
-        <section className="panel-surface flex flex-col min-h-0 overflow-hidden">
-          <div className="shrink-0 flex items-center justify-between gap-2 border-b border-[var(--border-1)] px-3 py-2">
-            <h2 className="text-sm font-semibold text-[var(--text-1)]">{t("cc.overview.accountsTitle")}</h2>
-            <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
-              {t("cc.accounts.countBadge", formatNumber(accounts.length, locale))}
-            </span>
-          </div>
-          <DataTable
-            rows={accounts}
-            columns={accountColumns}
-            rowKey={(a) => a.id}
-            fillHeight
-            emptyText={loading ? t("common.loading") : t("cc.accounts.emptyTitle")}
-          />
-        </section>
+        <div className="flex flex-col gap-2.5 min-h-0">
+          {accounts.length > 0 && (
+            <section className="panel-surface flex flex-col min-h-0 max-h-[42%] overflow-hidden">
+              <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 border-b border-[var(--border-1)] px-3 py-2">
+                <h2 className="text-sm font-semibold text-[var(--text-1)]">
+                  {t("cc.overview.cycle.title")}
+                </h2>
+                <div className="seg-track inline-flex shrink-0 gap-0.5 p-0.5" role="group">
+                  {(["local", "upstream"] as const).map((source) => {
+                    const active = cycleSource === source;
+                    return (
+                      <button
+                        key={source}
+                        type="button"
+                        aria-pressed={active}
+                        onClick={() => setCycleSource(source)}
+                        className={`seg-tab px-2 py-0.5 text-[11px] transition-colors ${
+                          active ? "seg-tab-active font-semibold" : "font-medium"
+                        }`}
+                      >
+                        {source === "local"
+                          ? t("cc.overview.cycle.sourceLocal")
+                          : t("cc.overview.cycle.sourceUpstream")}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 overflow-auto">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead className="sticky top-0 z-10 bg-[var(--surface-2)]">
+                    <tr className="border-b border-[var(--border-1)] text-[11px] font-medium text-[var(--text-3)]">
+                      <th className="px-2.5 py-1.5">{t("cc.overview.cycle.account")}</th>
+                      <th className="px-2.5 py-1.5">{t("cc.overview.cycle.period")}</th>
+                      <th className="px-2.5 py-1.5 text-right">{t("cc.accounts.usage.requests")}</th>
+                      <th className="px-2.5 py-1.5 text-right">{t("cc.accounts.usage.ioTokens")}</th>
+                      <th className="px-2.5 py-1.5 text-right">
+                        {cycleSource === "upstream"
+                          ? t("cc.accounts.cycle.credits")
+                          : t("cc.accounts.usage.cacheTokens")}
+                      </th>
+                      <th className="px-2.5 py-1.5 text-right">{t("cc.accounts.cycle.tokens")}</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-1)]">
+                    {accounts.map((account) => {
+                      const current = resolveCurrentCycle(account);
+                      const period = formatCmdCodePeriodRange(
+                        current.period_start,
+                        current.period_end,
+                        Boolean(account.quota),
+                        "",
+                        periodLabels,
+                        locale,
+                        (iso) => formatCmdCodeDateTimeWithYear(iso, locale),
+                      );
+                      const accountCell = (
+                        <td className="px-2.5 py-1.5">
+                          <button
+                            type="button"
+                            title={account.name}
+                            onClick={() => openAccountDetail(account.id)}
+                            className="max-w-[180px] truncate text-left font-medium text-[var(--text-1)] underline-offset-2 hover:text-[var(--accent-text)] hover:underline"
+                          >
+                            {account.name}
+                          </button>
+                        </td>
+                      );
+                      const periodCell = (
+                        <td className="whitespace-nowrap px-2.5 py-1.5" title={period.title || undefined}>
+                          <span className="text-[var(--text-3)]">{period.label}</span>
+                        </td>
+                      );
+                      if (cycleSource === "upstream") {
+                        const upstream = account.quota?.usage ?? null;
+                        if (!upstream) {
+                          return (
+                            <tr key={account.id}>
+                              {accountCell}
+                              {periodCell}
+                              <td className="px-2.5 py-1.5 text-right text-[var(--text-3)]">—</td>
+                              <td className="px-2.5 py-1.5 text-right text-[var(--text-3)]">—</td>
+                              <td className="px-2.5 py-1.5 text-right text-[var(--text-3)]">—</td>
+                              <td className="px-2.5 py-1.5 text-right text-[var(--text-3)]">—</td>
+                            </tr>
+                          );
+                        }
+                        const inputTokens = Number(upstream.total_tokens_in ?? 0) || 0;
+                        const outputTokens = Number(upstream.total_tokens_out ?? 0) || 0;
+                        const totalTokens = inputTokens + outputTokens;
+                        const requestTitle = t(
+                          "cc.accounts.cycle.upstreamReqDetail",
+                          formatNumber(Number(upstream.completed_count ?? 0) || 0, locale),
+                          formatNumber(Number(upstream.failed_count ?? 0) || 0, locale),
+                        );
+                        return (
+                          <tr key={account.id}>
+                            {accountCell}
+                            {periodCell}
+                            <td
+                              className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-1)]"
+                              title={requestTitle}
+                            >
+                              {formatNumber(Number(upstream.total_count ?? 0) || 0, locale)}
+                            </td>
+                            <td
+                              className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-1)]"
+                              title={`${formatNumber(inputTokens, locale)} / ${formatNumber(outputTokens, locale)}`}
+                            >
+                              {formatCompact(inputTokens, locale)} / {formatCompact(outputTokens, locale)}
+                            </td>
+                            <td className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-1)]">
+                              {formatUSD(upstream.total_credits, locale)}
+                            </td>
+                            <td
+                              className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-1)]"
+                              title={formatNumber(totalTokens, locale)}
+                            >
+                              {formatCompact(totalTokens, locale)}
+                            </td>
+                          </tr>
+                        );
+                      }
+                      const totalTokens = current.prompt_tokens + current.completion_tokens;
+                      return (
+                        <tr key={account.id}>
+                          {accountCell}
+                          {periodCell}
+                          <td className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-1)]">
+                            {formatNumber(current.requests, locale)}
+                          </td>
+                          <td
+                            className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-1)]"
+                            title={`${formatNumber(current.prompt_tokens, locale)} / ${formatNumber(current.completion_tokens, locale)}`}
+                          >
+                            {formatCompact(current.prompt_tokens, locale)} / {formatCompact(current.completion_tokens, locale)}
+                          </td>
+                          <td
+                            className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-1)]"
+                            title={`${formatNumber(current.cache_read_tokens, locale)} / ${formatNumber(current.cache_write_tokens, locale)}`}
+                          >
+                            {formatCompact(current.cache_read_tokens, locale)} / {formatCompact(current.cache_write_tokens, locale)}
+                          </td>
+                          <td
+                            className="whitespace-nowrap px-2.5 py-1.5 text-right font-mono tabular-nums text-[var(--text-1)]"
+                            title={formatNumber(totalTokens, locale)}
+                          >
+                            {formatCompact(totalTokens, locale)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </section>
+          )}
+
+          <section className="panel-surface flex flex-1 flex-col min-h-0 overflow-hidden">
+            <div className="shrink-0 flex items-center justify-between gap-2 border-b border-[var(--border-1)] px-3 py-2">
+              <h2 className="text-sm font-semibold text-[var(--text-1)]">{t("cc.overview.accountsTitle")}</h2>
+              <span className="font-mono text-[11px] text-[var(--text-3)] tabular-nums">
+                {t("cc.accounts.countBadge", formatNumber(accounts.length, locale))}
+              </span>
+            </div>
+            <DataTable
+              rows={accounts}
+              columns={accountColumns}
+              rowKey={(a) => a.id}
+              fillHeight
+              emptyText={loading ? t("common.loading") : t("cc.accounts.emptyTitle")}
+            />
+          </section>
+        </div>
       </div>
     </div>
   );

@@ -1,5 +1,7 @@
 export type CmdCodeGlobalZDR = "off" | "on" | "passthrough";
+export type CmdCodeGlobalMoat = "off" | "on" | "passthrough";
 export type CmdCodeAccountZDR = "inherit" | "on" | "off";
+export type CmdCodeMoatCredits = "inherit" | "on" | "off";
 export type CmdCodeAccountStatus = "ok" | "rate_limited" | "paused" | "auth_error" | "disabled";
 export type CmdCodeNewModelsDefault = "expose" | "hide";
 
@@ -46,6 +48,53 @@ export interface CmdCodeOverview {
   quotas: CmdCodeOverviewQuotas;
 }
 
+export interface CmdCodeQuotaMoatDiscount {
+  model_id: string;
+  percent_off: number;
+}
+
+export interface CmdCodeQuotaMoat {
+  interval?: string;
+  current_period_end?: string | null;
+  cancel_at_period_end?: boolean;
+  savings_total_usd?: number;
+  discounts?: CmdCodeQuotaMoatDiscount[];
+}
+
+export interface CmdCodeUpstreamQuotaUsage {
+  total_count?: number;
+  total_cost?: number;
+  average_cost?: number | null;
+  success_rate?: number;
+  completed_count?: number;
+  failed_count?: number;
+  total_tokens_in?: number;
+  total_tokens_out?: number;
+  total_credits?: number;
+  period_basis?: string;
+}
+
+export interface CmdCodeUsageCounters {
+  requests?: number;
+  prompt_tokens?: number;
+  completion_tokens?: number;
+  cache_read_tokens?: number;
+  cache_write_tokens?: number;
+}
+
+export interface CmdCodeBillingCycleSnapshot extends CmdCodeUsageCounters {
+  period_start?: string | null;
+  period_end?: string | null;
+  first_recorded_at?: string | null;
+  last_recorded_at?: string | null;
+  upstream?: CmdCodeUpstreamQuotaUsage | null;
+}
+
+export interface CmdCodeAccountCycles {
+  current?: CmdCodeBillingCycleSnapshot | null;
+  history?: CmdCodeBillingCycleSnapshot[];
+}
+
 export interface CmdCodeQuotaSnapshot {
   org_id?: string;
   org_name?: string;
@@ -72,6 +121,8 @@ export interface CmdCodeQuotaSnapshot {
   weekly_limit?: number | null;
   weekly_resets_at?: string | null;
   usage_total_credits?: number | null;
+  usage?: CmdCodeUpstreamQuotaUsage | null;
+  moat?: CmdCodeQuotaMoat | null;
   exceeded?: string;
   low_balance?: boolean;
   last_checked?: string | null;
@@ -109,6 +160,7 @@ export interface CmdCodeAccount {
   paused: boolean;
   pause_below_credits: number;
   zdr: CmdCodeAccountZDR;
+  moat_credits?: CmdCodeMoatCredits;
   status: CmdCodeAccountStatus;
   errors: number;
   auth_failures: number;
@@ -122,6 +174,7 @@ export interface CmdCodeAccount {
   cache_read_tokens: number;
   cache_write_tokens: number;
   quota: CmdCodeQuotaSnapshot | null;
+  billing_cycles?: CmdCodeAccountCycles | null;
   boosted: CmdCodeBoostedSummary | null;
   available_models: string[];
   available_model_count: number;
@@ -140,6 +193,7 @@ export interface CmdCodeUpdateAccountPayload {
   enabled?: boolean;
   pause_below_credits?: number;
   zdr?: CmdCodeAccountZDR;
+  moat_credits?: CmdCodeMoatCredits;
 }
 
 export interface CmdCodeTestResult {
@@ -197,6 +251,7 @@ export interface CmdCodeModelsPutResponse {
 export interface CmdCodeSettings {
   base_url: string;
   zdr: CmdCodeGlobalZDR;
+  moat_credits: CmdCodeGlobalMoat;
   disable_session_identity: boolean;
   debug: boolean;
   new_models_default: CmdCodeNewModelsDefault;
@@ -207,7 +262,7 @@ export interface CmdCodeSettings {
 export type CmdCodeSettingsPatch = Partial<
   Pick<
     CmdCodeSettings,
-    "base_url" | "zdr" | "disable_session_identity" | "debug" | "new_models_default"
+    "base_url" | "zdr" | "moat_credits" | "disable_session_identity" | "debug" | "new_models_default"
   >
 >;
 

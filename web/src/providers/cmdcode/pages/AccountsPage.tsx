@@ -12,7 +12,10 @@ import {
 } from "../components/AccountModals";
 import { OAuthModal } from "../components/OAuthModal";
 import {
+  accountHasMoat,
   accountStatusTone,
+  CMDCODE_OPEN_DETAIL_STORAGE_KEY,
+  CMDCODE_SELECTED_ACCOUNT_STORAGE_KEY,
   classifyAccountHealth,
   coerceNonNegativeNumber,
   filterAccounts,
@@ -32,7 +35,6 @@ import { SegmentedMeter, type SegmentedTone } from "../../../components/Segmente
 import { useToast } from "../../../components/Toast";
 
 const FILTER_OPTIONS: readonly CmdCodeAccountFilter[] = ["all", "ok", "issue", "disabled"];
-const SELECTED_ACCOUNT_STORAGE_KEY = "u2a.cc.selectedAccountId";
 
 function toSegmentedTone(tone: ReturnType<typeof quotaProgressTone>): SegmentedTone {
   return tone === "accent" ? "primary" : tone;
@@ -40,9 +42,22 @@ function toSegmentedTone(tone: ReturnType<typeof quotaProgressTone>): SegmentedT
 
 function readStoredSelectedId(): string {
   try {
-    return window.localStorage.getItem(SELECTED_ACCOUNT_STORAGE_KEY) ?? "";
+    return window.localStorage.getItem(CMDCODE_SELECTED_ACCOUNT_STORAGE_KEY) ?? "";
   } catch {
     return "";
+  }
+}
+
+function consumeOpenDetailMobileFlag(): boolean {
+  try {
+    const val = window.localStorage.getItem(CMDCODE_OPEN_DETAIL_STORAGE_KEY);
+    if (val === "1") {
+      window.localStorage.removeItem(CMDCODE_OPEN_DETAIL_STORAGE_KEY);
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
   }
 }
 
@@ -57,7 +72,7 @@ export function CmdCodeAccountsPage() {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<CmdCodeAccountFilter>("all");
   const [selectedId, setSelectedId] = useState<string>(readStoredSelectedId);
-  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState<boolean>(consumeOpenDetailMobileFlag);
 
   const [refreshingAll, setRefreshingAll] = useState(false);
   const [refreshingQuotaId, setRefreshingQuotaId] = useState("");
@@ -175,7 +190,7 @@ export function CmdCodeAccountsPage() {
   useEffect(() => {
     if (!selectedId) return;
     try {
-      window.localStorage.setItem(SELECTED_ACCOUNT_STORAGE_KEY, selectedId);
+      window.localStorage.setItem(CMDCODE_SELECTED_ACCOUNT_STORAGE_KEY, selectedId);
     } catch {
       // Ignore storage quota / private-browsing failures.
     }
@@ -506,8 +521,15 @@ export function CmdCodeAccountsPage() {
                   } ${!acc.enabled ? "opacity-70" : ""}`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="text-xs font-semibold text-[var(--text-1)] truncate">
-                      {acc.name}
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <span className="text-xs font-semibold text-[var(--text-1)] truncate">
+                        {acc.name}
+                      </span>
+                      {accountHasMoat(acc) && (
+                        <Badge tone="accent" className="!px-1 !py-0 !text-[10px]">
+                          {t("cc.accounts.moatBadge")}
+                        </Badge>
+                      )}
                     </span>
                     <Badge tone={accountStatusTone(acc.status)}>
                       {t(`cc.accounts.status.${acc.status}`)}

@@ -59,10 +59,11 @@ type adminOverview struct {
 type AdminAccount struct {
 	AccountView
 	UsageSnapshotEntry
-	Quota               *AdminQuotaView `json:"quota"`
-	Boosted             *BoostedView    `json:"boosted"`
-	AvailableModels     []string        `json:"available_models"`
-	AvailableModelCount int             `json:"available_model_count"`
+	BillingCycles       *AccountCyclesSnapshot `json:"billing_cycles,omitempty"`
+	Quota               *AdminQuotaView        `json:"quota"`
+	Boosted             *BoostedView           `json:"boosted"`
+	AvailableModels     []string               `json:"available_models"`
+	AvailableModelCount int                    `json:"available_model_count"`
 }
 
 type adminModel struct {
@@ -187,6 +188,7 @@ func (rt *Runtime) buildAdminAccount(v AccountView, catalog []ModelInfo) AdminAc
 	return AdminAccount{
 		AccountView:         v,
 		UsageSnapshotEntry:  rt.usage.AccountUsage(v.ID),
+		BillingCycles:       rt.usage.AccountCycles(v.ID),
 		Quota:               rawSnap.ToAdminView(),
 		Boosted:             BoostedFor(rawSnap),
 		AvailableModels:     avail,

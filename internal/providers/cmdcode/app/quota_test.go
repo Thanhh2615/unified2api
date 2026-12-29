@@ -196,3 +196,109 @@ func TestFetchQuotaSnapshotShortCircuitsOnUpgradeRequired(t *testing.T) {
 		t.Fatalf("426 upgrade_required must not be reported as API key rejected: %v", err)
 	}
 }
+
+func TestQuotaSnapshotActivePlanIDAndMoatMembership(t *testing.T) {
+	cases := []struct {
+		name           string
+		snap           *QuotaSnapshot
+		wantPlanID     string
+		wantMembership string
+	}{
+		{"nil snapshot", nil, "", "none"},
+		{"no moat no plan", &QuotaSnapshot{}, "", "none"},
+		{"active plan without moat", &QuotaSnapshot{Plan: &QuotaPlan{PlanID: "individual-pro", Status: "active"}}, "individual-pro", "none"},
+		{"empty status fallback plan", &QuotaSnapshot{Plan: &QuotaPlan{PlanID: "individual-go"}}, "individual-go", "none"},
+		{"trialing plan with moat", &QuotaSnapshot{Plan: &QuotaPlan{PlanID: "individual-pro", Status: "trialing"}, Moat: &QuotaMoat{Interval: "month"}}, "individual-pro", "with-plan"},
+		{"past_due plan with moat", &QuotaSnapshot{Plan: &QuotaPlan{PlanID: "individual-goat", Status: "past_due"}, Moat: &QuotaMoat{Interval: "year"}}, "individual-goat", "with-plan"},
+		{"moat only no plan", &QuotaSnapshot{Moat: &QuotaMoat{Interval: "month"}}, "", "moat-only"},
+		{"moat with canceled plan", &QuotaSnapshot{Plan: &QuotaPlan{PlanID: "individual-pro", Status: "canceled"}, Moat: &QuotaMoat{Interval: "month"}}, "", "moat-only"},
+		{"paused plan without moat", &QuotaSnapshot{Plan: &QuotaPlan{PlanID: "individual-go", Status: "paused"}}, "", "none"},
+		{"unpaid plan without moat", &QuotaSnapshot{Plan: &QuotaPlan{PlanID: "individual-pro", Status: "unpaid"}}, "", "none"},
+	}
+	for _, tc := range cases {
+		if got := tc.snap.ActivePlanID(); got != tc.wantPlanID {
+			t.Fatalf("%s: ActivePlanID() = %q, want %q", tc.name, got, tc.wantPlanID)
+		}
+		if got := tc.snap.MoatMembership(); got != tc.wantMembership {
+			t.Fatalf("%s: MoatMembership() = %q, want %q", tc.name, got, tc.wantMembership)
+		}
+	}
+}
+
+func TestQuotaAdminViewDeepCopiesUsageAndMoat(t *testing.T) {
+	avg := 0.25
+	periodEnd := time.Date(2027, 1, 1, 0, 0, 0, 0, time.UTC)
+	snap := &QuotaSnapshot{
+		MonthlyCredits: floatPtr(12),
+		Usage: &QuotaUsage{
+			TotalCount:     10,
+			AverageCost:    &avg,
+			TotalTokensIn:  100,
+			TotalTokensOut: 200,
+			TotalCredits:   3.5,
+		},
+		Moat: &QuotaMoat{
+			Interval:         "month",
+			CurrentPeriodEnd: &periodEnd,
+			SavingsTotalUsd:  4.5,
+			Discounts: []QuotaMoatDiscount{
+				{ModelID: "claude-sonnet-4-6", PercentOff: 20},
+			},
+		},
+	}
+
+	view := snap.ToAdminView()
+	if view == nil || view.Usage == nil || view.Moat == nil {
+		t.Fatalf("ToAdminView() = %+v, want usage and moat projections", view)
+	}
+
+	view.Usage.TotalCount = 999
+	view.Usage.TotalTokensIn = 999
+	view.Usage.TotalCredits = 999
+	*view.Usage.AverageCost = 999
+	view.Moat.SavingsTotalUsd = 999
+	view.Moat.Interval = "year"
+	*view.Moat.CurrentPeriodEnd = periodEnd.Add(48 * time.Hour)
+	view.Moat.Discounts[0].ModelID = "mutated"
+	view.Moat.Discounts[0].PercentOff = 99
+	view.Moat.Discounts = append(view.Moat.Discounts, QuotaMoatDiscount{ModelID: "extra", PercentOff: 50})
+
+	if snap.Usage.TotalCount != 10 || snap.Usage.TotalTokensIn != 100 || snap.Usage.TotalCredits != 3.5 {
+		t.Fatalf("stored usage mutated through admin view: %+v", snap.Usage)
+	}
+	if snap.Usage.AverageCost == nil || *snap.Usage.AverageCost != 0.25 {
+		t.Fatalf("stored usage.AverageCost mutated: %v", snap.Usage.AverageCost)
+	}
+	if snap.Moat.SavingsTotalUsd != 4.5 || snap.Moat.Interval != "month" {
+		t.Fatalf("stored moat mutated: %+v", snap.Moat)
+	}
+	if snap.Moat.CurrentPeriodEnd == nil || !snap.Moat.CurrentPeriodEnd.Equal(periodEnd) {
+		t.Fatalf("stored moat.CurrentPeriodEnd mutated: %v", snap.Moat.CurrentPeriodEnd)
+	}
+	if len(snap.Moat.Discounts) != 1 || snap.Moat.Discounts[0].ModelID != "claude-sonnet-4-6" || snap.Moat.Discounts[0].PercentOff != 20 {
+		t.Fatalf("stored moat.Discounts mutated: %+v", snap.Moat.Discounts)
+	}
+}
+
+func TestAllowancesCatalog20261228(t *testing.T) {
+	initAllowances()
+	if allowanceSourceDate != "2026-12-28" {
+		t.Fatalf("allowance source date = %q, want 2026-12-28", allowanceSourceDate)
+	}
+
+	savant, ok := allowanceFor("subq-savant-1.5")
+	if !ok {
+		t.Fatal("subq-savant-1.5 missing from 2026-12-28 allowances catalog")
+	}
+	if savant.Go != 6 || savant.Goat != 30 || savant.Pro != 40 {
+		t.Fatalf("subq-savant-1.5 allowances = go:%v goat:%v pro:%v, want go:6 goat:30 pro:40", savant.Go, savant.Goat, savant.Pro)
+	}
+
+	opus, ok := allowanceFor("claude-opus-5-6")
+	if !ok {
+		t.Fatal("claude-opus-5-6 missing from 2026-12-28 allowances catalog")
+	}
+	if opus.Name != "Claude Opus 5.6" || opus.Category != "premium" {
+		t.Fatalf("claude-opus-5-6 entry = %+v, want Claude Opus 5.6 premium", opus)
+	}
+}

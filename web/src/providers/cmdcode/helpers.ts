@@ -6,6 +6,7 @@ import type {
   CmdCodeAddAccountPayload,
   CmdCodeLogEntry,
   CmdCodeModelItem,
+  CmdCodeMoatCredits,
   CmdCodeQuotaSnapshot,
   CmdCodeSettings,
   CmdCodeUpdateAccountPayload,
@@ -14,6 +15,9 @@ import type {
 export type CmdCodeHealthBucket = "ok" | "issue" | "disabled";
 export type CmdCodeAccountFilter = "all" | CmdCodeHealthBucket;
 export type CmdCodeQuotaTone = "ok" | "accent" | "warn" | "bad";
+
+export const CMDCODE_SELECTED_ACCOUNT_STORAGE_KEY = "u2a.cc.selectedAccountId";
+export const CMDCODE_OPEN_DETAIL_STORAGE_KEY = "u2a.cc.openDetailMobile";
 
 export const CMDCODE_CAPABILITY_KEYS: Record<string, string> = {
   openai_chat: "cc.card.cap.openai_chat",
@@ -136,6 +140,114 @@ export function quotaProgressTone(pct: number | undefined | null): CmdCodeQuotaT
     return "warn";
   }
   return "bad";
+}
+
+export type CmdCodeMoatMembership = "none" | "with-plan" | "moat-only";
+
+export function accountHasMoat(account: CmdCodeAccount | null | undefined): boolean {
+  const quota = account?.quota;
+  if (!quota) return false;
+  if (quota.moat) return true;
+  return typeof quota.plan === "string" && /moat/i.test(quota.plan);
+}
+
+export function accountHasActivePlan(account: CmdCodeAccount | null | undefined): boolean {
+  const plan = account?.quota?.plan;
+  if (typeof plan !== "string" || !plan.trim()) return false;
+  const status = (account?.quota?.plan_status ?? "").trim().toLowerCase();
+  return !status || status === "active" || status === "trialing" || status === "past_due";
+}
+
+export function accountMoatMembership(account: CmdCodeAccount | null | undefined): CmdCodeMoatMembership {
+  if (!accountHasMoat(account)) return "none";
+  return accountHasActivePlan(account) ? "with-plan" : "moat-only";
+}
+
+export function hasUpstreamUsageError(quota: CmdCodeQuotaSnapshot | null | undefined): boolean {
+  if (!quota) return false;
+  if (quota.last_error) return true;
+  if (Array.isArray(quota.failures)) {
+    return quota.failures.some((f) => typeof f === "string" && f.includes("usage/summary"));
+  }
+  return false;
+}
+
+export interface CmdCodeCurrentCycle {
+  period_start: string;
+  period_end: string;
+  first_recorded_at: string;
+  last_recorded_at: string;
+  requests: number;
+  prompt_tokens: number;
+  completion_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+}
+
+export function resolveCurrentCycle(account: CmdCodeAccount | null | undefined): CmdCodeCurrentCycle {
+  const cur = account?.billing_cycles?.current ?? null;
+  return {
+    period_start: cur?.period_start || account?.quota?.billing_period_start || "",
+    period_end: cur?.period_end || account?.quota?.billing_period_end || "",
+    first_recorded_at: cur?.first_recorded_at || "",
+    last_recorded_at: cur?.last_recorded_at || "",
+    requests: Number(cur?.requests ?? 0) || 0,
+    prompt_tokens: Number(cur?.prompt_tokens ?? 0) || 0,
+    completion_tokens: Number(cur?.completion_tokens ?? 0) || 0,
+    cache_read_tokens: Number(cur?.cache_read_tokens ?? 0) || 0,
+    cache_write_tokens: Number(cur?.cache_write_tokens ?? 0) || 0,
+  };
+}
+
+export function formatCmdCodeShortDate(iso: string | null | undefined, locale = "en-US"): string {
+  if (!iso || isZeroGoTime(iso)) return "";
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "";
+  return d.toLocaleDateString(locale, { year: "numeric", month: "2-digit", day: "2-digit" });
+}
+
+export interface CmdCodePeriodRangeLabels {
+  from: (shortDate: string) => string;
+  until: (shortDate: string) => string;
+  historyFallback: string;
+  unavailable: string;
+  unsynced: string;
+}
+
+export function formatCmdCodePeriodRange(
+  startIso: string | null | undefined,
+  endIso: string | null | undefined,
+  hasQuota: boolean,
+  fallbackIso: string | null | undefined,
+  labels: CmdCodePeriodRangeLabels,
+  locale = "en-US",
+  formatTitle: (iso: string) => string = (iso) => iso,
+): { label: string; title: string; anchored: boolean } {
+  const start = formatCmdCodeShortDate(startIso, locale);
+  const end = formatCmdCodeShortDate(endIso, locale);
+  const titleParts: string[] = [];
+  if (startIso && start) titleParts.push(formatTitle(startIso));
+  if (endIso && end) titleParts.push(formatTitle(endIso));
+  if (start && end) {
+    return { label: `${start} – ${end}`, title: titleParts.join(" – "), anchored: true };
+  }
+  if (start) {
+    return { label: labels.from(start), title: titleParts[0] ?? "", anchored: true };
+  }
+  if (end) {
+    return { label: labels.until(end), title: titleParts[titleParts.length - 1] ?? "", anchored: true };
+  }
+  if (fallbackIso) {
+    const fallback = formatCmdCodeShortDate(fallbackIso, locale);
+    if (fallback) {
+      return {
+        label: `${labels.historyFallback} · ${fallback}`,
+        title: formatTitle(fallbackIso),
+        anchored: false,
+      };
+    }
+  }
+  return { label: hasQuota ? labels.unavailable : labels.unsynced, title: "", anchored: false };
 }
 
 export function computeMonthlyWindowUsage(quota: CmdCodeQuotaSnapshot | null | undefined): {
@@ -390,6 +502,7 @@ export function buildUpdateAccountPayload(
     apiKey: string;
     pauseBelowCredits: string | number;
     zdr: CmdCodeAccountZDR;
+    moatCredits?: CmdCodeMoatCredits;
   },
 ): { ok: true; payload: CmdCodeUpdateAccountPayload } | { ok: false; error: "invalid_pause" } {
   const pause = coerceNonNegativeNumber(draft.pauseBelowCredits);
@@ -410,6 +523,12 @@ export function buildUpdateAccountPayload(
   }
   if (draft.zdr !== account.zdr) {
     payload.zdr = draft.zdr;
+  }
+  if (
+    draft.moatCredits !== undefined &&
+    draft.moatCredits !== (account.moat_credits ?? "inherit")
+  ) {
+    payload.moat_credits = draft.moatCredits;
   }
   return { ok: true, payload };
 }
@@ -543,6 +662,54 @@ export function mergeLogEntries(
   return sorted;
 }
 
+export function computeAllTimeTokens(
+  account: Pick<CmdCodeAccount, "prompt_tokens" | "completion_tokens">,
+): number {
+  const prompt = Number(account.prompt_tokens ?? 0);
+  const completion = Number(account.completion_tokens ?? 0);
+  return (Number.isFinite(prompt) ? prompt : 0) + (Number.isFinite(completion) ? completion : 0);
+}
+
+export function formatCmdCodeDateTimeWithYear(
+  iso: string | null | undefined,
+  locale?: string,
+): string {
+  if (!iso || isZeroGoTime(iso)) return "";
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return "";
+  try {
+    return new Intl.DateTimeFormat(locale || undefined, {
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    }).format(dt);
+  } catch {
+    return dt.toISOString();
+  }
+}
+
+export function formatCmdCodePlanStatusTone(
+  status?: string | null,
+): "ok" | "warn" | "bad" | "neutral" {
+  switch ((status ?? "").trim().toLowerCase()) {
+    case "active":
+    case "trialing":
+      return "ok";
+    case "past_due":
+    case "paused":
+      return "warn";
+    case "canceled":
+    case "unpaid":
+      return "bad";
+    default:
+      return "neutral";
+  }
+}
+
 export function computeSettingsDirtyCount(
   snapshot: CmdCodeSettings | null,
   draft: CmdCodeSettings | null,
@@ -552,6 +719,7 @@ export function computeSettingsDirtyCount(
   if (draft.base_url.trim() !== snapshot.base_url.trim()) dirty += 1;
   if (draft.new_models_default !== snapshot.new_models_default) dirty += 1;
   if (draft.zdr !== snapshot.zdr) dirty += 1;
+  if (draft.moat_credits !== snapshot.moat_credits) dirty += 1;
   if (draft.disable_session_identity !== snapshot.disable_session_identity) dirty += 1;
   if (draft.debug !== snapshot.debug) dirty += 1;
   return dirty;

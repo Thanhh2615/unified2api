@@ -80,6 +80,37 @@ func (q *QuotaSnapshot) HasMoat() bool {
 	return q.Plan != nil && strings.Contains(strings.ToLower(q.Plan.PlanID), "moat")
 }
 
+// ActivePlanID returns the snapshot's plan ID only when the subscription is
+// active (active, trialing, or past_due) or when Status is empty (e.g. partial
+// fallback from billing/credits.planId or older snapshots). Canceled, paused,
+// and unpaid subscriptions return "" to match command-code@1.100.1 createBilling.
+func (q *QuotaSnapshot) ActivePlanID() string {
+	if q == nil || q.Plan == nil {
+		return ""
+	}
+	status := strings.ToLower(strings.TrimSpace(q.Plan.Status))
+	if status != "" {
+		switch status {
+		case "active", "trialing", "past_due":
+		default:
+			return ""
+		}
+	}
+	return strings.TrimSpace(q.Plan.PlanID)
+}
+
+// MoatMembership reports the account's MOAT membership classification,
+// matching command-code@1.100.1 moatMembership: "none", "with-plan", or "moat-only".
+func (q *QuotaSnapshot) MoatMembership() string {
+	if !q.HasMoat() {
+		return "none"
+	}
+	if q.ActivePlanID() != "" {
+		return "with-plan"
+	}
+	return "moat-only"
+}
+
 // QuotaSnapshot is one account's cached quota state stored in usage.json.
 type QuotaSnapshot struct {
 	OrgID            string       `json:"org_id,omitempty"`
@@ -105,36 +136,38 @@ type QuotaSnapshot struct {
 
 // AdminQuotaView is the flattened JSON projection matching the Control Plane contract.
 type AdminQuotaView struct {
-	OrgID              string     `json:"org_id,omitempty"`
-	OrgName            string     `json:"org_name,omitempty"`
-	Plan               string     `json:"plan,omitempty"`
-	PlanStatus         string     `json:"plan_status,omitempty"`
-	CancelAtPeriodEnd  bool       `json:"cancel_at_period_end,omitempty"`
-	BillingPeriodStart *time.Time `json:"billing_period_start,omitempty"`
-	BillingPeriodEnd   *time.Time `json:"billing_period_end,omitempty"`
-	MonthlyCredits     *float64   `json:"monthly_credits,omitempty"`
-	MonthlyAllowance   *float64   `json:"monthly_allowance,omitempty"`
-	PurchasedCredits   *float64   `json:"purchased_credits,omitempty"`
-	FreeCredits        *float64   `json:"free_credits,omitempty"`
-	TotalRemaining     *float64   `json:"total_remaining,omitempty"`
-	FiveHourPct        *float64   `json:"five_hour_pct,omitempty"`
-	FiveHourUsed       *float64   `json:"five_hour_used,omitempty"`
-	FiveHourLimit      *float64   `json:"five_hour_limit,omitempty"`
-	FiveHourResetsAt   *time.Time `json:"five_hour_resets_at,omitempty"`
-	DailyPct           *float64   `json:"daily_pct,omitempty"`
-	DailyUsed          *float64   `json:"daily_used,omitempty"`
-	DailyLimit         *float64   `json:"daily_limit,omitempty"`
-	DailyResetsAt      *time.Time `json:"daily_resets_at,omitempty"`
-	WeeklyPct          *float64   `json:"weekly_pct,omitempty"`
-	WeeklyUsed         *float64   `json:"weekly_used,omitempty"`
-	WeeklyLimit        *float64   `json:"weekly_limit,omitempty"`
-	WeeklyResetsAt     *time.Time `json:"weekly_resets_at,omitempty"`
-	UsageTotalCredits  *float64   `json:"usage_total_credits,omitempty"`
-	Exceeded           string     `json:"exceeded,omitempty"`
-	LowBalance         bool       `json:"low_balance,omitempty"`
-	LastChecked        *time.Time `json:"last_checked,omitempty"`
-	LastError          string     `json:"last_error,omitempty"`
-	Failures           []string   `json:"failures,omitempty"`
+	OrgID              string      `json:"org_id,omitempty"`
+	OrgName            string      `json:"org_name,omitempty"`
+	Plan               string      `json:"plan,omitempty"`
+	PlanStatus         string      `json:"plan_status,omitempty"`
+	CancelAtPeriodEnd  bool        `json:"cancel_at_period_end,omitempty"`
+	BillingPeriodStart *time.Time  `json:"billing_period_start,omitempty"`
+	BillingPeriodEnd   *time.Time  `json:"billing_period_end,omitempty"`
+	MonthlyCredits     *float64    `json:"monthly_credits,omitempty"`
+	MonthlyAllowance   *float64    `json:"monthly_allowance,omitempty"`
+	PurchasedCredits   *float64    `json:"purchased_credits,omitempty"`
+	FreeCredits        *float64    `json:"free_credits,omitempty"`
+	TotalRemaining     *float64    `json:"total_remaining,omitempty"`
+	FiveHourPct        *float64    `json:"five_hour_pct,omitempty"`
+	FiveHourUsed       *float64    `json:"five_hour_used,omitempty"`
+	FiveHourLimit      *float64    `json:"five_hour_limit,omitempty"`
+	FiveHourResetsAt   *time.Time  `json:"five_hour_resets_at,omitempty"`
+	DailyPct           *float64    `json:"daily_pct,omitempty"`
+	DailyUsed          *float64    `json:"daily_used,omitempty"`
+	DailyLimit         *float64    `json:"daily_limit,omitempty"`
+	DailyResetsAt      *time.Time  `json:"daily_resets_at,omitempty"`
+	WeeklyPct          *float64    `json:"weekly_pct,omitempty"`
+	WeeklyUsed         *float64    `json:"weekly_used,omitempty"`
+	WeeklyLimit        *float64    `json:"weekly_limit,omitempty"`
+	WeeklyResetsAt     *time.Time  `json:"weekly_resets_at,omitempty"`
+	UsageTotalCredits  *float64    `json:"usage_total_credits,omitempty"`
+	Usage              *QuotaUsage `json:"usage,omitempty"`
+	Moat               *QuotaMoat  `json:"moat,omitempty"`
+	Exceeded           string      `json:"exceeded,omitempty"`
+	LowBalance         bool        `json:"low_balance,omitempty"`
+	LastChecked        *time.Time  `json:"last_checked,omitempty"`
+	LastError          string      `json:"last_error,omitempty"`
+	Failures           []string    `json:"failures,omitempty"`
 }
 
 func (q *QuotaSnapshot) ToAdminView() *AdminQuotaView {
@@ -198,6 +231,10 @@ func (q *QuotaSnapshot) ToAdminView() *AdminQuotaView {
 	if q.Usage != nil {
 		total := q.Usage.TotalCredits
 		v.UsageTotalCredits = &total
+		v.Usage = cloneQuotaUsage(q.Usage)
+	}
+	if q.Moat != nil {
+		v.Moat = cloneQuotaMoat(q.Moat)
 	}
 	return v
 }

@@ -2,20 +2,31 @@ import { describe, expect, it } from "vitest";
 import { parseDashboardHash } from "../../../lib/routing";
 import { cmdcodeModule } from "../index";
 import { cmdcodeEn, cmdcodeVi } from "../i18n";
+import { normalizeSettingsPayload } from "../api";
 import {
+  accountHasActivePlan,
+  accountHasMoat,
+  accountMoatMembership,
   buildUpdateAccountPayload,
   classifyAccountHealth,
   CMDCODE_CAPABILITY_KEYS,
   coerceNonNegativeNumber,
+  computeAllTimeTokens,
   computeSettingsDirtyCount,
   filterAccounts,
   filterModelsByQueryAndVendor,
+  formatCmdCodeDateTimeWithYear,
+  formatCmdCodePeriodRange,
+  formatCmdCodePlanStatusTone,
+  formatCmdCodeShortDate,
   formatQuotaResetDisplay,
   groupModelsByVendor,
+  hasUpstreamUsageError,
   isValidBaseUrl,
   mergeLogEntries,
   quotaProgressTone,
   replaceAccountInList,
+  resolveCurrentCycle,
   summarizeQuotaWindow,
   validateOAuthCallbackInput,
 } from "../helpers";
@@ -367,6 +378,7 @@ describe("cmdcode Task 7 models, settings & logs helpers", () => {
     const base: CmdCodeSettings = {
       base_url: "https://api.commandcode.ai",
       zdr: "off",
+      moat_credits: "off",
       disable_session_identity: false,
       debug: false,
       new_models_default: "expose",
@@ -458,5 +470,291 @@ describe("cmdcode audit fixes (RED)", () => {
     expect(isValidBaseUrl("https://user:pass@api.commandcode.ai")).toBe(false);
     expect(isValidBaseUrl("https://api.commandcode.ai?q=1")).toBe(false);
     expect(isValidBaseUrl("https://api.commandcode.ai#frag")).toBe(false);
+  });
+});
+
+describe("cmdcode v0.4.5 billing cycles & MOAT", () => {
+  it("classifies MOAT membership and active plan statuses", () => {
+    const moatWithPlan = makeAccount({
+      quota: { plan: "individual-pro-moat", plan_status: "trialing" },
+    });
+    expect(accountHasMoat(moatWithPlan)).toBe(true);
+    expect(accountHasActivePlan(moatWithPlan)).toBe(true);
+    expect(accountMoatMembership(moatWithPlan)).toBe("with-plan");
+
+    const pastDueMoat = makeAccount({
+      quota: { plan: "individual-goat", plan_status: "past_due", moat: { interval: "year" } },
+    });
+    expect(accountMoatMembership(pastDueMoat)).toBe("with-plan");
+
+    const moatOnlyByPlan = makeAccount({
+      quota: { plan: "moat-monthly", plan_status: "canceled" },
+    });
+    expect(accountMoatMembership(moatOnlyByPlan)).toBe("moat-only");
+
+    const moatOnlyByMeta = makeAccount({
+      quota: { plan_status: "canceled", moat: { interval: "month" } },
+    });
+    expect(accountMoatMembership(moatOnlyByMeta)).toBe("moat-only");
+
+    const regular = makeAccount({
+      quota: { plan: "individual-pro", plan_status: "active" },
+    });
+    expect(accountHasMoat(regular)).toBe(false);
+    expect(accountMoatMembership(regular)).toBe("none");
+
+    const paused = makeAccount({
+      quota: { plan: "individual-go", plan_status: "paused", moat: { interval: "month" } },
+    });
+    expect(accountHasActivePlan(paused)).toBe(false);
+    expect(accountMoatMembership(paused)).toBe("moat-only");
+
+    expect(accountHasActivePlan(makeAccount({ quota: { plan: "individual-go" } }))).toBe(true);
+    expect(accountHasActivePlan(makeAccount({ quota: { plan: "   " } }))).toBe(false);
+    expect(accountHasActivePlan(makeAccount({ quota: null }))).toBe(false);
+  });
+
+  it("includes moat_credits in PATCH payload only when changed", () => {
+    const base = makeAccount({
+      name: "primary",
+      pause_below_credits: 0,
+      zdr: "inherit",
+      moat_credits: "inherit",
+    });
+    expect(
+      buildUpdateAccountPayload(base, {
+        name: "primary",
+        apiKey: "",
+        pauseBelowCredits: "0",
+        zdr: "inherit",
+        moatCredits: "inherit",
+      }),
+    ).toEqual({ ok: true, payload: {} });
+    expect(
+      buildUpdateAccountPayload(base, {
+        name: "primary",
+        apiKey: "",
+        pauseBelowCredits: "0",
+        zdr: "inherit",
+        moatCredits: "off",
+      }),
+    ).toEqual({ ok: true, payload: { moat_credits: "off" } });
+    expect(
+      buildUpdateAccountPayload(base, {
+        name: "primary",
+        apiKey: "",
+        pauseBelowCredits: "0",
+        zdr: "inherit",
+      }),
+    ).toEqual({ ok: true, payload: {} });
+  });
+
+  it("resolves current cycle from billing_cycles with quota period fallback", () => {
+    const account = makeAccount({
+      quota: {
+        plan: "individual-pro",
+        billing_period_start: "2026-12-01T00:00:00Z",
+        billing_period_end: "2026-12-31T23:59:59Z",
+      },
+      billing_cycles: {
+        current: {
+          period_start: "2026-12-02T00:00:00Z",
+          period_end: "2027-01-02T00:00:00Z",
+          first_recorded_at: "2026-12-02T01:00:00Z",
+          last_recorded_at: "2026-12-10T12:00:00Z",
+          requests: 7,
+          prompt_tokens: 100,
+          completion_tokens: 50,
+          cache_read_tokens: 10,
+          cache_write_tokens: 2,
+        },
+      },
+    });
+    expect(resolveCurrentCycle(account)).toEqual({
+      period_start: "2026-12-02T00:00:00Z",
+      period_end: "2027-01-02T00:00:00Z",
+      first_recorded_at: "2026-12-02T01:00:00Z",
+      last_recorded_at: "2026-12-10T12:00:00Z",
+      requests: 7,
+      prompt_tokens: 100,
+      completion_tokens: 50,
+      cache_read_tokens: 10,
+      cache_write_tokens: 2,
+    });
+
+    const fallback = makeAccount({
+      quota: {
+        plan: "individual-pro",
+        billing_period_start: "2026-12-01T00:00:00Z",
+        billing_period_end: "2026-12-31T23:59:59Z",
+      },
+      billing_cycles: null,
+    });
+    expect(resolveCurrentCycle(fallback)).toMatchObject({
+      period_start: "2026-12-01T00:00:00Z",
+      period_end: "2026-12-31T23:59:59Z",
+      first_recorded_at: "",
+      requests: 0,
+      prompt_tokens: 0,
+      completion_tokens: 0,
+      cache_read_tokens: 0,
+      cache_write_tokens: 0,
+    });
+
+    expect(resolveCurrentCycle(makeAccount({ quota: null, billing_cycles: undefined }))).toMatchObject({
+      period_start: "",
+      period_end: "",
+      requests: 0,
+    });
+  });
+
+  it("formats period ranges, history fallbacks, and invalid dates", () => {
+    const labels = {
+      from: (s: string) => `From ${s}`,
+      until: (e: string) => `Until ${e}`,
+      historyFallback: "Before period sync",
+      unavailable: "No billing period",
+      unsynced: "Not synced",
+    };
+    const title = (iso: string) => `T:${iso}`;
+
+    expect(formatCmdCodeShortDate("2026-12-01T12:00:00Z", "en-US")).toBe("12/01/2026");
+    expect(formatCmdCodeShortDate("", "en-US")).toBe("");
+    expect(formatCmdCodeShortDate("0001-01-01T00:00:00Z", "en-US")).toBe("");
+    expect(formatCmdCodeShortDate("not-a-date", "en-US")).toBe("");
+
+    expect(
+      formatCmdCodePeriodRange(
+        "2026-12-01T12:00:00Z",
+        "2026-12-31T12:00:00Z",
+        true,
+        "",
+        labels,
+        "en-US",
+        title,
+      ),
+    ).toEqual({
+      label: "12/01/2026 – 12/31/2026",
+      title: "T:2026-12-01T12:00:00Z – T:2026-12-31T12:00:00Z",
+      anchored: true,
+    });
+
+    expect(
+      formatCmdCodePeriodRange("2026-12-01T12:00:00Z", null, true, "", labels, "en-US", title),
+    ).toEqual({
+      label: "From 12/01/2026",
+      title: "T:2026-12-01T12:00:00Z",
+      anchored: true,
+    });
+    expect(
+      formatCmdCodePeriodRange(null, "2026-12-31T12:00:00Z", true, "", labels, "en-US", title),
+    ).toEqual({
+      label: "Until 12/31/2026",
+      title: "T:2026-12-31T12:00:00Z",
+      anchored: true,
+    });
+    expect(
+      formatCmdCodePeriodRange(null, null, true, "2026-11-15T12:00:00Z", labels, "en-US", title),
+    ).toEqual({
+      label: "Before period sync · 11/15/2026",
+      title: "T:2026-11-15T12:00:00Z",
+      anchored: false,
+    });
+    expect(formatCmdCodePeriodRange(null, null, true, "", labels)).toEqual({
+      label: "No billing period",
+      title: "",
+      anchored: false,
+    });
+    expect(formatCmdCodePeriodRange(null, null, false, "", labels)).toEqual({
+      label: "Not synced",
+      title: "",
+      anchored: false,
+    });
+  });
+
+  it("detects upstream usage errors from last_error or usage/summary failures", () => {
+    expect(hasUpstreamUsageError(null)).toBe(false);
+    expect(hasUpstreamUsageError({ plan: "individual-pro" })).toBe(false);
+    expect(hasUpstreamUsageError({ plan: "individual-pro", last_error: "boom" })).toBe(true);
+    expect(
+      hasUpstreamUsageError({
+        plan: "individual-pro",
+        failures: ["models ok", "GET /v1/usage/summary: 503"],
+      }),
+    ).toBe(true);
+    expect(
+      hasUpstreamUsageError({ plan: "individual-pro", failures: ["billing/credits timeout"] }),
+    ).toBe(false);
+  });
+
+  it("computes all-time tokens from prompt + completion only (excluding cache)", () => {
+    expect(
+      computeAllTimeTokens({
+        prompt_tokens: 100,
+        completion_tokens: 50,
+      }),
+    ).toBe(150);
+    const withCache = makeAccount({
+      prompt_tokens: 100,
+      completion_tokens: 50,
+      cache_read_tokens: 900,
+      cache_write_tokens: 200,
+    });
+    expect(computeAllTimeTokens(withCache)).toBe(150);
+  });
+
+  it("formats timestamps with year and guards zero Go times", () => {
+    expect(formatCmdCodeDateTimeWithYear("", "en-US")).toBe("");
+    expect(formatCmdCodeDateTimeWithYear(null, "en-US")).toBe("");
+    expect(formatCmdCodeDateTimeWithYear("0001-01-01T00:00:00Z", "en-US")).toBe("");
+    expect(formatCmdCodeDateTimeWithYear("not-a-date", "en-US")).toBe("");
+    expect(formatCmdCodeDateTimeWithYear("2026-12-15T10:20:30Z", "en-US")).toContain("2026");
+  });
+
+  it("normalizes global moat_credits and counts moat_credits dirty state", () => {
+    expect(
+      normalizeSettingsPayload({
+        settings: {
+          base_url: "https://api.commandcode.ai",
+          zdr: "on",
+          moat_credits: "passthrough",
+          new_models_default: "expose",
+        },
+      }),
+    ).toMatchObject({ moat_credits: "passthrough", zdr: "on" });
+    expect(normalizeSettingsPayload({ moat_credits: "on" }).moat_credits).toBe("on");
+    expect(normalizeSettingsPayload({ moat_credits: "invalid" }).moat_credits).toBe("passthrough");
+    expect(normalizeSettingsPayload(null).moat_credits).toBe("passthrough");
+
+    const snap: CmdCodeSettings = {
+      base_url: "https://api.commandcode.ai",
+      zdr: "off",
+      moat_credits: "off",
+      disable_session_identity: false,
+      debug: false,
+      new_models_default: "expose",
+      exclude_models: [],
+      expose_models: [],
+    };
+    expect(computeSettingsDirtyCount(snap, { ...snap, moat_credits: "on" })).toBe(1);
+    expect(computeSettingsDirtyCount(snap, { ...snap, moat_credits: "passthrough" })).toBe(1);
+  });
+
+  it("maps plan_status to tone and keeps localized EN/VI keys synced without dead keys", () => {
+    expect(formatCmdCodePlanStatusTone("active")).toBe("ok");
+    expect(formatCmdCodePlanStatusTone("trialing")).toBe("ok");
+    expect(formatCmdCodePlanStatusTone("past_due")).toBe("warn");
+    expect(formatCmdCodePlanStatusTone("paused")).toBe("warn");
+    expect(formatCmdCodePlanStatusTone("canceled")).toBe("bad");
+    expect(formatCmdCodePlanStatusTone("unpaid")).toBe("bad");
+    expect(formatCmdCodePlanStatusTone("mystery")).toBe("neutral");
+
+    for (const s of ["active", "trialing", "past_due", "paused", "canceled", "unpaid"]) {
+      const k = `cc.accounts.planStatusValue.${s}` as keyof typeof cmdcodeVi;
+      expect(cmdcodeVi[k]).toBeTruthy();
+      expect(cmdcodeEn[k]).toBeTruthy();
+    }
+    expect("cc.accounts.usage.tokensTotal" in cmdcodeVi).toBe(false);
+    expect("cc.accounts.usage.errorsLastUsed" in cmdcodeVi).toBe(false);
   });
 });

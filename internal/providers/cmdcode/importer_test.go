@@ -113,3 +113,34 @@ new_models_default: expose
 		t.Fatalf("import with Force=true failed: %v", err)
 	}
 }
+
+func TestImportCmdCodePreservesMoatCredits(t *testing.T) {
+	srcDir := t.TempDir()
+	dstDir := t.TempDir()
+	yamlContent := `commandcode:
+  base_url: https://custom.commandcode.test
+  moat_credits: "on"
+  accounts:
+    - name: main
+      api_key: cc_import_moat_key
+`
+	if err := os.WriteFile(filepath.Join(srcDir, "config.yaml"), []byte(yamlContent), 0o600); err != nil {
+		t.Fatalf("write config.yaml: %v", err)
+	}
+
+	outcome, err := ImportCmdCode(context.Background(), hub.ProviderImportInput{
+		ProviderID:    "cmdcode",
+		SourceDir:     srcDir,
+		TargetDataDir: dstDir,
+	})
+	if err != nil {
+		t.Fatalf("ImportCmdCode: %v", err)
+	}
+	var persisted app.PersistedConfig
+	if err := json.Unmarshal(outcome.Config, &persisted); err != nil {
+		t.Fatalf("decode persisted config: %v", err)
+	}
+	if persisted.MoatCredits != app.MoatCreditsOn {
+		t.Fatalf("persisted.MoatCredits = %q, want %q", persisted.MoatCredits, app.MoatCreditsOn)
+	}
+}

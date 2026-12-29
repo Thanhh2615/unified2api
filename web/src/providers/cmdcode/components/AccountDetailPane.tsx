@@ -19,9 +19,12 @@ import type {
   CmdCodeTestResult,
 } from "../types";
 import {
+  accountHasMoat,
   accountStatusTone,
   enrichAndFilterAccountModels,
+  formatCmdCodeDateTimeWithYear,
   formatCmdCodePlan,
+  formatCmdCodePlanStatusTone,
   formatCreditValue,
   formatQuotaResetDisplay,
   formatResetCountdown,
@@ -31,6 +34,7 @@ import {
 import { useI18n } from "../../../i18n";
 import { copyText, formatCompact, formatDateTime, formatNumber, isZeroGoTime } from "../../../lib/format";
 import { Badge } from "../../../components/Badge";
+import { AccountUsageSection, type CycleSource } from "./AccountUsageSection";
 import { DataTable, type ColumnDef } from "../../../components/DataTable";
 import { useToast } from "../../../components/Toast";
 
@@ -79,9 +83,13 @@ export function AccountDetailPane({
   const [boostedOpenById, setBoostedOpenById] = useState<Record<string, boolean>>({});
   const [modelsOpenById, setModelsOpenById] = useState<Record<string, boolean>>({});
   const [modelSearchById, setModelSearchById] = useState<Record<string, string>>({});
+  const [cycleSourceById, setCycleSourceById] = useState<Record<string, CycleSource>>({});
+  const [historyOpenById, setHistoryOpenById] = useState<Record<string, boolean>>({});
   const boostedOpen = boostedOpenById[account.id] ?? false;
   const modelsOpen = modelsOpenById[account.id] ?? true;
   const modelSearch = modelSearchById[account.id] ?? "";
+  const cycleSource = cycleSourceById[account.id] ?? "local";
+  const historyOpen = historyOpenById[account.id] ?? false;
 
   const filteredModels = useMemo(
     () => enrichAndFilterAccountModels(account.available_models, modelCatalogById, modelSearch),
@@ -258,17 +266,37 @@ export function AccountDetailPane({
               </Badge>
             )}
             {planLabel && <Badge tone="accent">{planLabel}</Badge>}
-            {account.quota?.plan_status && (
-              <Badge tone={account.quota.plan_status === "active" ? "ok" : "neutral"}>
-                {t("cc.accounts.planStatus", account.quota.plan_status)}
-              </Badge>
+            {accountHasMoat(account) && (
+              <Badge tone="accent">{t("cc.accounts.moatBadge")}</Badge>
             )}
+            {account.quota?.plan_status && (() => {
+              const rawStatus = account.quota.plan_status;
+              const normStatus = rawStatus.trim().toLowerCase();
+              const known =
+                normStatus === "active" ||
+                normStatus === "trialing" ||
+                normStatus === "past_due" ||
+                normStatus === "canceled" ||
+                normStatus === "paused" ||
+                normStatus === "unpaid";
+              const label = known ? t(`cc.accounts.planStatusValue.${normStatus}`) : rawStatus;
+              return (
+                <Badge tone={formatCmdCodePlanStatusTone(rawStatus)}>
+                  {t("cc.accounts.planStatus", label)}
+                </Badge>
+              );
+            })()}
             {account.quota?.cancel_at_period_end && (
               <Badge tone="warn">{t("cc.accounts.cancelAtPeriodEnd")}</Badge>
             )}
             {account.zdr !== "inherit" && (
               <Badge tone={account.zdr === "on" ? "ok" : "neutral"}>
                 {t(`cc.accounts.zdr.${account.zdr}`)}
+              </Badge>
+            )}
+            {(account.moat_credits === "on" || account.moat_credits === "off") && (
+              <Badge tone={account.moat_credits === "on" ? "ok" : "neutral"}>
+                {t(`cc.accounts.moat.${account.moat_credits}`)}
               </Badge>
             )}
             {account.auth_failures > 0 && (
@@ -592,6 +620,48 @@ export function AccountDetailPane({
                   />
                 </div>
               )}
+
+              {account.quota.moat && (
+                <div className="panel-subtle flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-[11px]">
+                  <span className="font-semibold text-[var(--text-1)]">
+                    {t("cc.accounts.moatSummary.title")}
+                  </span>
+                  <div className="flex flex-wrap items-center gap-x-2.5 gap-y-0.5 text-[var(--text-2)] tabular-nums">
+                    {account.quota.moat.interval && (
+                      <span>{t("cc.accounts.moatSummary.interval", account.quota.moat.interval)}</span>
+                    )}
+                    {account.quota.moat.current_period_end &&
+                      !isZeroGoTime(account.quota.moat.current_period_end) && (
+                        <span>
+                          {t(
+                            "cc.accounts.moatSummary.periodEnd",
+                            formatCmdCodeDateTimeWithYear(account.quota.moat.current_period_end, locale),
+                          )}
+                        </span>
+                      )}
+                    {account.quota.moat.savings_total_usd !== undefined && (
+                      <span className="font-mono">
+                        {t(
+                          "cc.accounts.moatSummary.savings",
+                          formatUSD(account.quota.moat.savings_total_usd, locale),
+                        )}
+                      </span>
+                    )}
+                    {Array.isArray(account.quota.moat.discounts) &&
+                      account.quota.moat.discounts.length > 0 && (
+                        <span>
+                          {t(
+                            "cc.accounts.moatSummary.discounts",
+                            formatNumber(account.quota.moat.discounts.length, locale),
+                          )}
+                        </span>
+                      )}
+                    {account.quota.moat.cancel_at_period_end && (
+                      <Badge tone="warn">{t("cc.accounts.cancelAtPeriodEnd")}</Badge>
+                    )}
+                  </div>
+                </div>
+              )}
             </div>
           )}
         </section>
@@ -775,52 +845,19 @@ export function AccountDetailPane({
           )}
         </section>
 
-        <section className="space-y-2">
-          <h3 className="text-xs font-semibold text-[var(--text-1)]">{t("cc.accounts.usage.title")}</h3>
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
-            <div className="panel-subtle p-2.5">
-              <div className="text-[11px] text-[var(--text-3)]">{t("cc.accounts.usage.requests")}</div>
-              <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-[var(--text-1)]">
-                {formatNumber(account.requests, locale)}
-              </div>
-            </div>
-            <div className="panel-subtle p-2.5">
-              <div className="text-[11px] text-[var(--text-3)]">{t("cc.accounts.usage.ioTokens")}</div>
-              <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-[var(--text-1)]">
-                {formatCompact(account.prompt_tokens, locale)} /{" "}
-                {formatCompact(account.completion_tokens, locale)}
-              </div>
-              <div className="mt-0.5 font-mono text-[10px] text-[var(--text-3)] tabular-nums">
-                {t(
-                  "cc.accounts.usage.tokensTotal",
-                  formatCompact(
-                    account.prompt_tokens +
-                      account.completion_tokens +
-                      account.cache_read_tokens +
-                      account.cache_write_tokens,
-                    locale,
-                  ),
-                )}
-              </div>
-            </div>
-            <div className="panel-subtle p-2.5">
-              <div className="text-[11px] text-[var(--text-3)]">{t("cc.accounts.usage.cacheTokens")}</div>
-              <div className="mt-0.5 font-mono text-sm font-semibold tabular-nums text-[var(--text-1)]">
-                {formatCompact(account.cache_read_tokens, locale)} /{" "}
-                {formatCompact(account.cache_write_tokens, locale)}
-              </div>
-            </div>
-            <div className="panel-subtle p-2.5">
-              <div className="text-[11px] text-[var(--text-3)]">{t("cc.accounts.usage.errorsLastUsed")}</div>
-              <div className="mt-0.5 font-mono text-xs font-medium tabular-nums text-[var(--text-2)] truncate">
-                <span className={account.errors > 0 ? "text-[var(--bad)] font-semibold" : ""}>
-                  {formatNumber(account.errors, locale)}
-                </span>{" "}
-                · {formatDateTime(account.last_used_at, locale)}
-              </div>
-            </div>
-          </div>
-        </section>
+        <AccountUsageSection
+          account={account}
+          refreshingQuota={refreshingQuota}
+          onRefreshQuota={onRefreshQuota}
+          cycleSource={cycleSource}
+          onCycleSourceChange={(next) =>
+            setCycleSourceById((prev) => ({ ...prev, [account.id]: next }))
+          }
+          historyOpen={historyOpen}
+          onHistoryOpenChange={(next) =>
+            setHistoryOpenById((prev) => ({ ...prev, [account.id]: next }))
+          }
+        />
       </div>
     </div>
   );

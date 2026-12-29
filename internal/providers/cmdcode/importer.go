@@ -129,6 +129,7 @@ func ImportCmdCode(ctx context.Context, in hub.ProviderImportInput) (hub.Provide
 	persisted := app.NormalizePersistedConfig(app.PersistedConfig{
 		BaseURL:                strings.TrimSpace(legacy.CommandCode.BaseURL),
 		ZDR:                    strings.TrimSpace(legacy.CommandCode.ZDR),
+		MoatCredits:            strings.TrimSpace(legacy.CommandCode.MoatCredits),
 		Accounts:               accounts,
 		ExcludeModels:          excludes,
 		ExposeModels:           exposed,

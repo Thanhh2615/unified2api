@@ -2,7 +2,12 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react
 import { RefreshCw, RotateCcw, Save } from "lucide-react";
 import { cmdcodeApi } from "../api";
 import { computeSettingsDirtyCount, isValidBaseUrl } from "../helpers";
-import type { CmdCodeGlobalZDR, CmdCodeNewModelsDefault, CmdCodeSettings } from "../types";
+import type {
+  CmdCodeGlobalMoat,
+  CmdCodeGlobalZDR,
+  CmdCodeNewModelsDefault,
+  CmdCodeSettings,
+} from "../types";
 import { useI18n } from "../../../i18n";
 import { formatNumber } from "../../../lib/format";
 import { Badge } from "../../../components/Badge";
@@ -10,6 +15,7 @@ import { useToast } from "../../../components/Toast";
 
 const NEW_MODEL_OPTIONS: readonly CmdCodeNewModelsDefault[] = ["expose", "hide"];
 const ZDR_OPTIONS: readonly CmdCodeGlobalZDR[] = ["off", "on", "passthrough"];
+const MOAT_OPTIONS: readonly CmdCodeGlobalMoat[] = ["off", "on", "passthrough"];
 
 export function CmdCodeConfigPage({ embedded = false }: { embedded?: boolean } = {}) {
   const { t, locale } = useI18n();
@@ -69,6 +75,7 @@ export function CmdCodeConfigPage({ embedded = false }: { embedded?: boolean } =
         base_url: trimmedBase,
         new_models_default: draft.new_models_default,
         zdr: draft.zdr,
+        moat_credits: draft.moat_credits,
         disable_session_identity: draft.disable_session_identity,
         debug: draft.debug,
       });
@@ -248,6 +255,37 @@ export function CmdCodeConfigPage({ embedded = false }: { embedded?: boolean } =
                 })}
               </div>
               <p className="text-[11px] text-[var(--text-3)]">{t("cc.config.zdrHint")}</p>
+            </div>
+
+            <div className="space-y-1.5">
+              <span className="block text-xs font-medium text-[var(--text-2)]">
+                {t("cc.config.moatCredits")}
+              </span>
+              <div className="seg-track grid w-full grid-cols-3 gap-1 p-1">
+                {MOAT_OPTIONS.map((opt) => {
+                  const active = draft.moat_credits === opt;
+                  const label =
+                    opt === "off"
+                      ? t("cc.config.moatCreditsOff")
+                      : opt === "on"
+                        ? t("cc.config.moatCreditsOn")
+                        : t("cc.config.moatCreditsPassthrough");
+                  return (
+                    <button
+                      key={opt}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setDraft({ ...draft, moat_credits: opt })}
+                      className={`seg-tab px-2 py-1 text-xs transition-colors ${
+                        active ? "seg-tab-active font-semibold" : "font-medium"
+                      }`}
+                    >
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-[var(--text-3)]">{t("cc.config.moatCreditsHint")}</p>
             </div>
 
             <div className="space-y-2.5 pt-1">

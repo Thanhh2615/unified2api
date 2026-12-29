@@ -13,7 +13,7 @@ import (
 )
 
 const (
-	Version        = "v0.4.4"
+	Version        = "v0.4.5"
 	DefaultBaseURL = "https://api.commandcode.ai"
 
 	NewModelsExpose = "expose"

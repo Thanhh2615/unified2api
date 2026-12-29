@@ -17,7 +17,7 @@ import (
 const (
 	providerID      hub.ProviderID = "cmdcode"
 	embeddedVersion                = app.Version
-	embeddedCommit                 = "7438f75351e9e2a3eaf095740722868dfa6089f9"
+	embeddedCommit                 = "5477f94066b5d7c6acfa74d69a0b97f296bb9d27"
 )
 
 var (
