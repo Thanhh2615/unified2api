@@ -56,8 +56,15 @@ func TestCodeBuddyProviderAdapterContracts(t *testing.T) {
 	if prov.Name() != "CodeBuddy" {
 		t.Fatalf("unexpected Name: %q", prov.Name())
 	}
-	if repo := prov.UpstreamRepo(); repo.RepoURL == "" || repo.Repo == "" {
+	repo := prov.UpstreamRepo()
+	if repo.RepoURL == "" || repo.Repo == "" {
 		t.Fatalf("unexpected UpstreamRepo: %+v", repo)
+	}
+	if repo.EmbeddedVersion != "v1.4.3" {
+		t.Fatalf("unexpected EmbeddedVersion: got %q want %q", repo.EmbeddedVersion, "v1.4.3")
+	}
+	if repo.EmbeddedCommit != "ef64ce874bfbf9df7746c41d7a87a6cf2d709c18" {
+		t.Fatalf("unexpected EmbeddedCommit: got %q want %q", repo.EmbeddedCommit, "ef64ce874bfbf9df7746c41d7a87a6cf2d709c18")
 	}
 	models, err := prov.Models(context.Background())
 	if err != nil || len(models) == 0 {

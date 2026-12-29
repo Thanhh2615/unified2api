@@ -144,17 +144,34 @@ func (q *QuotaClient) fetchEnterpriseQuota(ctx context.Context, client *http.Cli
 	if data == nil {
 		return snap
 	}
-	if total, ok := firstNumberField(data, []string{"TotalAllowance", "Allowance", "Quota", "total"}); ok {
+	total, totalValid, totalPresent := firstPresentNumberField(data, []string{"TotalAllowance", "Allowance", "Quota", "total"})
+	if totalPresent && !totalValid {
+		snap.Error = "enterprise quota returned invalid total allowance"
+		return snap
+	}
+	if totalValid {
 		if total < 0 {
 			snap.Unlimited = true
 			return snap
 		}
 		snap.Total = round2(total)
 	}
-	if rem, ok := firstNumberField(data, []string{"RemainAllowance", "Remaining", "Remain", "remaining"}); ok {
+	rem, remValid, remPresent := firstPresentNumberField(data, []string{"RemainAllowance", "Remaining", "Remain", "remaining"})
+	if remPresent {
+		if !remValid {
+			snap.Error = "enterprise quota returned invalid remaining allowance"
+			return snap
+		}
 		snap.Remaining = round2(rem)
-	} else if used, ok := firstNumberField(data, []string{"Used", "UsedAllowance", "used"}); ok && snap.Total > 0 {
-		snap.Remaining = round2(math.Max(0, snap.Total-used))
+	} else {
+		used, usedValid, usedPresent := firstPresentNumberField(data, []string{"Used", "UsedAllowance", "used"})
+		if usedPresent && !usedValid {
+			snap.Error = "enterprise quota returned invalid used allowance"
+			return snap
+		}
+		if usedValid && snap.Total > 0 {
+			snap.Remaining = round2(math.Max(0, snap.Total-used))
+		}
 	}
 	return snap
 }
@@ -440,17 +457,47 @@ func extractCreditSegments(accounts []any) []CreditSegment {
 	return out
 }
 
+func isFiniteFloat(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func firstPresentNumberField(m map[string]any, keys []string) (val float64, valid bool, present bool) {
+	for _, k := range keys {
+		raw, exists := m[k]
+		if !exists || raw == nil {
+			continue
+		}
+		if s, ok := raw.(string); ok {
+			trimmed := strings.TrimSpace(s)
+			if trimmed == "" {
+				continue
+			}
+			n, err := strconv.ParseFloat(trimmed, 64)
+			if err != nil || !isFiniteFloat(n) {
+				return 0, false, true
+			}
+			return n, true, true
+		}
+		n, ok := floatVal(raw)
+		if !ok || !isFiniteFloat(n) {
+			return 0, false, true
+		}
+		return n, true, true
+	}
+	return 0, false, false
+}
+
 func firstNumberField(m map[string]any, keys []string) (float64, bool) {
 	for _, k := range keys {
 		raw, exists := m[k]
 		if !exists || raw == nil {
 			continue
 		}
-		if n, ok := floatVal(raw); ok {
+		if n, ok := floatVal(raw); ok && isFiniteFloat(n) {
 			return n, true
 		}
 		if s, ok := raw.(string); ok {
-			if n, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil {
+			if n, err := strconv.ParseFloat(strings.TrimSpace(s), 64); err == nil && isFiniteFloat(n) {
 				return n, true
 			}
 		}

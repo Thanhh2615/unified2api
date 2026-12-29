@@ -270,6 +270,9 @@ func (rt *Runtime) executeUpstreamStream(
 		ThinkingLadder: cfg.ThinkingLadderActive(),
 		PromptCache:    cfg.PromptCacheActive(),
 	})
+	if sanitized.EmptyHistory {
+		return nil, http.StatusBadRequest, "request messages are empty after removing empty kimi-k3.2-flash turns", 0
+	}
 
 	var lastStatus = http.StatusBadGateway
 	var lastMsg = "upstream request failed"
@@ -1459,14 +1462,16 @@ func convertResponsesInputContent(content any) any {
 	for _, raw := range arr {
 		m, ok := raw.(map[string]any)
 		if !ok {
-			if s, ok := raw.(string); ok {
+			if s, ok := raw.(string); ok && s != "" {
 				out = append(out, map[string]any{"type": "text", "text": s})
 			}
 			continue
 		}
 		switch stringVal(m["type"]) {
 		case "input_text", "output_text", "text":
-			out = append(out, map[string]any{"type": "text", "text": stringVal(m["text"])})
+			if txt := stringVal(m["text"]); txt != "" {
+				out = append(out, map[string]any{"type": "text", "text": txt})
+			}
 		case "input_image":
 			if imgURL := stringVal(m["image_url"]); imgURL != "" {
 				out = append(out, map[string]any{"type": "image_url", "image_url": map[string]any{"url": imgURL}})
@@ -1474,6 +1479,9 @@ func convertResponsesInputContent(content any) any {
 		default:
 			out = append(out, m)
 		}
+	}
+	if len(out) == 0 && len(arr) > 0 {
+		return ""
 	}
 	return out
 }
@@ -1690,7 +1698,9 @@ func translateAnthropicToChat(body map[string]any, allowServerTools bool) (map[s
 					}
 					switch stringVal(block["type"]) {
 					case "text":
-						textParts = append(textParts, map[string]any{"type": "text", "text": stringVal(block["text"])})
+						if txt := stringVal(block["text"]); txt != "" {
+							textParts = append(textParts, map[string]any{"type": "text", "text": txt})
+						}
 					case "thinking":
 						thinkingText.WriteString(stringVal(block["thinking"]))
 					case "image":

@@ -48,8 +48,9 @@ type SanitizeOptions struct {
 // SanitizeResult returns the transformed upstream request map and any tool-name
 // alias map (upstreamSafeName -> originalClientName) needed to restore responses.
 type SanitizeResult struct {
-	Body        map[string]any
-	ToolAliases map[string]string
+	Body         map[string]any
+	ToolAliases  map[string]string
+	EmptyHistory bool
 }
 
 // SanitizeChatBody transforms an OpenAI Chat Completions payload into a CodeBuddy
@@ -107,7 +108,8 @@ func SanitizeChatBody(raw map[string]any, opts SanitizeOptions) SanitizeResult {
 			}
 			_, hasContent := m["content"]
 			_, hasToolCalls := m["tool_calls"]
-			if !hasContent && !hasToolCalls {
+			_, hasFuncCall := m["function_call"]
+			if !hasContent && !hasToolCalls && !hasFuncCall && !hasNonEmptyStringReasoning(m) {
 				continue
 			}
 			if role == "developer" {
@@ -122,6 +124,18 @@ func SanitizeChatBody(raw map[string]any, opts SanitizeOptions) SanitizeResult {
 				}
 			}
 			msgs = append(msgs, m)
+		}
+
+		// Move non-empty assistant reasoning_content into reasoning on wire bodies.
+		backfillReasoning(msgs)
+
+		// kimi-k3.2-flash rejects empty system/assistant turns and zero-length text blocks (11151).
+		if strings.HasPrefix(strings.ToLower(strings.TrimSpace(stringVal(out["model"]))), "kimi-k3.2-flash") {
+			msgs = cleanEmptyContentForKimi(msgs)
+			if len(msgs) == 0 {
+				out["messages"] = []any{}
+				return SanitizeResult{Body: out, EmptyHistory: true}
+			}
 		}
 
 		// CodeBuddy intl (and WorkBuddy) requires the first message to be a system prompt.
@@ -243,6 +257,104 @@ func sanitizeAgentText(text string) string {
 		return NeutralSystemPrompt
 	}
 	return result
+}
+
+func hasNonEmptyStringReasoning(m map[string]any) bool {
+	for _, key := range []string{"reasoning", "reasoning_content"} {
+		if s, ok := m[key].(string); ok && s != "" {
+			return true
+		}
+	}
+	return false
+}
+
+func backfillReasoning(msgs []map[string]any) {
+	for _, m := range msgs {
+		if stringVal(m["role"]) != "assistant" {
+			continue
+		}
+		rc, ok := m["reasoning_content"].(string)
+		if !ok || rc == "" {
+			continue
+		}
+		existing, exists := m["reasoning"]
+		if !exists || existing == nil || existing == "" {
+			m["reasoning"] = rc
+			delete(m, "reasoning_content")
+		}
+	}
+}
+
+func isPlainEmptyTextBlock(part any) bool {
+	pm, ok := part.(map[string]any)
+	if !ok || len(pm) != 2 {
+		return false
+	}
+	txt, isStr := pm["text"].(string)
+	return stringVal(pm["type"]) == "text" && isStr && txt == ""
+}
+
+func hasNonEmptySliceOrMap(v any) bool {
+	switch x := v.(type) {
+	case []any:
+		return len(x) > 0
+	case map[string]any:
+		return len(x) > 0
+	default:
+		return false
+	}
+}
+
+func cleanEmptyContentForKimi(msgs []map[string]any) []map[string]any {
+	out := make([]map[string]any, 0, len(msgs))
+	for _, m := range msgs {
+		role := stringVal(m["role"])
+		origEmptyList := false
+		strippedAny := false
+
+		switch c := m["content"].(type) {
+		case []any:
+			if len(c) == 0 {
+				origEmptyList = true
+			} else {
+				filtered := make([]any, 0, len(c))
+				for _, part := range c {
+					if isPlainEmptyTextBlock(part) {
+						strippedAny = true
+						continue
+					}
+					filtered = append(filtered, part)
+				}
+				if strippedAny {
+					m["content"] = filtered
+				}
+			}
+		}
+
+		isEmpty := false
+		if !origEmptyList {
+			switch c := m["content"].(type) {
+			case nil:
+				isEmpty = true
+			case string:
+				isEmpty = c == ""
+			case []any:
+				isEmpty = strippedAny && len(c) == 0
+			}
+		}
+
+		if role == "system" && isEmpty {
+			continue
+		}
+		if role == "assistant" && isEmpty &&
+			!hasNonEmptySliceOrMap(m["tool_calls"]) &&
+			!hasNonEmptySliceOrMap(m["function_call"]) &&
+			!hasNonEmptyStringReasoning(m) {
+			continue
+		}
+		out = append(out, m)
+	}
+	return out
 }
 
 func neutralizeContent(content any) any {
