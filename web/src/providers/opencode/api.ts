@@ -19,6 +19,12 @@ import type {
 
 const BASE = "/api/providers/opencode";
 
+export function buildOpenCodeLogsUrl(limit = 200, after = 0): string {
+  const params = new URLSearchParams({ limit: String(limit) });
+  if (after > 0) params.set("after", String(after));
+  return `${BASE}/logs?${params.toString()}`;
+}
+
 export const opencodeApi = {
   getMonitor: (signal?: AbortSignal) =>
     apiRequest<OpenCodeMonitorResponse>(`${BASE}/monitor`, signal ? { signal } : undefined),
@@ -154,8 +160,11 @@ export const opencodeApi = {
       signal,
     }),
 
-  getLogs: (limit = 200) =>
-    apiRequest<{ events: OpenCodeLogEvent[]; gap?: boolean }>(`${BASE}/logs?limit=${limit}`),
+  getLogs: (limit = 200, after = 0, signal?: AbortSignal) =>
+    apiRequest<{ events: OpenCodeLogEvent[]; gap?: boolean }>(
+      buildOpenCodeLogsUrl(limit, after),
+      signal ? { signal } : undefined,
+    ),
 
   logStreamUrl: () => `${BASE}/logs/stream`,
 };

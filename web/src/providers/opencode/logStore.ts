@@ -106,6 +106,12 @@ export class OpenCodeLogStore {
     this.notify();
   };
 
+  private readonly onReset: EventListener = () => {
+    this.events = [];
+    this.pausedBuffer = [];
+    this.notify();
+  };
+
   private detachSource(): void {
     const active = this.source;
     if (!active) return;
@@ -113,6 +119,7 @@ export class OpenCodeLogStore {
     active.removeEventListener("error", this.onError);
     active.removeEventListener("log", this.onLog);
     active.removeEventListener("gap", this.onGap);
+    active.removeEventListener("reset", this.onReset);
     active.close();
     this.source = null;
   }
@@ -140,6 +147,7 @@ export class OpenCodeLogStore {
     next.addEventListener("error", this.onError);
     next.addEventListener("log", this.onLog);
     next.addEventListener("gap", this.onGap);
+    next.addEventListener("reset", this.onReset);
     if (next.readyState === READY_STATE_OPEN && !this.connected) {
       this.connected = true;
       this.notify();

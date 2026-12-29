@@ -514,6 +514,29 @@ describe("opencode pure helpers", () => {
     store.clear();
     expect(store.getSnapshot().events).toHaveLength(0);
     expect(notifications).toBeGreaterThanOrEqual(1);
+
+    // Server reset event clears high-sequence buffer so restarted low sequences survive
+    for (let seq = 101; seq <= 600; seq++) {
+      src?.emit("log", {
+        sequence: seq,
+        time: "2026-12-08T10:00:04Z",
+        level: "info",
+        component: "core",
+        message: `old-${seq}`,
+      });
+    }
+    expect(store.getSnapshot().events).toHaveLength(500);
+    src?.emit("reset", { message: "log sequence restarted" });
+    expect(store.getSnapshot().events).toHaveLength(0);
+    src?.emit("log", {
+      sequence: 1,
+      time: "2026-12-08T10:05:00Z",
+      level: "info",
+      component: "core",
+      message: "after-restart",
+    });
+    expect(store.getSnapshot().events.map((e) => e.message)).toEqual(["after-restart"]);
+
     store.disconnect();
     expect(src?.closed).toBe(true);
   });

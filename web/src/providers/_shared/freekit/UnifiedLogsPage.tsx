@@ -26,19 +26,27 @@ import { opencodeApi } from "../../opencode/api";
 import { OpenCodeLogStore } from "../../opencode/logStore";
 import { createFreeKitApi, FreeKitLogStore } from "./api";
 import {
+  filterChangedFreeKitEntries,
+  filterEntriesAfterClear,
+  filterUnseenOpenCodeEvents,
   formatLogSummary,
   formatLogTime,
   getLogEntryBadgeTone,
   getLogEntryKey,
+  type LogClearWatermark,
   mapClaudeLogs,
   mapCmdCodeLogs,
   mapDiagnosticLogs,
   mapGeminiRequestLogs,
   mapGeminiSystemLogs,
   mapOpenCodeLogs,
+  markOpenCodeEventsSeen,
   matchesLogStatusFilter,
+  MAX_LOG_SEEN_KEYS,
+  nextOpenCodePollCursor,
   normalizeLogLevel,
   replaceDiagnosticSnapshot,
+  resolveOpenCodeCursorOnRestart,
 } from "./diagnosticLogs";
 import {
   FREE_MIRROR_PROVIDERS,
@@ -59,6 +67,7 @@ import type {
 } from "./types";
 
 const LOG_CAP = 500;
+const LOG_FLUSH_INTERVAL_MS = 150;
 
 function isUnifiedLogProviderId(id: string): id is UnifiedLogProviderId {
   return id === "cmdcode" || id === "opencode" || isFreeMirrorProviderId(id);
@@ -114,6 +123,16 @@ export function UnifiedLogsPage({
 
   const freeStoresRef = useRef<FreeKitLogStore[]>([]);
   const ocStoreRef = useRef<OpenCodeLogStore | null>(null);
+  const ocSeenKeysRef = useRef<Set<string>>(new Set());
+  const ocPollCursorRef = useRef(0);
+  const cmdcodePollCursorRef = useRef(0);
+  const clearEpochRef = useRef(0);
+  const clearWatermarkRef = useRef<LogClearWatermark | null>(null);
+  const snapshotAbortRef = useRef<AbortController | null>(null);
+  const logsRef = useRef<FreeKitLogEntry[]>(logs);
+  logsRef.current = logs;
+  const pendingEntriesRef = useRef<FreeKitLogEntry[]>([]);
+  const flushTimerRef = useRef<number | null>(null);
   const pausedRef = useRef(paused);
   pausedRef.current = paused;
 
@@ -192,8 +211,41 @@ export function UnifiedLogsPage({
     [],
   );
 
+  const flushPendingEntries = useCallback(() => {
+    flushTimerRef.current = null;
+    const batch = pendingEntriesRef.current.splice(0);
+    if (batch.length > 0) mergeIncoming(batch);
+  }, [mergeIncoming]);
+
+  const enqueueEntries = useCallback(
+    (incoming: readonly FreeKitLogEntry[]) => {
+      const clearedKeys = clearWatermarkRef.current?.clearedKeys;
+      const filteredIncoming =
+        clearedKeys && clearedKeys.size > 0
+          ? incoming.filter((entry) => !clearedKeys.has(getLogEntryKey(entry)))
+          : incoming;
+      if (filteredIncoming.length === 0) return;
+      const pending = pendingEntriesRef.current;
+      pending.push(...filteredIncoming);
+      const overflow = pending.length - LOG_CAP * 2;
+      if (overflow > 0) pending.splice(0, overflow);
+      if (flushTimerRef.current === null) {
+        flushTimerRef.current = window.setTimeout(flushPendingEntries, LOG_FLUSH_INTERVAL_MS);
+      }
+    },
+    [flushPendingEntries],
+  );
+
   const loadSnapshot = useCallback(
     async (signal?: AbortSignal, silent = false) => {
+      const requestEpoch = clearEpochRef.current;
+      const controller = signal ? null : new AbortController();
+      if (controller) {
+        snapshotAbortRef.current?.abort();
+        snapshotAbortRef.current = controller;
+      }
+      const effectiveSignal = signal ?? controller?.signal;
+
       if (!silent) setLoading(true);
       setLoadError("");
       try {
@@ -201,13 +253,13 @@ export function UnifiedLogsPage({
           claudeApi.listLogs(120, 0),
           listGeminiLogs({ tail: 100 }),
           listGeminiRequests({ limit: 80, offset: 0 }),
-          codebuddyApi.getLogs(signal),
+          codebuddyApi.getLogs(effectiveSignal),
           chatgptApi.getLogs(),
-          cmdcodeApi.getLogs(0, signal),
-          opencodeApi.getLogs(200),
-          ...FREE_PROVIDER_IDS.map((pid) => createFreeKitApi(pid).listLogs(signal)),
+          cmdcodeApi.getLogs(cmdcodePollCursorRef.current, effectiveSignal),
+          opencodeApi.getLogs(200, ocPollCursorRef.current, effectiveSignal),
+          ...FREE_PROVIDER_IDS.map((pid) => createFreeKitApi(pid).listLogs(effectiveSignal)),
         ]);
-        if (signal?.aborted) return;
+        if (effectiveSignal?.aborted || requestEpoch !== clearEpochRef.current) return;
 
         const [
           claudeRes,
@@ -266,11 +318,28 @@ export function UnifiedLogsPage({
           batch.push(...mapDiagnosticLogs("chatgpt", chatgptRes.value.logs ?? []));
         }
         if (cmdcodeRes.status === "fulfilled") {
-          refreshedProviders.push("cmdcode");
-          batch.push(...mapCmdCodeLogs(cmdcodeRes.value.entries ?? []));
+          const entries = cmdcodeRes.value.entries ?? [];
+          if (typeof cmdcodeRes.value.last_seq === "number" && cmdcodeRes.value.last_seq > cmdcodePollCursorRef.current) {
+            cmdcodePollCursorRef.current = cmdcodeRes.value.last_seq;
+          }
+          for (const item of entries) {
+            if (typeof item.seq === "number" && item.seq > cmdcodePollCursorRef.current) {
+              cmdcodePollCursorRef.current = item.seq;
+            }
+          }
+          if (entries.length > 0) {
+            batch.push(...mapCmdCodeLogs(entries));
+          }
         }
         if (opencodeRes.status === "fulfilled") {
-          batch.push(...mapOpenCodeLogs(opencodeRes.value.events ?? []));
+          const events = opencodeRes.value.events ?? [];
+          if (ocSeenKeysRef.current.size > MAX_LOG_SEEN_KEYS) ocSeenKeysRef.current.clear();
+          const fresh = filterUnseenOpenCodeEvents(events, ocSeenKeysRef.current);
+          if (fresh.length > 0) {
+            batch.push(...mapOpenCodeLogs(fresh));
+            markOpenCodeEventsSeen(fresh, ocSeenKeysRef.current);
+          }
+          ocPollCursorRef.current = nextOpenCodePollCursor(ocPollCursorRef.current, events);
         }
 
         FREE_PROVIDER_IDS.forEach((_pid, idx) => {
@@ -280,14 +349,21 @@ export function UnifiedLogsPage({
           }
         });
 
-        mergeIncoming(batch, refreshedProviders, replacedIdPrefixes);
+        const visibleBatch = filterEntriesAfterClear(batch, clearWatermarkRef.current);
+        mergeIncoming(visibleBatch, refreshedProviders, replacedIdPrefixes);
       } catch (err) {
         if (err instanceof DOMException && err.name === "AbortError") return;
+        if (requestEpoch !== clearEpochRef.current) return;
         const msg = err instanceof Error ? err.message : t("status.error");
         setLoadError(msg);
         pushToast(msg, "bad");
       } finally {
-        if (!signal?.aborted) setLoading(false);
+        if (controller && snapshotAbortRef.current === controller) {
+          snapshotAbortRef.current = null;
+        }
+        if (!effectiveSignal?.aborted && requestEpoch === clearEpochRef.current) {
+          setLoading(false);
+        }
       }
     },
     [locale, mergeIncoming, pushToast, t],
@@ -302,14 +378,13 @@ export function UnifiedLogsPage({
   useEffect(() => {
     const stores = FREE_PROVIDER_IDS.map((pid) => new FreeKitLogStore(pid, 200));
     freeStoresRef.current = stores;
-    const unsubs = stores.map((store) =>
-      store.subscribe(() => {
-        const snap = store.snapshot();
-        if (snap.length > 0) {
-          mergeIncoming(snap);
-        }
-      }),
-    );
+    const unsubs = stores.map((store) => {
+      const seen = new Map<string, string>();
+      return store.subscribe(() => {
+        const fresh = filterChangedFreeKitEntries(store.snapshot(), seen);
+        if (fresh.length > 0) enqueueEntries(fresh);
+      });
+    });
     for (const s of stores) {
       s.setPaused(pausedRef.current);
       s.connect();
@@ -319,9 +394,14 @@ export function UnifiedLogsPage({
     ocStoreRef.current = ocStore;
     const ocUnsub = ocStore.subscribe(() => {
       const snap = ocStore.getSnapshot();
-      if (snap.events.length > 0) {
-        mergeIncoming(mapOpenCodeLogs(snap.events));
-      }
+      if (snap.events.length === 0) return;
+      if (ocSeenKeysRef.current.size > MAX_LOG_SEEN_KEYS) ocSeenKeysRef.current.clear();
+      const fresh = filterUnseenOpenCodeEvents(snap.events, ocSeenKeysRef.current);
+      if (fresh.length === 0) return;
+      const mapped = mapOpenCodeLogs(fresh);
+      markOpenCodeEventsSeen(fresh, ocSeenKeysRef.current);
+      ocPollCursorRef.current = resolveOpenCodeCursorOnRestart(ocPollCursorRef.current, fresh);
+      enqueueEntries(mapped);
     });
     ocStore.setPaused(pausedRef.current);
     ocStore.ensureConnected();
@@ -333,8 +413,15 @@ export function UnifiedLogsPage({
       ocUnsub();
       ocStore.disconnect();
       ocStoreRef.current = null;
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      snapshotAbortRef.current?.abort();
+      snapshotAbortRef.current = null;
+      pendingEntriesRef.current = [];
     };
-  }, [mergeIncoming]);
+  }, [enqueueEntries]);
 
   useEffect(() => {
     if (paused) return;
@@ -387,8 +474,30 @@ export function UnifiedLogsPage({
   };
 
   const handleClear = () => {
+    clearEpochRef.current += 1;
+    snapshotAbortRef.current?.abort();
+    snapshotAbortRef.current = null;
+
+    const existingCleared = clearWatermarkRef.current?.clearedKeys;
+    const clearedKeys = new Set<string>(
+      existingCleared && existingCleared.size <= MAX_LOG_SEEN_KEYS ? existingCleared : [],
+    );
+    let clearedAtMs = Math.max(Date.now(), clearWatermarkRef.current?.clearedAtMs ?? 0);
+    for (const entry of [...logsRef.current, ...pendingEntriesRef.current]) {
+      clearedKeys.add(getLogEntryKey(entry));
+      const entryMs = resolveSortTime(entry);
+      if (entryMs > clearedAtMs) clearedAtMs = entryMs;
+    }
+    clearWatermarkRef.current = { clearedAtMs, clearedKeys };
+
     for (const s of freeStoresRef.current) s.clear();
     ocStoreRef.current?.clear();
+    if (flushTimerRef.current !== null) {
+      window.clearTimeout(flushTimerRef.current);
+      flushTimerRef.current = null;
+    }
+    pendingEntriesRef.current = [];
+    setLoading(false);
     setLogs([]);
     setExpandedKeys(new Set());
   };

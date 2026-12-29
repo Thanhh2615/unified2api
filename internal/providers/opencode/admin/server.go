@@ -565,10 +565,26 @@ func (a *Server) handleMonitor(w http.ResponseWriter, _ *http.Request) {
 	})
 }
 
+// normalizeLogAfter resets a cursor left over from a previous process once the
+// broker sequence has restarted below it; otherwise a reconnecting client
+// would skip every new event until the sequence passed the old cursor.
+// It also reports whether a non-zero cursor was reset.
+func (a *Server) normalizeLogAfter(after uint64) (uint64, bool) {
+	if after == 0 {
+		return 0, false
+	}
+	latest := a.logs.LatestSequence()
+	if latest == 0 || latest < after {
+		return 0, true
+	}
+	return after, false
+}
+
 // handleLogs returns the buffered log events after the "after" sequence,
 // newest "limit" of them, and whether older events have already expired.
 func (a *Server) handleLogs(w http.ResponseWriter, r *http.Request) {
 	after, _ := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64)
+	after, _ = a.normalizeLogAfter(after)
 	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 	events, gap := a.logs.Recent(after, limit)
 	httpx.WriteJSON(w, http.StatusOK, map[string]any{"events": events, "gap": gap})
@@ -592,11 +608,19 @@ func (a *Server) handleLogStream(w http.ResponseWriter, r *http.Request) {
 	if queryAfter, err := strconv.ParseUint(r.URL.Query().Get("after"), 10, 64); err == nil && queryAfter > after {
 		after = queryAfter
 	}
+	after, reset := a.normalizeLogAfter(after)
 	// Subscribe before taking the snapshot so an event published during replay
 	// is queued. The live loop skips events already included in the snapshot.
 	stream, unsubscribe := a.logs.Subscribe()
 	defer unsubscribe()
-	recent, gap := a.logs.Recent(after, 2000)
+	if reset {
+		_ = httpx.WriteSSE(w, "reset", 0, map[string]any{"message": "log sequence restarted"})
+	}
+	replayLimit := 2000
+	if after == 0 {
+		replayLimit = 500
+	}
+	recent, gap := a.logs.Recent(after, replayLimit)
 	if gap {
 		_ = httpx.WriteSSE(w, "gap", 0, map[string]any{"message": "older log events have expired"})
 	}

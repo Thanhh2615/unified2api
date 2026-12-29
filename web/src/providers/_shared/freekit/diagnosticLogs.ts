@@ -96,6 +96,26 @@ function inferCmdCodeProtocol(line: string): string {
   return "cmdcode";
 }
 
+const MAX_INLINE_FIELD_CHARS = 160;
+const MAX_LOG_ERROR_CHARS = 1024;
+const MAX_LOG_MESSAGE_CHARS = 1024;
+const MAX_LOG_DETAIL_CHARS = 1900;
+const MAX_LOG_PAYLOAD_CHARS = 8 * 1024;
+export const MAX_LOG_SEEN_KEYS = 4096;
+
+function truncateLogText(text: string, maxLength: number): string {
+  if (text.length <= maxLength) return text;
+  if (maxLength <= 0) return "";
+  let suffix = `…[+${text.length - maxLength}]`;
+  if (suffix.length >= maxLength) return text.slice(0, maxLength);
+  let keep = maxLength - suffix.length;
+  suffix = `…[+${text.length - keep}]`;
+  if (keep + suffix.length > maxLength) {
+    keep = Math.max(0, maxLength - suffix.length);
+  }
+  return `${text.slice(0, keep)}${suffix}`;
+}
+
 function formatInlineFields(fields: Record<string, unknown> | undefined): string {
   if (!fields) return "";
   const entries = Object.entries(fields);
@@ -103,9 +123,11 @@ function formatInlineFields(fields: Record<string, unknown> | undefined): string
   return entries
     .map(([key, val]) => {
       if (val === null || val === undefined) return `${key}=null`;
-      if (typeof val === "string") return `${key}=${val}`;
+      if (typeof val === "string") {
+        return `${key}=${truncateLogText(val, MAX_INLINE_FIELD_CHARS)}`;
+      }
       if (typeof val === "number" || typeof val === "boolean") return `${key}=${String(val)}`;
-      return `${key}=${JSON.stringify(val)}`;
+      return `${key}=${truncateLogText(JSON.stringify(val) ?? "", MAX_INLINE_FIELD_CHARS)}`;
     })
     .join(" ");
 }
@@ -376,9 +398,14 @@ export function mapOpenCodeLogs(events: readonly OpenCodeLogEvent[]): FreeKitLog
     const status = readNumberField(ev.fields, "status");
     const durationMs = readNumberField(ev.fields, "duration_ms");
     const attempt = readNumberField(ev.fields, "attempt") || 1;
-    const fieldError = readStringField(ev.fields, "error");
-    const error = level === "error" ? fieldError || ev.message : fieldError || undefined;
+    const fieldError = truncateLogText(readStringField(ev.fields, "error"), MAX_LOG_ERROR_CHARS);
+    const message = truncateLogText(ev.message, MAX_LOG_MESSAGE_CHARS);
+    const error = level === "error" ? fieldError || message : fieldError || undefined;
     const hasFields = Boolean(ev.fields && Object.keys(ev.fields).length > 0);
+    const detail = truncateLogText(
+      fieldsInline ? `${message} · ${fieldsInline}` : message,
+      MAX_LOG_DETAIL_CHARS,
+    );
 
     return {
       id: `oc-${ev.sequence > 0 ? ev.sequence : `${ev.time}:${ev.message}`}`,
@@ -395,10 +422,111 @@ export function mapOpenCodeLogs(events: readonly OpenCodeLogEvent[]): FreeKitLog
       key_name: keyName || undefined,
       quota_group: tier || undefined,
       error,
-      detail: fieldsInline ? `${ev.message} · ${fieldsInline}` : ev.message,
-      payload: hasFields ? JSON.stringify(ev.fields, null, 2) : undefined,
+      detail,
+      payload: hasFields
+        ? truncateLogText(JSON.stringify(ev.fields, null, 2), MAX_LOG_PAYLOAD_CHARS)
+        : undefined,
     };
   });
+}
+
+export function getOpenCodeLogEventKey(ev: OpenCodeLogEvent): string {
+  if (typeof ev.sequence === "number" && ev.sequence > 0) {
+    return `oc-${ev.sequence}:${ev.time}`;
+  }
+  return `oc-${ev.time}:${ev.message}`;
+}
+
+export function filterUnseenOpenCodeEvents(
+  events: readonly OpenCodeLogEvent[],
+  seenKeys: ReadonlySet<string>,
+): OpenCodeLogEvent[] {
+  return events.filter((ev) => !seenKeys.has(getOpenCodeLogEventKey(ev)));
+}
+
+export function getFreeKitLogEntryKey(entry: FreeKitLogEntry): string {
+  return `${getLogEntryKey(entry)}:${entry.time ?? ""}`;
+}
+
+export function getFreeKitLogEntrySignature(entry: FreeKitLogEntry): string {
+  const detail = entry.detail ?? "";
+  const error = entry.error ?? "";
+  return [
+    entry.status,
+    normalizeLogLevel(entry.level),
+    entry.latency_ms,
+    entry.hops ?? 1,
+    entry.time ?? "",
+    error.length,
+    error.slice(0, 256),
+    detail.length,
+    detail.slice(0, 256),
+  ].join("|");
+}
+
+export function filterChangedFreeKitEntries(
+  entries: readonly FreeKitLogEntry[],
+  seenSignatures: Map<string, string>,
+  maxSeenKeys = MAX_LOG_SEEN_KEYS,
+): FreeKitLogEntry[] {
+  if (entries.length === 0) {
+    seenSignatures.clear();
+    return [];
+  }
+  if (seenSignatures.size > maxSeenKeys) seenSignatures.clear();
+  const changed = entries.filter((entry) => {
+    const key = getFreeKitLogEntryKey(entry);
+    const signature = getFreeKitLogEntrySignature(entry);
+    if (seenSignatures.get(key) === signature) return false;
+    seenSignatures.set(key, signature);
+    return true;
+  });
+  return changed;
+}
+
+export function resolveOpenCodeCursorOnRestart(
+  cursor: number,
+  events: readonly OpenCodeLogEvent[],
+): number {
+  if (cursor <= 0 || events.length === 0) return cursor;
+  for (const event of events) {
+    if (event.sequence > 0 && event.sequence <= cursor) return 0;
+  }
+  return cursor;
+}
+
+export function nextOpenCodePollCursor(
+  cursor: number,
+  events: readonly OpenCodeLogEvent[],
+): number {
+  if (events.length === 0) return cursor;
+  let next = resolveOpenCodeCursorOnRestart(cursor, events);
+  for (const event of events) {
+    if (event.sequence > next) next = event.sequence;
+  }
+  return next;
+}
+
+export function markOpenCodeEventsSeen(
+  events: readonly OpenCodeLogEvent[],
+  seenKeys: Set<string>,
+  maxSeenKeys = MAX_LOG_SEEN_KEYS,
+): void {
+  if (events.length === 0) return;
+  if (seenKeys.size > maxSeenKeys) seenKeys.clear();
+  for (const ev of events) seenKeys.add(getOpenCodeLogEventKey(ev));
+}
+
+export function collectUnseenOpenCodeEvents(
+  events: readonly OpenCodeLogEvent[],
+  seenKeys: Set<string>,
+  maxSeenKeys = MAX_LOG_SEEN_KEYS,
+): OpenCodeLogEvent[] {
+  if (events.length === 0) return [];
+  if (seenKeys.size > maxSeenKeys) seenKeys.clear();
+  const fresh = filterUnseenOpenCodeEvents(events, seenKeys);
+  markOpenCodeEventsSeen(fresh, seenKeys, maxSeenKeys);
+  return fresh;
 }
 
 export function replaceDiagnosticSnapshot(
@@ -408,4 +536,24 @@ export function replaceDiagnosticSnapshot(
 ): FreeKitLogEntry[] {
   const refreshed = new Set(refreshedProviders);
   return [...previous.filter((entry) => !refreshed.has(entry.provider_id)), ...incoming];
+}
+
+export interface LogClearWatermark {
+  readonly clearedAtMs: number;
+  readonly clearedKeys: ReadonlySet<string>;
+}
+
+export function filterEntriesAfterClear(
+  entries: readonly FreeKitLogEntry[],
+  watermark: LogClearWatermark | null,
+): FreeKitLogEntry[] {
+  if (!watermark) return [...entries];
+  return entries.filter((entry) => {
+    if (watermark.clearedKeys.has(getLogEntryKey(entry))) return false;
+    const entryMs = Date.parse(entry.time || "");
+    if (Number.isFinite(entryMs) && entryMs <= watermark.clearedAtMs) {
+      return false;
+    }
+    return true;
+  });
 }

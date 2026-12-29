@@ -264,12 +264,16 @@ export function formatLogFieldsPreview(
     if (val === null || val === undefined) {
       text = "null";
     } else if (typeof val === "string") {
-      const compact = val.replace(/\s+/g, " ").trim();
+      const sample = val.length > 512 ? val.slice(0, 512) : val;
+      const compact = sample.replace(/\s+/g, " ").trim();
       text = compact.length > 48 ? `${compact.slice(0, 48)}…` : compact;
     } else if (typeof val === "number" || typeof val === "boolean") {
       text = String(val);
     } else {
-      const rawJson = JSON.stringify(val);
+      const rawJson =
+        JSON.stringify(val, (_key, value) =>
+          typeof value === "string" && value.length > 512 ? value.slice(0, 512) : value,
+        ) ?? "";
       text = rawJson.length > 48 ? `${rawJson.slice(0, 48)}…` : rawJson;
     }
 

@@ -97,6 +97,14 @@ func (h *LogBroker) Publish(event LogEvent) {
 	h.mu.Unlock()
 }
 
+// LatestSequence returns the highest sequence number published so far in O(1).
+func (h *LogBroker) LatestSequence() uint64 {
+	h.mu.RLock()
+	latest := h.next
+	h.mu.RUnlock()
+	return latest
+}
+
 // Recent returns the buffered events with a sequence number above after, at
 // most limit of the newest (the whole buffer when limit is out of range). The
 // second result reports a gap: events following after have already been
