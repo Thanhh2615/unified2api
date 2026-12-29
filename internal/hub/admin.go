@@ -419,6 +419,7 @@ func (s *AdminServer) buildHandler() http.Handler {
 	mux.Handle("POST /api/hub/bridge/scan-local", withCSRF(s.handleBridgeScanLocal))
 	mux.HandleFunc("OPTIONS /api/hub/bridge/health", s.handleBridgePreflight)
 	mux.HandleFunc("GET /api/hub/bridge/health", s.handleBridgeHealth)
+	mux.HandleFunc("POST /api/hub/bridge/health", s.handleBridgeHealth)
 	mux.HandleFunc("OPTIONS /api/hub/bridge/pair", s.handleBridgePreflight)
 	mux.HandleFunc("POST /api/hub/bridge/pair", s.handleBridgePair)
 	mux.HandleFunc("OPTIONS /api/hub/bridge/revoke", s.handleBridgePreflight)

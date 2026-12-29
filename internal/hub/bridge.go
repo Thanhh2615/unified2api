@@ -388,6 +388,28 @@ func (b *BridgeBroker) verifyTokenDetail(origin, bearerToken string) (bridgeToke
 	return bridgeTokenMatch{}, false
 }
 
+func (b *BridgeBroker) verifyTokenDetailByBearer(bearerToken string) (bridgeTokenMatch, bool) {
+	trimmed := strings.ToLower(strings.TrimSpace(bearerToken))
+	if !bridgeHex64Re.MatchString(trimmed) {
+		return bridgeTokenMatch{}, false
+	}
+	gotHash := []byte(sha256Hex(trimmed))
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	nowStr := b.nowFn().UTC().Format(time.RFC3339)
+	for i := range b.tokens {
+		if subtle.ConstantTimeCompare([]byte(b.tokens[i].TokenHash), gotHash) == 1 {
+			b.tokens[i].LastSeenAt = nowStr
+			return bridgeTokenMatch{
+				ClientID: b.tokens[i].ClientID,
+				PairedAt: b.tokens[i].PairedAt,
+			}, true
+		}
+	}
+	return bridgeTokenMatch{}, false
+}
+
 func (b *BridgeBroker) VerifyToken(origin, bearerToken string) bool {
 	_, ok := b.verifyTokenDetail(origin, bearerToken)
 	return ok
@@ -806,8 +828,41 @@ func (s *AdminServer) handleBridgeDisconnect(w http.ResponseWriter, _ *http.Requ
 	writeAuthJSON(w, http.StatusOK, map[string]any{"disconnected": true})
 }
 
+// validateBridgeHealthHeaders validates /api/hub/bridge/health requests.
+// Chromium MV3 service workers omit the Origin header on GET requests to host-permission
+// loopback URLs (sending Sec-Fetch-Site: none), while always sending Origin on POST.
+// Missing Origin is permitted strictly for safe loopback GET requests when Sec-Fetch-Site
+// is empty or "none"; any present Origin must match the strict chrome-extension regex.
+func (s *AdminServer) validateBridgeHealthHeaders(w http.ResponseWriter, r *http.Request) (string, bool) {
+	w.Header().Set("Cache-Control", "no-store")
+	if !isLoopbackPeerAddr(r.RemoteAddr) {
+		writeAuthError(w, http.StatusForbidden, "forbidden_peer", "Bridge accepts loopback connections only.")
+		return "", false
+	}
+	if !isLoopbackBridgeHost(r.Host) {
+		writeAuthError(w, http.StatusForbidden, "forbidden_host", "Bridge accepts loopback hosts only.")
+		return "", false
+	}
+	origin := strings.TrimSpace(r.Header.Get(bridgeOriginHeaderName))
+	if origin == "" {
+		secFetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")))
+		if r.Method == http.MethodGet && (secFetchSite == "" || secFetchSite == "none") {
+			return "", true
+		}
+		writeAuthError(w, http.StatusForbidden, "forbidden_origin", "Bridge accepts paired browser extension origins only.")
+		return "", false
+	}
+	if !bridgeExtOriginRe.MatchString(origin) {
+		writeAuthError(w, http.StatusForbidden, "forbidden_origin", "Bridge accepts paired browser extension origins only.")
+		return "", false
+	}
+	w.Header().Set("Access-Control-Allow-Origin", origin)
+	w.Header().Set("Vary", "Origin")
+	return origin, true
+}
+
 func (s *AdminServer) handleBridgeHealth(w http.ResponseWriter, r *http.Request) {
-	origin, ok := s.validateBridgeRequestHeaders(w, r)
+	origin, ok := s.validateBridgeHealthHeaders(w, r)
 	if !ok {
 		return
 	}
@@ -816,7 +871,15 @@ func (s *AdminServer) handleBridgeHealth(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	bearer, hasBearer := extractBridgeBearer(r)
-	match, valid := s.bridge.verifyTokenDetail(origin, bearer)
+	var (
+		match bridgeTokenMatch
+		valid bool
+	)
+	if origin != "" {
+		match, valid = s.bridge.verifyTokenDetail(origin, bearer)
+	} else {
+		match, valid = s.bridge.verifyTokenDetailByBearer(bearer)
+	}
 	if !hasBearer || !valid {
 		writeAuthError(w, http.StatusUnauthorized, "unauthorized", "Invalid or revoked bridge token.")
 		return

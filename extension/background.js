@@ -1,5 +1,8 @@
 "use strict";
 
+if (typeof importScripts === "function" && typeof U2AI18n === "undefined") {
+  importScripts("i18n.js");
+}
 if (typeof importScripts === "function" && typeof U2AKeyPatterns === "undefined") {
   importScripts("key-patterns.js");
 }
@@ -20,7 +23,34 @@ const REVOKE_TIMEOUT_MS = 5000;
 // message contract changes. Chrome keeps the previously registered service worker alive
 // while popup.html/popup.js are re-read from disk, so without this handshake a new popup
 // talking to an old worker only surfaces as "Unknown message type."
-const PROTOCOL_VERSION = 4;
+const PROTOCOL_VERSION = 5;
+
+function getI18n() {
+  return typeof U2AI18n !== "undefined" ? U2AI18n : null;
+}
+
+function resolveLang(raw) {
+  const i18n = getI18n();
+  if (i18n) {
+    if (raw === "en" || raw === "vi") return raw;
+    return i18n.detectDefaultLang();
+  }
+  return raw === "en" ? "en" : "vi";
+}
+
+function tr(lang, key, args) {
+  const i18n = getI18n();
+  return i18n ? i18n.t(lang, key, args) : key;
+}
+
+async function getCurrentLang() {
+  try {
+    const data = await chrome.storage.local.get(["lang"]);
+    return resolveLang(data.lang);
+  } catch {
+    return resolveLang("");
+  }
+}
 
 let sessionGen = 0;
 let claudeSyncInFlight = null;
@@ -133,6 +163,7 @@ async function loadState() {
     "lastError",
     "recentSyncs",
     "theme",
+    "lang",
   ]);
   const hasToken = typeof data.token === "string" && data.token.length === 64;
   let connectionState = typeof data.connectionState === "string" ? data.connectionState : "";
@@ -178,6 +209,7 @@ async function loadState() {
     lastError: typeof data.lastError === "string" ? data.lastError : "",
     recentSyncs: Array.isArray(data.recentSyncs) ? data.recentSyncs : [],
     theme: data.theme === "light" || data.theme === "dark" ? data.theme : "system",
+    lang: resolveLang(data.lang),
   };
 }
 
@@ -211,6 +243,7 @@ function publicStateView(state) {
     lastError: state.lastError,
     recentSyncs: state.recentSyncs,
     theme: state.theme,
+    lang: state.lang,
   };
 }
 
@@ -249,9 +282,10 @@ async function bridgeFetch(url, options, timeoutMs) {
   }
 }
 
-async function handleRevokedOnServer(gen) {
+async function handleRevokedOnServer(gen, lang) {
   if (gen !== sessionGen) return;
   sessionGen++;
+  const activeLang = lang || (await getCurrentLang());
   await chrome.storage.local.remove([
     "token",
     "pairedAt",
@@ -265,7 +299,7 @@ async function handleRevokedOnServer(gen) {
     geminiStatus: "unknown",
     chatgptStatus: "unknown",
     codebuddyStatus: "unknown",
-    lastError: "Phiên ghép nối đã bị thu hồi trên Unified2API. Hãy tạo mã ghép nối mới.",
+    lastError: tr(activeLang, "msg.revoked"),
   });
   await updateBadge(true);
 }
@@ -273,24 +307,25 @@ async function handleRevokedOnServer(gen) {
 async function checkHealthInternal() {
   const gen = sessionGen;
   const state = await loadState();
+  const lang = state.lang;
   if (!state.token) {
     return publicStateView(state);
   }
+  const healthUrl = `${state.bridgeUrl}/api/hub/bridge/health`;
+  const headers = { Authorization: `Bearer ${state.token}` };
   let res;
   try {
-    res = await bridgeFetch(
-      `${state.bridgeUrl}/api/hub/bridge/health`,
-      {
-        method: "GET",
-        headers: { Authorization: `Bearer ${state.token}` },
-      },
-      REVOKE_TIMEOUT_MS,
-    );
+    // Prefer POST so Chromium MV3 service workers always attach the Origin header
+    // (GET to host-permission loopback URLs omits Origin). Fall back to GET for older servers.
+    res = await bridgeFetch(healthUrl, { method: "POST", headers }, REVOKE_TIMEOUT_MS);
+    if (res.status === 404 || res.status === 405) {
+      res = await bridgeFetch(healthUrl, { method: "GET", headers }, REVOKE_TIMEOUT_MS);
+    }
   } catch {
     if (gen === sessionGen) {
       await chrome.storage.local.set({
         connectionState: "offline",
-        lastError: `Không kết nối được tới ${state.bridgeUrl}. Kiểm tra Unified2API đang chạy.`,
+        lastError: tr(lang, "msg.offline", [state.bridgeUrl]),
       });
     }
     return publicStateView(await loadState());
@@ -301,7 +336,7 @@ async function checkHealthInternal() {
   }
 
   if (res.status === 401) {
-    await handleRevokedOnServer(gen);
+    await handleRevokedOnServer(gen, lang);
     return publicStateView(await loadState());
   }
 
@@ -318,9 +353,13 @@ async function checkHealthInternal() {
   }
 
   if (!res.ok || !data.ok) {
+    const errCode = data && data.error && typeof data.error.code === "string" ? data.error.code : "";
+    const detail = errCode || (data && data.error && typeof data.error.message === "string" ? data.error.message : "");
     await chrome.storage.local.set({
       connectionState: "offline",
-      lastError: `Bridge phản hồi HTTP ${res.status}.`,
+      lastError: detail
+        ? tr(lang, "msg.healthHttpDetail", [res.status, detail])
+        : tr(lang, "msg.healthHttpError", [res.status]),
     });
     return publicStateView(await loadState());
   }
@@ -348,11 +387,12 @@ function checkHealth() {
 async function postBridgeSync(payload) {
   const gen = sessionGen;
   const state = await loadState();
+  const lang = state.lang;
   if (!state.token) {
     return {
       ok: false,
       status: "unpaired",
-      message: "Extension chưa được ghép nối với Unified2API.",
+      message: tr(lang, "msg.unpaired"),
     };
   }
   let res;
@@ -370,7 +410,7 @@ async function postBridgeSync(payload) {
       FETCH_TIMEOUT_MS,
     );
   } catch {
-    const msg = `Không kết nối được tới ${state.bridgeUrl}. Hãy kiểm tra Unified2API đang chạy.`;
+    const msg = tr(lang, "msg.offline", [state.bridgeUrl]);
     if (gen === sessionGen) {
       await chrome.storage.local.set({ connectionState: "offline", lastError: msg });
     }
@@ -378,7 +418,7 @@ async function postBridgeSync(payload) {
   }
 
   if (gen !== sessionGen) {
-    return { ok: false, status: "stale", message: "Phiên đã thay đổi, hãy thử lại." };
+    return { ok: false, status: "stale", message: tr(lang, "msg.sessionChanged") };
   }
 
   let data = {};
@@ -389,11 +429,11 @@ async function postBridgeSync(payload) {
   }
 
   if (res.status === 401) {
-    await handleRevokedOnServer(gen);
+    await handleRevokedOnServer(gen, lang);
     return {
       ok: false,
       status: "revoked",
-      message: "Phiên ghép nối đã bị thu hồi trên Unified2API. Hãy tạo mã ghép nối mới.",
+      message: tr(lang, "msg.revoked"),
     };
   }
 
@@ -408,7 +448,7 @@ async function postBridgeSync(payload) {
     const msg =
       (data && data.error && data.error.message) ||
       data.message ||
-      `Đồng bộ thất bại (HTTP ${res.status}).`;
+      tr(lang, "msg.syncFailed", [res.status]);
     await chrome.storage.local.set({ lastError: msg });
     return { ok: false, status: data.status || "failed", message: msg };
   }
@@ -420,8 +460,9 @@ async function postBridgeSync(payload) {
 async function syncClaudeCookieInternal(force) {
   const gen = sessionGen;
   const state = await loadState();
+  const lang = state.lang;
   if (!state.token) {
-    return { ok: false, status: "unpaired", message: "Chưa ghép nối với Unified2API." };
+    return { ok: false, status: "unpaired", message: tr(lang, "msg.unpairedShort") };
   }
   let cookie = null;
   try {
@@ -430,7 +471,7 @@ async function syncClaudeCookieInternal(force) {
       name: "sessionKey",
     });
   } catch {
-    return { ok: false, status: "failed", message: "Không đọc được cookie của claude.ai." };
+    return { ok: false, status: "failed", message: tr(lang, "msg.claudeCookieErr") };
   }
 
   const value = cookie && typeof cookie.value === "string" ? cookie.value.trim() : "";
@@ -442,7 +483,7 @@ async function syncClaudeCookieInternal(force) {
     return {
       ok: false,
       status: "needs_login",
-      message: "Chưa đăng nhập claude.ai trên trình duyệt này.",
+      message: tr(lang, "msg.claudeNeedsLogin"),
     };
   }
 
@@ -582,15 +623,16 @@ function isGenericGeminiLabel(label) {
 async function syncGeminiCookieInternal(force, overrides) {
   const gen = sessionGen;
   const state = await loadState();
+  const lang = state.lang;
   if (!state.token) {
-    return { ok: false, status: "unpaired", message: "Chưa ghép nối với Unified2API." };
+    return { ok: false, status: "unpaired", message: tr(lang, "msg.unpairedShort") };
   }
 
   let rawCookies = [];
   try {
     rawCookies = await chrome.cookies.getAll({ url: "https://gemini.google.com/" });
   } catch {
-    return { ok: false, status: "failed", message: "Không đọc được cookie của gemini.google.com." };
+    return { ok: false, status: "failed", message: tr(lang, "msg.geminiCookieErr") };
   }
 
   const summary = U2AKeyPatterns.summarizeGeminiCookies(rawCookies);
@@ -619,20 +661,18 @@ async function syncGeminiCookieInternal(force, overrides) {
       has1PSIDTS: summary.has1PSIDTS,
       hasOSID: summary.hasOSID,
       hasSID: summary.hasSID,
-      message: `Chưa đăng nhập gemini.google.com (thiếu ${missingSession.join(" và ")}). Hãy đăng nhập gemini.google.com trên trình duyệt này rồi đồng bộ lại.`,
+      message: tr(lang, "msg.geminiNeedsLogin", [missingSession.join(lang === "en" ? " and " : " và ")]),
     };
   }
 
   const warnings = [];
   if (!summary.hasOSID) {
-    warnings.push("Thiếu cookie OSID trên gemini.google.com — một số tính năng tạo ảnh/media có thể lỗi.");
+    warnings.push(tr(lang, "msg.geminiWarnOsid"));
   }
   if (!summary.hasSID) {
     // Google marks SID/HSID/APISID/SIDCC as non-Secure; Chrome only hands them to an
     // extension that also holds http:// host permissions.
-    warnings.push(
-      'Thiếu cookie SID (Google chặn cookie không Secure) — mở edge://extensions hoặc chrome://extensions, bấm "Tải lại" cho Unified2API Bridge để cấp quyền cookie http://google.com/*, rồi đồng bộ lại.',
-    );
+    warnings.push(tr(lang, "msg.geminiWarnSid"));
   }
   const geminiWarning = warnings.join(" ");
 
@@ -694,7 +734,7 @@ async function syncGeminiCookieInternal(force, overrides) {
       // so a partial jar is saved (missing_osid) with the provider still off.
       effectiveWarning = [
         geminiWarning,
-        "Gemini đã được lưu nhưng chưa thể tự bật provider vì thiếu cookie OSID — hãy mở gemini.google.com khi đã đăng nhập rồi đồng bộ lại để bổ sung OSID.",
+        tr(lang, "msg.geminiSavedNoOsid"),
       ]
         .filter(Boolean)
         .join(" ");
@@ -887,8 +927,9 @@ function readChatGPTAccessTokenFromPayload(parsed) {
 async function syncChatGPTSessionInternal(force, opts) {
   const gen = sessionGen;
   const state = await loadState();
+  const lang = state.lang;
   if (!state.token) {
-    return { ok: false, status: "unpaired", message: "Chưa ghép nối với Unified2API." };
+    return { ok: false, status: "unpaired", message: tr(lang, "msg.unpairedShort") };
   }
 
   const cookies = await collectCookiesBySpecs([
@@ -963,10 +1004,10 @@ async function syncChatGPTSessionInternal(force, opts) {
     }
     const msg =
       lastHttpStatus === 403
-        ? "chatgpt.com trả HTTP 403 (Cloudflare hoặc phiên hết hạn). Hãy mở lại tab chatgpt.com đã vượt kiểm tra rồi bấm Đồng bộ."
+        ? tr(lang, "msg.chatgpt403")
         : hasSessionCookie
-          ? "Không lấy được accessToken từ phiên nền. Hãy mở tab chatgpt.com đang đăng nhập rồi bấm Đồng bộ."
-          : "Chưa đăng nhập chatgpt.com trên trình duyệt này.";
+          ? tr(lang, "msg.chatgptNoToken")
+          : tr(lang, "msg.chatgptNeedsLogin");
     return { ok: false, status: "needs_login", message: msg };
   }
 
@@ -1029,8 +1070,9 @@ function scheduleChatGPTSyncSoon() {
 async function syncCodeBuddySessionInternal(force, opts) {
   const gen = sessionGen;
   const state = await loadState();
+  const lang = state.lang;
   if (!state.token) {
-    return { ok: false, status: "unpaired", message: "Chưa ghép nối với Unified2API." };
+    return { ok: false, status: "unpaired", message: tr(lang, "msg.unpairedShort") };
   }
 
   const allCookies = await collectCookiesBySpecs([
@@ -1110,13 +1152,13 @@ async function syncCodeBuddySessionInternal(force, opts) {
     );
     const offlineSuffix =
       currentView && currentView.connectionState === "offline"
-        ? ` (Lưu ý: Unified2API tại ${state.bridgeUrl} đang ngoại tuyến.)`
+        ? tr(lang, "msg.cbOfflineSuffix", [state.bridgeUrl])
         : "";
     const baseMsg = isCliCallback
-      ? "Trang /started?platform=CLI chỉ xác nhận cho phiên CLI đã mở luồng này; trình duyệt không lưu accessToken vào cookie hoặc storage. Hãy bấm 'Đăng nhập CodeBuddy OAuth (1 chạm)' bên dưới (hoặc dán tệp ~/.codebuddy/.info / khóa ck_...)."
+      ? tr(lang, "msg.cbCliCallback")
       : hasWebSessionOnly
-        ? "WorkBuddy Web dùng cookie phiên HttpOnly nên không thể đồng bộ trực tiếp sang CodeBuddy CLI API (tránh lỗi 401). Hãy bấm 'Đăng nhập CodeBuddy OAuth (1 chạm)' bên dưới để kết nối tài khoản đúng chuẩn, hoặc dán tệp ~/.codebuddy/.info / khóa ck_..."
-        : "Chưa tìm thấy token CodeBuddy đang đăng nhập. Hãy bấm 'Đăng nhập CodeBuddy OAuth (1 chạm)' bên dưới hoặc dán tệp ~/.codebuddy/.info / khóa ck_...";
+        ? tr(lang, "msg.cbWebSessionOnly")
+        : tr(lang, "msg.cbNotFound");
     return {
       ok: false,
       status: "needs_login",
@@ -1180,16 +1222,17 @@ function scheduleCodeBuddySyncSoon() {
 }
 
 async function handlePair(bridgeUrlInput, codeInput) {
+  const lang = await getCurrentLang();
   const bridgeUrl = normalizeBridgeUrl(bridgeUrlInput);
   if (!bridgeUrl) {
     return {
       ok: false,
-      message: "Địa chỉ Bridge chỉ chấp nhận http://127.0.0.1:<port> hoặc http://localhost:<port>.",
+      message: tr(lang, "pair.errUrl"),
     };
   }
   const code = String(codeInput || "").trim().toLowerCase();
   if (!/^[a-f0-9]{64}$/.test(code)) {
-    return { ok: false, message: "Mã ghép nối phải gồm đúng 64 ký tự hex." };
+    return { ok: false, message: tr(lang, "pair.errCode") };
   }
   const clientId = await ensureClientId();
 
@@ -1211,7 +1254,7 @@ async function handlePair(bridgeUrlInput, codeInput) {
   } catch {
     return {
       ok: false,
-      message: `Không kết nối được tới ${bridgeUrl}. Hãy kiểm tra Unified2API đang chạy.`,
+      message: tr(lang, "msg.offline", [bridgeUrl]),
     };
   }
 
@@ -1226,7 +1269,7 @@ async function handlePair(bridgeUrlInput, codeInput) {
     const msg =
       (data && data.error && data.error.message) ||
       data.message ||
-      "Mã ghép nối không hợp lệ, đã dùng hoặc hết hạn.";
+      tr(lang, "pair.errInvalid");
     return { ok: false, message: msg };
   }
 
@@ -1253,7 +1296,7 @@ async function handlePair(bridgeUrlInput, codeInput) {
   await syncCodeBuddySession(true);
   const currentState = await loadState();
   if (!currentState.token) {
-    return { ok: false, message: currentState.lastError || "Phiên vừa ghép đã bị thu hồi." };
+    return { ok: false, message: currentState.lastError || tr(lang, "pair.errRevoked") };
   }
 
   return {
@@ -1266,6 +1309,7 @@ async function handlePair(bridgeUrlInput, codeInput) {
 
 async function handleDisconnect(forceLocal) {
   const state = await loadState();
+  const lang = state.lang;
   let serverRevoked = true;
   let warning = "";
 
@@ -1285,14 +1329,14 @@ async function handleDisconnect(forceLocal) {
           return {
             ok: false,
             serverRevoked: false,
-            message: `Máy chủ không thể thu hồi phiên (HTTP ${res.status}). Hãy thử lại hoặc ngắt trực tiếp từ WebUI.`,
+            message: tr(lang, "msg.disconnectHttp", [res.status]),
           };
         }
-        warning = `Máy chủ trả HTTP ${res.status} — đã ngắt cục bộ, hãy ngắt thêm trên WebUI.`;
+        warning = tr(lang, "msg.disconnectHttpLocal", [res.status]);
       }
     } catch {
       serverRevoked = false;
-      warning = "Máy chủ đang ngoại tuyến — chỉ mới ngắt cục bộ trên trình duyệt; hãy ngắt thêm trên WebUI khi máy chủ mở lại.";
+      warning = tr(lang, "msg.disconnectOffline");
     }
   }
 
@@ -1426,6 +1470,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   }
 
   (async () => {
+    const lang = await getCurrentLang();
     switch (message.type) {
       case "GET_STATE": {
         const state = await loadState();
@@ -1442,6 +1487,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           message.theme === "light" || message.theme === "dark" ? message.theme : "system";
         await chrome.storage.local.set({ theme: nextTheme });
         sendResponse({ ok: true, theme: nextTheme });
+        return;
+      }
+      case "SET_LANG": {
+        const nextLang = message.lang === "en" ? "en" : "vi";
+        await chrome.storage.local.set({ lang: nextLang });
+        sendResponse({ ok: true, lang: nextLang });
         return;
       }
       case "PAIR": {
@@ -1511,11 +1562,12 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
           ok: false,
           code: "unknown_message_type",
           receivedType: message.type,
-          message: `Nền tiện ích đang chạy bản cũ nên không hỗ trợ "${message.type}". Hãy mở edge://extensions hoặc chrome://extensions và bấm "Tải lại" cho Unified2API Bridge.`,
+          message: tr(lang, "msg.unknownType", [message.type]),
         });
     }
-  })().catch(() => {
-    sendResponse({ ok: false, message: "Lỗi nội bộ của tiện ích." });
+  })().catch(async () => {
+    const lang = await getCurrentLang();
+    sendResponse({ ok: false, message: tr(lang, "msg.internalError") });
   });
 
   return true;

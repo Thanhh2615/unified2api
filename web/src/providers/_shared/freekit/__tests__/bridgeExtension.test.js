@@ -7,10 +7,12 @@ const require = createRequire(import.meta.url);
 const extDirUrl = new URL("../../../../../../extension/", import.meta.url);
 const manifestUrl = new URL("manifest.json", extDirUrl);
 const patternsPath = fileURLToPath(new URL("key-patterns.js", extDirUrl));
+const i18nPath = fileURLToPath(new URL("i18n.js", extDirUrl));
 const popupSource = readFileSync(fileURLToPath(new URL("popup.js", extDirUrl)), "utf8");
 const popupHtml = readFileSync(fileURLToPath(new URL("popup.html", extDirUrl)), "utf8");
 const popupCss = readFileSync(fileURLToPath(new URL("popup.css", extDirUrl)), "utf8");
 const keyPatterns = require(patternsPath);
+const extI18n = require(i18nPath);
 
 function makeTestJwt(claims) {
   const hdr = Buffer.from(JSON.stringify({ alg: "RS256", typ: "JWT" })).toString("base64url");
@@ -67,21 +69,49 @@ describe("Unified2API MV3 extension manifest, font/UI hygiene, and key patterns"
     expect(manifest.version).toBe("2.2.0");
   });
 
-  it("bundles Geist woff2 font and adheres to DESIGN.md anti-slop rules in popup UI", () => {
+  it("bundles Geist woff2 font and matches Sapphire OLED / Cool Porcelain tokens with slim scrollbars", () => {
     expect(existsSync(fileURLToPath(new URL("fonts/geist.woff2", extDirUrl)))).toBe(true);
     expect(popupCss).toMatch(/@font-face[\s\S]*font-family:\s*"Geist"[\s\S]*url\("fonts\/geist\.woff2"\)/);
-    expect(popupCss).toContain("--bg: #07090d");
-    expect(popupCss).toContain("--surface: #11151d");
-    expect(popupCss).toContain("--surface-2: #171c26");
-    expect(popupCss).toContain("--bg: #eaedf3");
+    expect(popupCss).toContain("--bg: #000000");
+    expect(popupCss).toContain("--surface: #0c0d12");
+    expect(popupCss).toContain("--surface-2: #13151d");
+    expect(popupCss).toContain("--bg: #f1f3f7");
+    expect(popupCss).toContain("scrollbar-width: thin");
+    expect(popupCss).toContain("::-webkit-scrollbar");
+    expect(popupCss).toMatch(/width:\s*5px/);
+    expect(popupCss).not.toContain("#0d9488");
+    expect(popupCss).not.toContain("#14b8a6");
     expect(popupCss).not.toContain("999px");
     expect(popupCss).not.toContain(".status-dot");
     expect(popupCss).not.toContain(".context-eyebrow");
     expect(popupHtml).not.toContain("status-dot");
     expect(popupHtml).not.toContain("context-eyebrow");
     expect(popupHtml).toContain('class="status-bar"');
+    expect(popupHtml).toContain('id="lang-btn"');
+    expect(popupHtml).toContain('id="view-tab-sessions"');
+    expect(popupHtml).toContain('id="view-tab-portals"');
+    expect(popupHtml).toContain('id="view-tab-recent"');
     expect(popupHtml).toContain("https://chatgpt.com");
     expect(popupHtml).toContain("https://www.codebuddy.ai");
+  });
+
+  it("maintains full VI/EN i18n parity with zero CJK or exclamation marks", () => {
+    const viKeys = Object.keys(extI18n.MESSAGES.vi).sort();
+    const enKeys = Object.keys(extI18n.MESSAGES.en).sort();
+    expect(viKeys).toEqual(enKeys);
+    for (const lang of ["vi", "en"]) {
+      for (const [k, val] of Object.entries(extI18n.MESSAGES[lang])) {
+        expect(val, `${lang}.${k} empty`).toBeTruthy();
+        expect(val, `${lang}.${k} exclamation`).not.toContain("!");
+        expect(val, `${lang}.${k} CJK`).not.toMatch(/[\u4e00-\u9fff]/);
+      }
+    }
+    expect(extI18n.t("en", "msg.healthHttpDetail", [403, "forbidden_origin"])).toBe(
+      "Bridge returned HTTP 403 (forbidden_origin).",
+    );
+    expect(extI18n.t("vi", "msg.healthHttpDetail", [403, "forbidden_origin"])).toBe(
+      "Bridge phản hồi HTTP 403 (forbidden_origin).",
+    );
   });
 
   it("identifies all 8 supported portals and extracts Cloudflare account ID from dashboard URLs", () => {
@@ -338,10 +368,12 @@ describe("Unified2API MV3 extension manifest, font/UI hygiene, and key patterns"
     expect(bg).toMatch(/protocolVersion:\s*PROTOCOL_VERSION/);
 
     // A stale worker is almost always an old permission set too (missing http://google.com/*),
-    // so every reload instruction must name both browser extension pages.
-    for (const source of [bg, popupSource]) {
-      expect(source).toMatch(/edge:\/\/extensions/);
-      expect(source).toMatch(/chrome:\/\/extensions/);
+    // so every reload instruction in both locales must name both browser extension pages.
+    for (const lang of ["vi", "en"]) {
+      for (const key of ["msg.staleWorker", "msg.unknownType", "msg.geminiWarnSid"]) {
+        expect(extI18n.MESSAGES[lang][key]).toMatch(/edge:\/\/extensions/);
+        expect(extI18n.MESSAGES[lang][key]).toMatch(/chrome:\/\/extensions/);
+      }
     }
 
     // The structured cookie array is what lets Go apply RFC 6265 domain filtering.
@@ -435,6 +467,7 @@ describe("Unified2API MV3 extension manifest, font/UI hygiene, and key patterns"
       };
       const listeners = [];
       const sandbox = {
+        U2AI18n: extI18n,
         U2AKeyPatterns: keyPatterns,
         URL,
         TextEncoder,
@@ -585,7 +618,7 @@ describe("Unified2API MV3 extension manifest, font/UI hygiene, and key patterns"
     expect(cliRes.status).toBe("needs_login");
     expect(cliFetchedUrls.some((u) => u.includes("/v2/plugin/auth/token"))).toBe(false);
     expect(cliRes.message).toMatch(/OAuth|\.info|ck_/);
-    expect(cliRes.message).toMatch(/ngoại tuyến/i);
+    expect(cliRes.message).toMatch(/ngoại tuyến|offline/i);
   });
 
   it("extracts ChatGPT session from nested session.accessToken and domain cookies without throwing on missing session", async () => {
@@ -604,6 +637,7 @@ describe("Unified2API MV3 extension manifest, font/UI hygiene, and key patterns"
     const posted = [];
     const listeners = [];
     const sandbox = {
+      U2AI18n: extI18n,
       U2AKeyPatterns: keyPatterns,
       URL,
       TextEncoder,
@@ -706,7 +740,7 @@ describe("Unified2API MV3 extension manifest, font/UI hygiene, and key patterns"
     expect(keyPatterns.isCodeBuddyCliCallbackUrl("https://www.codebuddy.ai/started?platform=CLI&state=abc")).toBe(true);
     expect(keyPatterns.isCodeBuddyCliCallbackUrl("https://www.codebuddy.ai/profile")).toBe(false);
     expect(keyPatterns.isCodeBuddyCliCallbackUrl("https://evil.example/started?platform=CLI&state=abc")).toBe(false);
-    expect(popupCss).toMatch(/\.card-compact\s+\.row-inline[\s\S]*flex-wrap:\s*wrap/);
+    expect(popupCss).toMatch(/\.row-inline[\s\S]*flex-wrap:\s*wrap/);
   });
 
   it("rejects Keycloak SSO identity cookies on codebuddy.ai and defaults Gemini sync label to detected Gmail", async () => {
@@ -752,6 +786,7 @@ describe("Unified2API MV3 extension manifest, font/UI hygiene, and key patterns"
     const posted = [];
     const listeners = [];
     const sandbox = {
+      U2AI18n: extI18n,
       U2AKeyPatterns: keyPatterns,
       URL,
       TextEncoder,
@@ -909,6 +944,7 @@ describe("Unified2API MV3 extension manifest, font/UI hygiene, and key patterns"
     const posted = [];
     const listeners = [];
     const sandbox = {
+      U2AI18n: extI18n,
       U2AKeyPatterns: keyPatterns,
       URL,
       TextEncoder,
@@ -1011,5 +1047,131 @@ describe("Unified2API MV3 extension manifest, font/UI hygiene, and key patterns"
     expect(res.ok).toBe(true);
     expect(posted.length).toBe(1);
     expect(JSON.parse(posted[0].value).auth.domain).toBe("www.workbuddy.ai");
+  });
+
+  it("checks bridge health with POST first, falls back to GET on 405, and localizes error codes", async () => {
+    const vm = await import("node:vm");
+    const bgCode = readFileSync(fileURLToPath(new URL("background.js", extDirUrl)), "utf8");
+    const storeData = {
+      token: "e".repeat(64),
+      bridgeUrl: "http://127.0.0.1:8081",
+      connectionState: "connected",
+      lang: "en",
+    };
+    const calls = [];
+    const listeners = [];
+    let postStatus = 405;
+    let getStatus = 200;
+    const sandbox = {
+      U2AI18n: extI18n,
+      U2AKeyPatterns: keyPatterns,
+      URL,
+      TextEncoder,
+      TextDecoder,
+      AbortController,
+      crypto: globalThis.crypto,
+      setTimeout,
+      clearTimeout,
+      console,
+      fetch: async (url, init) => {
+        calls.push({ url: String(url), method: init.method });
+        if (init.method === "POST") {
+          return {
+            ok: postStatus >= 200 && postStatus < 300,
+            status: postStatus,
+            json: async () =>
+              postStatus === 200
+                ? { ok: true, server_version: "v2.2.0" }
+                : { error: { code: "method_not_allowed", message: "Method not allowed" } },
+          };
+        }
+        return {
+          ok: getStatus >= 200 && getStatus < 300,
+          status: getStatus,
+          json: async () =>
+            getStatus === 200
+              ? { ok: true, server_version: "v2.2.0" }
+              : { error: { code: "forbidden_origin", message: "Bridge accepts paired browser extension origins only." } },
+        };
+      },
+      chrome: {
+        runtime: {
+          id: "ext-test-id",
+          getURL: (p) => `chrome-extension://ext-test-id/${p}`,
+          getManifest: () => ({ version: "2.2.0" }),
+          onInstalled: { addListener: () => {} },
+          onStartup: { addListener: () => {} },
+          onMessage: { addListener: (fn) => listeners.push(fn) },
+        },
+        storage: {
+          local: {
+            setAccessLevel: async () => {},
+            get: async (keys) => {
+              const out = {};
+              for (const k of keys) if (k in storeData) out[k] = storeData[k];
+              return out;
+            },
+            set: async (obj) => Object.assign(storeData, obj),
+            remove: async (keys) => {
+              for (const k of keys) delete storeData[k];
+            },
+          },
+        },
+        alarms: { get: async () => null, create: async () => {}, onAlarm: { addListener: () => {} } },
+        action: { setBadgeBackgroundColor: async () => {}, setBadgeText: async () => {} },
+        cookies: { get: async () => null, getAll: async () => [], onChanged: { addListener: () => {} } },
+        tabs: { query: async () => [], onUpdated: { addListener: () => {} } },
+        scripting: { executeScript: async () => [] },
+      },
+    };
+    vm.runInNewContext(bgCode, sandbox);
+
+    const send = (msg) =>
+      new Promise((resolve) => {
+        listeners[0](
+          msg,
+          { id: "ext-test-id", url: "chrome-extension://ext-test-id/popup.html" },
+          resolve,
+        );
+      });
+
+    // 1. Old server returns 404 (catch-all /api/) or 405 for POST -> falls back to GET and succeeds
+    const fallback404Res = await send({ type: "CHECK_HEALTH" });
+    expect(calls).toEqual([
+      { url: "http://127.0.0.1:8081/api/hub/bridge/health", method: "POST" },
+      { url: "http://127.0.0.1:8081/api/hub/bridge/health", method: "GET" },
+    ]);
+    expect(fallback404Res.connectionState).toBe("connected");
+    expect(fallback404Res.lang).toBe("en");
+
+    calls.length = 0;
+    postStatus = 404;
+    const fallbackRes = await send({ type: "CHECK_HEALTH" });
+    expect(calls).toEqual([
+      { url: "http://127.0.0.1:8081/api/hub/bridge/health", method: "POST" },
+      { url: "http://127.0.0.1:8081/api/hub/bridge/health", method: "GET" },
+    ]);
+    expect(fallbackRes.connectionState).toBe("connected");
+    expect(fallbackRes.lang).toBe("en");
+
+    // 2. When health fails with 403 forbidden_origin, localized detail surfaces clearly
+    calls.length = 0;
+    getStatus = 403;
+    const failRes = await send({ type: "CHECK_HEALTH" });
+    expect(failRes.connectionState).toBe("offline");
+    expect(failRes.lastError).toBe("Bridge returned HTTP 403 (forbidden_origin).");
+
+    // 3. SET_LANG switches background error text to Vietnamese
+    await send({ type: "SET_LANG", lang: "vi" });
+    const failViRes = await send({ type: "CHECK_HEALTH" });
+    expect(failViRes.lang).toBe("vi");
+    expect(failViRes.lastError).toBe("Bridge phản hồi HTTP 403 (forbidden_origin).");
+
+    // 4. Modern server accepting POST /health completes in one POST without GET fallback
+    calls.length = 0;
+    postStatus = 200;
+    const postRes = await send({ type: "CHECK_HEALTH" });
+    expect(calls).toEqual([{ url: "http://127.0.0.1:8081/api/hub/bridge/health", method: "POST" }]);
+    expect(postRes.connectionState).toBe("connected");
   });
 });

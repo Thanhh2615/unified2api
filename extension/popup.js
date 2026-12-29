@@ -1,14 +1,12 @@
 "use strict";
 
 const patterns = globalThis.U2AKeyPatterns;
+const i18n = globalThis.U2AI18n;
 
-// Must match PROTOCOL_VERSION in background.js. Chrome keeps the old service worker
-// registered while popup.html/popup.js are re-read from disk, so the popup verifies the
-// handshake on load and reports an explicit reload instruction instead of failing silently.
-const EXPECTED_PROTOCOL_VERSION = 4;
-const STALE_WORKER_MESSAGE =
-  "Nền tiện ích đang chạy bản cũ. Mở edge://extensions hoặc chrome://extensions, bấm \"Tải lại\" cho Unified2API Bridge, rồi mở lại popup.";
+// Must match PROTOCOL_VERSION in background.js.
+const EXPECTED_PROTOCOL_VERSION = 5;
 
+const langBtn = document.getElementById("lang-btn");
 const statusPill = document.getElementById("status-pill");
 const statusText = document.getElementById("status-text");
 const alertBox = document.getElementById("alert");
@@ -47,6 +45,14 @@ const quickSendForm = document.getElementById("quick-send-form");
 const quickKeyInput = document.getElementById("quick-key-input");
 const quickSendBtn = document.getElementById("quick-send-btn");
 
+const viewTabSessions = document.getElementById("view-tab-sessions");
+const viewTabPortals = document.getElementById("view-tab-portals");
+const viewTabRecent = document.getElementById("view-tab-recent");
+const panelSessions = document.getElementById("panel-sessions");
+const panelPortals = document.getElementById("panel-portals");
+const panelRecent = document.getElementById("panel-recent");
+const recentCountEl = document.getElementById("recent-count");
+
 const claudeBar = document.getElementById("claude-bar");
 const claudeStatusBadge = document.getElementById("claude-status-badge");
 const claudeMeta = document.getElementById("claude-meta");
@@ -76,13 +82,67 @@ const syncCodeBuddyMiniBtn = document.getElementById("sync-codebuddy-mini-btn");
 const openWebuiConnectedBtn = document.getElementById("open-webui-connected-btn");
 const recentListEl = document.getElementById("recent-list");
 const connectedUrlEl = document.getElementById("connected-url");
+const serverVersionEl = document.getElementById("server-version");
 const checkHealthBtn = document.getElementById("check-health-btn");
 const disconnectBtn = document.getElementById("disconnect-btn");
 
 let currentState = null;
 let activeTabInfo = { tabId: null, url: "", portal: null };
 let pendingCfCandidate = null;
-let currentTheme = "system";
+let currentTheme = "dark";
+let currentLang = i18n ? i18n.detectDefaultLang() : "vi";
+let lastCandidates = [];
+
+function t(key, args) {
+  return i18n ? i18n.t(currentLang, key, args) : key;
+}
+
+function applyStaticI18n() {
+  document.documentElement.lang = currentLang;
+  document.title = t("app.title");
+  if (langBtn) {
+    langBtn.textContent = currentLang.toUpperCase();
+  }
+  const textEls = document.querySelectorAll("[data-i18n]");
+  for (let i = 0; i < textEls.length; i++) {
+    const key = textEls[i].getAttribute("data-i18n");
+    if (key) textEls[i].textContent = t(key);
+  }
+  const placeholderEls = document.querySelectorAll("[data-i18n-placeholder]");
+  for (let i = 0; i < placeholderEls.length; i++) {
+    const key = placeholderEls[i].getAttribute("data-i18n-placeholder");
+    if (key) placeholderEls[i].setAttribute("placeholder", t(key));
+  }
+  const titleEls = document.querySelectorAll("[data-i18n-title]");
+  for (let i = 0; i < titleEls.length; i++) {
+    const key = titleEls[i].getAttribute("data-i18n-title");
+    if (key) titleEls[i].setAttribute("title", t(key));
+  }
+  const ariaEls = document.querySelectorAll("[data-i18n-aria]");
+  for (let i = 0; i < ariaEls.length; i++) {
+    const key = ariaEls[i].getAttribute("data-i18n-aria");
+    if (key) ariaEls[i].setAttribute("aria-label", t(key));
+  }
+}
+
+function setActiveViewTab(viewName) {
+  const tabs = [
+    { name: "sessions", btn: viewTabSessions, panel: panelSessions },
+    { name: "portals", btn: viewTabPortals, panel: panelPortals },
+    { name: "recent", btn: viewTabRecent, panel: panelRecent },
+  ];
+  for (let i = 0; i < tabs.length; i++) {
+    const entry = tabs[i];
+    const selected = entry.name === viewName;
+    if (entry.btn) {
+      entry.btn.classList.toggle("active", selected);
+      entry.btn.setAttribute("aria-selected", selected ? "true" : "false");
+    }
+    if (entry.panel) {
+      entry.panel.classList.toggle("hidden", !selected);
+    }
+  }
+}
 
 function showAlert(message, tone) {
   if (!message) {
@@ -98,7 +158,8 @@ function formatTime(iso) {
   if (!iso) return "";
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return "";
-  return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+  const locale = currentLang === "en" ? "en-US" : "vi-VN";
+  return d.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit" });
 }
 
 function applyTheme(theme) {
@@ -123,11 +184,11 @@ async function sendBg(payload) {
       res.ok === false &&
       (res.code === "unknown_message_type" || res.message === "Unknown message type.")
     ) {
-      return { ...res, code: "unknown_message_type", message: STALE_WORKER_MESSAGE };
+      return { ...res, code: "unknown_message_type", message: t("msg.staleWorker") };
     }
     return res;
   } catch {
-    return { ok: false, message: "Không liên lạc được với nền tiện ích. Hãy tải lại tiện ích." };
+    return { ok: false, message: t("msg.bgUnreachable") };
   }
 }
 
@@ -152,10 +213,9 @@ function renderActiveTabCard() {
 
   if (!portal) {
     tabStatusBar.setAttribute("data-tone", "neutral");
-    tabTitle.textContent = "Dán key từ Clipboard hoặc nhập nhanh";
+    tabTitle.textContent = t("tab.idleTitle");
     tabProviderBadge.classList.add("hidden");
-    tabHint.textContent =
-      "Mở một cổng hỗ trợ (Gemini, Claude.ai, ChatGPT, CodeBuddy, OpenRouter, Cloudflare, NVIDIA NIM, CmdCode) để bật đồng bộ hoặc quét tab.";
+    tabHint.textContent = t("tab.idleHint");
     scanTabBtn.classList.add("hidden");
     clipboardBtn.classList.remove("hidden");
     clipboardBtn.className = "btn btn-primary grow";
@@ -166,11 +226,13 @@ function renderActiveTabCard() {
   tabTitle.textContent = portal.label;
   tabProviderBadge.textContent =
     portal.provider === "cloudflare" && portal.accountId
-      ? `Account ${portal.accountId.slice(0, 8)}…`
+      ? t("tab.portalAccount", [`${portal.accountId.slice(0, 8)}...`])
       : portal.provider;
   tabProviderBadge.className = "status-tag accent";
   tabProviderBadge.classList.remove("hidden");
-  tabHint.textContent = portal.hint;
+  const hintKey = `portal.${portal.provider}.hint`;
+  const localizedHint = t(hintKey);
+  tabHint.textContent = localizedHint !== hintKey ? localizedHint : portal.hint;
 
   if (portal.provider === "claude") {
     scanTabBtn.classList.add("hidden");
@@ -220,21 +282,25 @@ function renderActiveTabCard() {
 
 function renderState(state) {
   currentState = state;
+  if (state && (state.lang === "vi" || state.lang === "en") && state.lang !== currentLang) {
+    currentLang = state.lang;
+    applyStaticI18n();
+  }
   if (!state || state.protocolVersion !== EXPECTED_PROTOCOL_VERSION) {
-    showAlert(STALE_WORKER_MESSAGE, "warn");
+    showAlert(t("msg.staleWorker"), "warn");
   }
   const paired = Boolean(state && state.paired);
   const conn = (state && state.connectionState) || (paired ? "connected" : "unpaired");
 
   statusPill.setAttribute("data-state", conn);
   if (conn === "connected") {
-    statusText.textContent = state.serverVersion ? `Đã kết nối · ${state.serverVersion}` : "Đã kết nối";
+    statusText.textContent = t("status.connected");
   } else if (conn === "offline") {
-    statusText.textContent = "Ngoại tuyến";
+    statusText.textContent = t("status.offline");
   } else if (conn === "revoked") {
-    statusText.textContent = "Đã thu hồi";
+    statusText.textContent = t("status.revoked");
   } else {
-    statusText.textContent = "Chưa kết nối";
+    statusText.textContent = t("status.unpaired");
   }
 
   pairView.classList.toggle("hidden", paired);
@@ -244,51 +310,60 @@ function renderState(state) {
     bridgeUrlInput.value = state.bridgeUrl;
     connectedUrlEl.textContent = state.bridgeUrl;
   }
+  if (serverVersionEl) {
+    if (state && state.serverVersion && conn === "connected") {
+      serverVersionEl.textContent = state.serverVersion;
+      serverVersionEl.classList.remove("hidden");
+    } else {
+      serverVersionEl.textContent = "";
+      serverVersionEl.classList.add("hidden");
+    }
+  }
   if (state && state.theme) {
     applyTheme(state.theme);
   }
 
   // Claude status
   if (state && state.claudeStatus === "synced") {
-    setStatusRow(claudeBar, claudeStatusBadge, "ok", "Đã đồng bộ");
+    setStatusRow(claudeBar, claudeStatusBadge, "ok", t("provider.synced"));
     const timePart = state.lastClaudeSyncAt ? ` · ${formatTime(state.lastClaudeSyncAt)}` : "";
-    claudeMeta.textContent = `${state.claudeLabel || "Tài khoản Claude"}${timePart}`;
+    claudeMeta.textContent = `${state.claudeLabel || t("provider.claudeAccount")}${timePart}`;
   } else if (state && state.claudeStatus === "needs_login") {
-    setStatusRow(claudeBar, claudeStatusBadge, "warn", "Cần đăng nhập");
-    claudeMeta.textContent = "Mở claude.ai và đăng nhập để tự đồng bộ";
+    setStatusRow(claudeBar, claudeStatusBadge, "warn", t("provider.needsLogin"));
+    claudeMeta.textContent = t("provider.claudeNeedsLogin");
   } else {
-    setStatusRow(claudeBar, claudeStatusBadge, "neutral", "Tự động");
-    claudeMeta.textContent = "Tự theo dõi cookie khi đăng nhập claude.ai";
+    setStatusRow(claudeBar, claudeStatusBadge, "neutral", t("provider.auto"));
+    claudeMeta.textContent = t("provider.claudeMeta");
   }
 
   // Gemini status
   if (geminiStatusBadge) {
     if (state && state.geminiStatus === "synced") {
-      setStatusRow(geminiBar, geminiStatusBadge, "ok", "Đã đồng bộ");
+      setStatusRow(geminiBar, geminiStatusBadge, "ok", t("provider.synced"));
       const timePart = state.lastGeminiSyncAt ? ` · ${formatTime(state.lastGeminiSyncAt)}` : "";
       geminiMeta.textContent = `${state.geminiLabel || `gemini-u${state.geminiAuthuser ?? 0}`} (/u/${state.geminiAuthuser ?? 0}/)${timePart}`;
     } else if (state && state.geminiStatus === "missing_osid") {
-      setStatusRow(geminiBar, geminiStatusBadge, "warn", "Thiếu OSID");
+      setStatusRow(geminiBar, geminiStatusBadge, "warn", t("provider.missingOsid"));
       const timePart = state.lastGeminiSyncAt ? ` · ${formatTime(state.lastGeminiSyncAt)}` : "";
       geminiMeta.textContent = `${state.geminiLabel || `gemini-u${state.geminiAuthuser ?? 0}`} (/u/${state.geminiAuthuser ?? 0}/)${timePart}`;
     } else if (state && state.geminiStatus === "needs_login") {
-      setStatusRow(geminiBar, geminiStatusBadge, "warn", "Cần đăng nhập");
-      geminiMeta.textContent = "Mở gemini.google.com và đăng nhập để tự đồng bộ";
+      setStatusRow(geminiBar, geminiStatusBadge, "warn", t("provider.needsLogin"));
+      geminiMeta.textContent = t("provider.geminiNeedsLogin");
     } else if (state && state.geminiStatus === "failed") {
-      setStatusRow(geminiBar, geminiStatusBadge, "bad", "Lỗi");
-      geminiMeta.textContent = "Đồng bộ cookie Gemini thất bại";
+      setStatusRow(geminiBar, geminiStatusBadge, "bad", t("provider.error"));
+      geminiMeta.textContent = t("provider.geminiFailed");
     } else {
-      setStatusRow(geminiBar, geminiStatusBadge, "neutral", "Tự động");
-      geminiMeta.textContent = "Tự theo dõi cookie gemini.google.com";
+      setStatusRow(geminiBar, geminiStatusBadge, "neutral", t("provider.auto"));
+      geminiMeta.textContent = t("provider.geminiMeta");
     }
 
     if (geminiOsidBadge) {
       geminiOsidBadge.className = state && state.geminiHasOSID ? "status-tag ok" : "status-tag warn";
-      geminiOsidBadge.textContent = state && state.geminiHasOSID ? "OSID OK" : "Thiếu OSID";
+      geminiOsidBadge.textContent = state && state.geminiHasOSID ? t("provider.geminiOsidOk") : t("provider.geminiOsidMissing");
     }
     if (gemini1psidtsBadge) {
       gemini1psidtsBadge.className = state && state.geminiHas1PSIDTS ? "status-tag ok" : "status-tag";
-      gemini1psidtsBadge.textContent = state && state.geminiHas1PSIDTS ? "1PSIDTS OK" : "Thiếu 1PSIDTS";
+      gemini1psidtsBadge.textContent = state && state.geminiHas1PSIDTS ? t("provider.gemini1psidtsOk") : t("provider.gemini1psidtsMissing");
     }
     if (geminiOsidWarning) {
       if (state && state.geminiWarning) {
@@ -321,36 +396,36 @@ function renderState(state) {
   // ChatGPT status
   if (chatgptStatusBadge) {
     if (state && state.chatgptStatus === "synced") {
-      setStatusRow(chatgptBar, chatgptStatusBadge, "ok", "Đã đồng bộ");
+      setStatusRow(chatgptBar, chatgptStatusBadge, "ok", t("provider.synced"));
       const timePart = state.lastChatGPTSyncAt ? ` · ${formatTime(state.lastChatGPTSyncAt)}` : "";
-      chatgptMeta.textContent = `${state.chatgptLabel || "Tài khoản ChatGPT"}${timePart}`;
+      chatgptMeta.textContent = `${state.chatgptLabel || t("provider.chatgptAccount")}${timePart}`;
     } else if (state && state.chatgptStatus === "needs_login") {
-      setStatusRow(chatgptBar, chatgptStatusBadge, "warn", "Cần đăng nhập");
-      chatgptMeta.textContent = "Mở chatgpt.com đang đăng nhập rồi bấm Đồng bộ";
+      setStatusRow(chatgptBar, chatgptStatusBadge, "warn", t("provider.needsLogin"));
+      chatgptMeta.textContent = t("provider.chatgptNeedsLogin");
     } else if (state && state.chatgptStatus === "failed") {
-      setStatusRow(chatgptBar, chatgptStatusBadge, "bad", "Lỗi");
-      chatgptMeta.textContent = "Đồng bộ phiên ChatGPT thất bại";
+      setStatusRow(chatgptBar, chatgptStatusBadge, "bad", t("provider.error"));
+      chatgptMeta.textContent = t("provider.chatgptFailed");
     } else {
-      setStatusRow(chatgptBar, chatgptStatusBadge, "neutral", "Tự động");
-      chatgptMeta.textContent = "Tự theo dõi phiên chatgpt.com";
+      setStatusRow(chatgptBar, chatgptStatusBadge, "neutral", t("provider.auto"));
+      chatgptMeta.textContent = t("provider.chatgptMeta");
     }
   }
 
   // CodeBuddy status
   if (codebuddyStatusBadge) {
     if (state && state.codebuddyStatus === "synced") {
-      setStatusRow(codebuddyBar, codebuddyStatusBadge, "ok", "Đã đồng bộ");
+      setStatusRow(codebuddyBar, codebuddyStatusBadge, "ok", t("provider.synced"));
       const timePart = state.lastCodeBuddySyncAt ? ` · ${formatTime(state.lastCodeBuddySyncAt)}` : "";
-      codebuddyMeta.textContent = `${state.codebuddyLabel || "Tài khoản CodeBuddy"}${timePart}`;
+      codebuddyMeta.textContent = `${state.codebuddyLabel || t("provider.codebuddyAccount")}${timePart}`;
     } else if (state && state.codebuddyStatus === "needs_login") {
-      setStatusRow(codebuddyBar, codebuddyStatusBadge, "warn", "Cần đăng nhập");
-      codebuddyMeta.textContent = "Mở codebuddy.ai / workbuddy.ai / codebuddy.cn rồi bấm Đồng bộ";
+      setStatusRow(codebuddyBar, codebuddyStatusBadge, "warn", t("provider.needsLogin"));
+      codebuddyMeta.textContent = t("provider.codebuddyNeedsLogin");
     } else if (state && state.codebuddyStatus === "failed") {
-      setStatusRow(codebuddyBar, codebuddyStatusBadge, "bad", "Lỗi");
-      codebuddyMeta.textContent = "Đồng bộ phiên CodeBuddy thất bại";
+      setStatusRow(codebuddyBar, codebuddyStatusBadge, "bad", t("provider.error"));
+      codebuddyMeta.textContent = t("provider.codebuddyFailed");
     } else {
-      setStatusRow(codebuddyBar, codebuddyStatusBadge, "neutral", "Tự động");
-      codebuddyMeta.textContent = "Theo dõi codebuddy.ai / workbuddy.ai / codebuddy.cn";
+      setStatusRow(codebuddyBar, codebuddyStatusBadge, "neutral", t("provider.auto"));
+      codebuddyMeta.textContent = t("provider.codebuddyMeta");
     }
     if (codebuddyRegionBadge) {
       if (state && state.codebuddyRegion) {
@@ -369,13 +444,16 @@ function renderState(state) {
 
   recentListEl.innerHTML = "";
   const items = Array.isArray(state && state.recentSyncs) ? state.recentSyncs : [];
+  if (recentCountEl) {
+    recentCountEl.textContent = String(items.length);
+  }
   if (items.length === 0) {
     const empty = document.createElement("li");
     empty.className = "recent-empty";
-    empty.textContent = "Chưa có key hoặc phiên nào được đồng bộ.";
+    empty.textContent = t("recent.empty");
     recentListEl.appendChild(empty);
   } else {
-    for (const item of items.slice(0, 5)) {
+    for (const item of items.slice(0, 8)) {
       const li = document.createElement("li");
       li.className = "recent-item";
 
@@ -392,16 +470,16 @@ function renderState(state) {
       const badge = document.createElement("span");
       if (item.status === "exists" || item.status === "unchanged") {
         badge.className = "status-tag";
-        badge.textContent = item.status === "exists" ? "Đã có" : "Không đổi";
+        badge.textContent = item.status === "exists" ? t("recent.exists") : t("recent.unchanged");
       } else if (item.verified === false) {
         badge.className = "status-tag warn";
-        badge.textContent = "Lỗi xác thực";
+        badge.textContent = t("recent.verifyFailed");
       } else if (item.verified === true) {
         badge.className = "status-tag ok";
-        badge.textContent = "OK";
+        badge.textContent = t("recent.ok");
       } else {
         badge.className = "status-tag ok";
-        badge.textContent = "Đã lưu";
+        badge.textContent = t("recent.saved");
       }
 
       const ts = formatTime(item.syncedAt);
@@ -421,17 +499,21 @@ function renderState(state) {
   }
 
   renderActiveTabCard();
+  if (lastCandidates.length > 0 && !candidatesBox.classList.contains("hidden")) {
+    renderCandidates(lastCandidates);
+  }
 }
 
 function renderCandidates(list) {
+  lastCandidates = Array.isArray(list) ? list : [];
   candidatesBox.innerHTML = "";
-  if (!list || list.length === 0) {
+  if (lastCandidates.length === 0) {
     candidatesBox.classList.add("hidden");
     return;
   }
   candidatesBox.classList.remove("hidden");
 
-  for (const cand of list.slice(0, 5)) {
+  for (const cand of lastCandidates.slice(0, 5)) {
     const row = document.createElement("div");
     row.className = "candidate-row";
 
@@ -448,7 +530,7 @@ function renderCandidates(list) {
     if (cand.accountId) {
       const acc = document.createElement("span");
       acc.className = "status-tag";
-      acc.textContent = cand.accountId.slice(0, 8) + "…";
+      acc.textContent = `${cand.accountId.slice(0, 8)}...`;
       top.appendChild(acc);
     }
 
@@ -462,13 +544,13 @@ function renderCandidates(list) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.className = "btn btn-accent-solid";
-    btn.textContent = "Lưu & kiểm tra";
+    btn.textContent = t("tab.saveAndVerify");
     btn.addEventListener("click", async () => {
       btn.disabled = true;
-      btn.textContent = "Đang gửi…";
+      btn.textContent = t("tab.sending");
       await submitCandidate(cand);
       btn.disabled = false;
-      btn.textContent = "Lưu & kiểm tra";
+      btn.textContent = t("tab.saveAndVerify");
     });
 
     row.appendChild(info);
@@ -487,7 +569,7 @@ function showCloudflareAccountPrompt(candidate, accounts, message) {
     for (const acc of accounts) {
       const opt = document.createElement("option");
       opt.value = acc.id;
-      opt.textContent = `${acc.name || acc.id} (${acc.id.slice(0, 8)}…)`;
+      opt.textContent = `${acc.name || acc.id} (${acc.id.slice(0, 8)}...)`;
       cfAccountSelect.appendChild(opt);
     }
     cfAccountSelect.classList.remove("hidden");
@@ -495,7 +577,7 @@ function showCloudflareAccountPrompt(candidate, accounts, message) {
   } else {
     cfAccountSelect.classList.add("hidden");
   }
-  showAlert(message || "Nhập Cloudflare Account ID để hoàn tất lưu token.", "warn");
+  showAlert(message || t("tab.cfPrompt"), "warn");
 }
 
 function hideCloudflareAccountPrompt() {
@@ -559,41 +641,48 @@ async function submitCandidate(cand) {
   hideCloudflareAccountPrompt();
 
   if (!res || !res.ok) {
-    showAlert((res && res.message) || "Không lưu được khóa.", "bad");
+    showAlert((res && res.message) || t("msg.saveFailed"), "bad");
     await refreshState(false);
     return;
   }
 
+  lastCandidates = [];
   candidatesBox.classList.add("hidden");
   quickKeyInput.value = "";
 
-  const destNote =
-    res.provider === "cmdcode" ? " (xem tại mục Command Code → Tài khoản)" : "";
+  const destNote = res.provider === "cmdcode" ? t("msg.cmdcodeNote") : "";
 
   if (res.status === "exists") {
-    showAlert(`Khóa ${res.provider} (${res.masked_key || ""}) đã có sẵn trong Unified2API.${destNote}`, "ok");
+    showAlert(t("msg.keyExists", [res.provider, res.masked_key || "", destNote]), "ok");
   } else if (res.verified === false) {
     showAlert(
-      `Đã lưu ${res.provider}, nhưng xác thực upstream thất bại: ${res.verify_error || "kiểm tra lại thông tin xác thực"}. Nhà cung cấp chưa được tự bật.${destNote}`,
+      t("msg.keyVerifyFailed", [
+        res.provider,
+        res.verify_error || t("msg.defaultVerifyErr"),
+        destNote,
+      ]),
       "warn",
     );
   } else {
     const latency = res.verify_latency_ms ? ` (${res.verify_latency_ms}ms)` : "";
-    const enabledNote = res.provider_enabled ? " · Đã bật nhà cung cấp" : "";
-    const verNote = res.verified === true ? ` · Xác thực OK${latency}` : "";
-    showAlert(`Đã lưu ${res.provider} (${res.masked_key || res.label || ""})${verNote}${enabledNote}.${destNote}`, "ok");
+    const enabledNote = res.provider_enabled ? t("msg.keyEnabled") : "";
+    const verNote = res.verified === true ? `${t("msg.keyVerified")}${latency}` : "";
+    showAlert(
+      t("msg.keySaved", [res.provider, res.masked_key || res.label || "", verNote, enabledNote, destNote]),
+      "ok",
+    );
   }
 
   await refreshState(false);
 }
 
-// Executed inside the active tab ONLY when the user explicitly clicks "Quét key trên tab này".
+// Executed inside the active tab ONLY when the user explicitly clicks scan.
 function extractTextsFromPage() {
   const chunks = [];
   const push = (val) => {
     if (typeof val !== "string") return;
-    const t = val.trim();
-    if (t.length >= 16 && t.length <= 8192) chunks.push(t);
+    const trimmed = val.trim();
+    if (trimmed.length >= 16 && trimmed.length <= 8192) chunks.push(trimmed);
   };
 
   try {
@@ -619,7 +708,6 @@ function extractTextsFromPage() {
       }
     }
 
-    // Traverse open shadow roots (Angular / Web Components / Radix / Cloudflare UI).
     const allEls = root.querySelectorAll ? root.querySelectorAll("*") : [];
     const maxScan = Math.min(allEls.length, 600);
     for (let i = 0; i < maxScan; i++) {
@@ -634,7 +722,7 @@ function extractTextsFromPage() {
   if (document.body && typeof document.body.innerText === "string") {
     const bodyText = document.body.innerText.slice(0, 65536);
     const chunkSize = 4096;
-    const stride = 3840; // 256-char overlap ensures keys crossing chunk boundaries are never split
+    const stride = 3840;
     for (let offset = 0; offset < bodyText.length; offset += stride) {
       push(bodyText.slice(offset, offset + chunkSize));
     }
@@ -645,7 +733,7 @@ function extractTextsFromPage() {
 async function scanActiveTab() {
   showAlert("");
   if (!activeTabInfo.tabId) {
-    showAlert("Không xác định được tab đang mở.", "bad");
+    showAlert(t("msg.tabUnknown"), "bad");
     return;
   }
   scanTabBtn.disabled = true;
@@ -669,16 +757,13 @@ async function scanActiveTab() {
     }).map((item) => (detectedEmail && !item.name ? { ...item, name: detectedEmail } : item));
     if (found.length === 0) {
       renderCandidates([]);
-      showAlert(
-        "Chưa thấy key hiển thị trên trang. Nếu cổng ẩn key sau nút Copy, hãy bấm Copy trên trang rồi bấm 'Dán từ Clipboard' ngay bên cạnh.",
-        "warn",
-      );
+      showAlert(t("msg.tabNoKeys"), "warn");
       return;
     }
     renderCandidates(found);
-    showAlert(`Tìm thấy ${found.length} khóa trên tab hiện tại. Bấm 'Lưu & kiểm tra' để gửi về Unified2API.`, "ok");
+    showAlert(t("msg.tabFoundKeys", [found.length]), "ok");
   } catch {
-    showAlert("Không thể đọc nội dung tab này. Hãy copy key trên trang rồi bấm 'Dán từ Clipboard'.", "warn");
+    showAlert(t("msg.tabReadError"), "warn");
   } finally {
     scanTabBtn.disabled = false;
   }
@@ -690,7 +775,7 @@ async function readClipboardAndExtract() {
   try {
     const text = await navigator.clipboard.readText();
     if (!text || !text.trim()) {
-      showAlert("Clipboard đang trống. Hãy bấm Copy key trên trang cổng trước.", "warn");
+      showAlert(t("msg.clipEmpty"), "warn");
       return;
     }
     const found = patterns.extractAllKeysFromText(text, {
@@ -699,8 +784,6 @@ async function readClipboardAndExtract() {
       accountId: activeTabInfo.portal ? activeTabInfo.portal.accountId : "",
     });
     if (found.length === 0) {
-      // If active tab is a known API key portal and clipboard is a single token without spaces,
-      // allow submitting directly under the active portal's provider.
       const trimmed = text.trim();
       if (
         activeTabInfo.portal &&
@@ -718,21 +801,21 @@ async function readClipboardAndExtract() {
             accountId: activeTabInfo.portal.accountId || "",
           },
         ]);
-        showAlert(`Đã đọc token từ Clipboard cho ${activeTabInfo.portal.label}. Bấm 'Lưu & kiểm tra' để gửi.`, "ok");
+        showAlert(t("msg.clipToken", [activeTabInfo.portal.label]), "ok");
         return;
       }
       renderCandidates([]);
-      showAlert("Không nhận diện được định dạng API key / token hợp lệ trong Clipboard.", "warn");
+      showAlert(t("msg.clipInvalid"), "warn");
       return;
     }
     renderCandidates(found);
     if (found.length === 1) {
-      showAlert(`Đã đọc khóa ${found[0].providerLabel} (${found[0].masked}) từ Clipboard. Bấm 'Lưu & kiểm tra' để gửi.`, "ok");
+      showAlert(t("msg.clipFoundOne", [found[0].providerLabel, found[0].masked]), "ok");
     } else {
-      showAlert(`Tìm thấy ${found.length} khóa trong Clipboard. Chọn khóa cần gửi.`, "ok");
+      showAlert(t("msg.clipFoundMany", [found.length]), "ok");
     }
   } catch {
-    showAlert("Trình duyệt từ chối đọc Clipboard. Hãy dán trực tiếp (Ctrl+V) vào ô bên dưới.", "warn");
+    showAlert(t("msg.clipDenied"), "warn");
     quickKeyInput.focus();
   } finally {
     clipboardBtn.disabled = false;
@@ -770,14 +853,16 @@ pairForm.addEventListener("submit", async (ev) => {
       code: pairCodeInput.value,
     });
     if (!res || !res.ok) {
-      showAlert((res && res.message) || "Ghép nối thất bại.", "bad");
+      showAlert((res && res.message) || t("pair.failed"), "bad");
       return;
     }
     pairCodeInput.value = "";
-    const extra = res.claudeSynced
-      ? ` Đã đồng bộ sẵn phiên Claude${res.claudeLabel ? ` (${res.claudeLabel})` : ""}.`
-      : "";
-    showAlert(`Đã kết nối với Unified2API.${extra}`, "ok");
+    const msg = res.claudeSynced
+      ? res.claudeLabel
+        ? t("pair.connectedClaude", [res.claudeLabel])
+        : t("pair.connectedClaudeNoLabel")
+      : t("pair.connected");
+    showAlert(msg, "ok");
     await refreshState(true);
   } finally {
     pairBtn.disabled = false;
@@ -804,6 +889,10 @@ if (codeBuddyOAuthBtn) {
   );
 }
 
+if (viewTabSessions) viewTabSessions.addEventListener("click", () => setActiveViewTab("sessions"));
+if (viewTabPortals) viewTabPortals.addEventListener("click", () => setActiveViewTab("portals"));
+if (viewTabRecent) viewTabRecent.addEventListener("click", () => setActiveViewTab("recent"));
+
 scanTabBtn.addEventListener("click", () => void scanActiveTab());
 clipboardBtn.addEventListener("click", () => void readClipboardAndExtract());
 
@@ -813,10 +902,12 @@ const handleClaudeSyncClick = async (btn) => {
   try {
     const res = await sendBg({ type: "SYNC_CLAUDE_NOW" });
     if (res && res.ok) {
-      const label = res.label ? ` (${res.label})` : "";
-      showAlert(`Đã đồng bộ phiên Claude${label}.`, "ok");
+      showAlert(
+        res.label ? t("msg.syncSuccessClaudeLabel", [res.label]) : t("msg.syncSuccessClaude"),
+        "ok",
+      );
     } else {
-      showAlert((res && res.message) || "Chưa tìm thấy phiên Claude đang đăng nhập.", "warn");
+      showAlert((res && res.message) || t("msg.syncMissClaude"), "warn");
     }
     await refreshState(false);
   } finally {
@@ -846,14 +937,14 @@ const handleGeminiSyncClick = async (btn) => {
       label: geminiLabelInput ? geminiLabelInput.value.trim() : "",
     });
     if (res && res.ok) {
-      const label = res.label ? ` (${res.label})` : "";
+      const base = res.label ? t("msg.syncSuccessGeminiLabel", [res.label]) : t("msg.syncSuccessGemini");
       if (res.warning) {
-        showAlert(`Đã đồng bộ Gemini${label}. ${res.warning}`, "warn");
+        showAlert(`${base} ${res.warning}`, "warn");
       } else {
-        showAlert(`Đã đồng bộ cookie Gemini${label}.`, "ok");
+        showAlert(base, "ok");
       }
     } else {
-      showAlert((res && res.message) || "Chưa tìm thấy phiên gemini.google.com đang đăng nhập.", "warn");
+      showAlert((res && res.message) || t("msg.syncMissGemini"), "warn");
     }
     await refreshState(false);
   } finally {
@@ -884,17 +975,19 @@ const handleChatGPTSyncClick = async (btn) => {
         : null;
     const res = await sendBg({ type: "SYNC_CHATGPT_NOW", tabId });
     if (res && res.ok) {
-      const label = res.label ? ` (${res.label})` : "";
       if (res.verified === false) {
         showAlert(
-          `Đã lưu phiên ChatGPT${label}, nhưng xác thực upstream thất bại: ${res.verify_error || "kiểm tra Cloudflare/proxy"}.`,
+          t("msg.syncVerifyFailChatGPT", [res.label || "ChatGPT", res.verify_error || t("msg.defaultVerifyErr")]),
           "warn",
         );
       } else {
-        showAlert(`Đã đồng bộ phiên ChatGPT${label}.`, "ok");
+        showAlert(
+          res.label ? t("msg.syncSuccessChatGPTLabel", [res.label]) : t("msg.syncSuccessChatGPT"),
+          "ok",
+        );
       }
     } else {
-      showAlert((res && res.message) || "Chưa tìm thấy phiên chatgpt.com đang đăng nhập.", "warn");
+      showAlert((res && res.message) || t("msg.syncMissChatGPT"), "warn");
     }
     await refreshState(false);
   } finally {
@@ -919,17 +1012,19 @@ const handleCodeBuddySyncClick = async (btn) => {
         : null;
     const res = await sendBg({ type: "SYNC_CODEBUDDY_NOW", tabId });
     if (res && res.ok) {
-      const label = res.label ? ` (${res.label})` : "";
       if (res.verified === false) {
         showAlert(
-          `Đã lưu CodeBuddy${label}, nhưng xác thực upstream thất bại: ${res.verify_error || "kiểm tra lại token"}.`,
+          t("msg.syncVerifyFailCodeBuddy", [res.label || "CodeBuddy", res.verify_error || t("msg.defaultVerifyErr")]),
           "warn",
         );
       } else {
-        showAlert(`Đã đồng bộ CodeBuddy${label}.`, "ok");
+        showAlert(
+          res.label ? t("msg.syncSuccessCodeBuddyLabel", [res.label]) : t("msg.syncSuccessCodeBuddy"),
+          "ok",
+        );
       }
     } else {
-      showAlert((res && res.message) || "Chưa tìm thấy phiên CodeBuddy đang đăng nhập.", "warn");
+      showAlert((res && res.message) || t("msg.syncMissCodeBuddy"), "warn");
     }
     await refreshState(false);
   } finally {
@@ -993,7 +1088,7 @@ cfAccountConfirm.addEventListener("click", async () => {
   if (!pendingCfCandidate) return;
   const acc = cfAccountInput.value.trim();
   if (!acc) {
-    showAlert("Vui lòng nhập Cloudflare Account ID.", "warn");
+    showAlert(t("tab.cfRequired"), "warn");
     return;
   }
   cfAccountConfirm.disabled = true;
@@ -1008,7 +1103,7 @@ checkHealthBtn.addEventListener("click", async () => {
   showAlert("");
   await refreshState(true);
   if (currentState && currentState.connectionState === "connected") {
-    showAlert("Kết nối tới Unified2API đang hoạt động bình thường.", "ok");
+    showAlert(t("msg.healthOk"), "ok");
   }
 });
 
@@ -1018,28 +1113,35 @@ disconnectBtn.addEventListener("click", async () => {
   try {
     const res = await sendBg({ type: "DISCONNECT" });
     if (!res || !res.ok) {
-      showAlert(
-        (res && res.message) || "Máy chủ từ chối thu hồi phiên. Hãy thử lại.",
-        "bad",
-      );
+      showAlert((res && res.message) || t("msg.disconnectFailed"), "bad");
       await refreshState(false);
       return;
     }
     hideCloudflareAccountPrompt();
     renderCandidates([]);
     if (res.serverRevoked === false) {
-      showAlert(
-        res.message || "Chỉ mới ngắt cục bộ trên trình duyệt; hãy ngắt thêm trên WebUI.",
-        "warn",
-      );
+      showAlert(res.message || t("msg.disconnectLocalOnly"), "warn");
     } else {
-      showAlert("Đã ngắt kết nối và thu hồi phiên trên Unified2API.", "ok");
+      showAlert(t("msg.disconnectOk"), "ok");
     }
     await refreshState(false);
   } finally {
     disconnectBtn.disabled = false;
   }
 });
+
+if (langBtn) {
+  langBtn.addEventListener("click", async () => {
+    const next = currentLang === "vi" ? "en" : "vi";
+    currentLang = next;
+    applyStaticI18n();
+    showAlert("");
+    if (currentState) {
+      renderState({ ...currentState, lang: next });
+    }
+    await sendBg({ type: "SET_LANG", lang: next });
+  });
+}
 
 themeBtn.addEventListener("click", async () => {
   const prefersDark =
@@ -1052,6 +1154,8 @@ themeBtn.addEventListener("click", async () => {
 });
 
 (async () => {
+  applyStaticI18n();
+  setActiveViewTab("sessions");
   await loadActiveTab();
   await refreshState(false);
   if (currentState && currentState.paired) {

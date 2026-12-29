@@ -219,6 +219,122 @@ func TestBridgeSecurityRejectsNonLoopbackPeerHostOriginBearerAndOversize(t *test
 	}
 }
 
+func TestBridgeHealthAllowsMissingOriginOnSafeLoopbackGetAndSupportsPost(t *testing.T) {
+	srv, _, _, _ := newBridgeTestAdminServer(t, map[ProviderID]http.Handler{
+		"gemini": http.NotFoundHandler(),
+	})
+	h := srv.Handler()
+	cookie, csrf := loginTestAdmin(t, h)
+
+	// Mint pairing code and pair extension
+	req := newLoopbackReq(http.MethodPost, "http://127.0.0.1:8081/api/hub/bridge/pair-code", `{}`)
+	req.AddCookie(cookie)
+	req.Header.Set("X-CSRF-Token", csrf)
+	req.Header.Set("Content-Type", "application/json")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pair-code failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var pc struct {
+		Code string `json:"code"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &pc); err != nil {
+		t.Fatalf("decode pair-code: %v", err)
+	}
+
+	req = newLoopbackReq(http.MethodPost, "http://127.0.0.1:8081/api/hub/bridge/pair", fmt.Sprintf(`{"code":%q,"client_id":"edge-prof-1","extension_version":"2.2.0"}`, pc.Code))
+	req.Header.Set("Origin", testExtOrigin)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("pair failed: %d %s", rec.Code, rec.Body.String())
+	}
+	var paired struct {
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &paired); err != nil {
+		t.Fatalf("decode pair: %v", err)
+	}
+
+	// 1. Chromium MV3 GET /health omits Origin and sends Sec-Fetch-Site: none -> must return 200 without ACAO
+	req = newLoopbackReq(http.MethodGet, "http://127.0.0.1:8081/api/hub/bridge/health", "")
+	req.Header.Set("Authorization", "Bearer "+paired.Token)
+	req.Header.Set("Sec-Fetch-Site", "none")
+	req.Header.Set("Sec-Fetch-Mode", "cors")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET /health without Origin (Sec-Fetch-Site: none) = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if acao := rec.Header().Get("Access-Control-Allow-Origin"); acao != "" {
+		t.Fatalf("GET /health without Origin must not emit ACAO, got %q", acao)
+	}
+
+	// 2. GET /health without Origin and cross-site Sec-Fetch-Site -> must remain 403
+	req = newLoopbackReq(http.MethodGet, "http://127.0.0.1:8081/api/hub/bridge/health", "")
+	req.Header.Set("Authorization", "Bearer "+paired.Token)
+	req.Header.Set("Sec-Fetch-Site", "cross-site")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /health cross-site without Origin = %d, want 403", rec.Code)
+	}
+
+	// 3. GET /health with web Origin -> must remain 403
+	req = newLoopbackReq(http.MethodGet, "http://127.0.0.1:8081/api/hub/bridge/health", "")
+	req.Header.Set("Authorization", "Bearer "+paired.Token)
+	req.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("GET /health with web Origin = %d, want 403", rec.Code)
+	}
+
+	// 4. GET /health with wrong extension Origin -> must remain 401
+	req = newLoopbackReq(http.MethodGet, "http://127.0.0.1:8081/api/hub/bridge/health", "")
+	req.Header.Set("Authorization", "Bearer "+paired.Token)
+	req.Header.Set("Origin", testOtherExtOrigin)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("GET /health with wrong extension Origin = %d, want 401", rec.Code)
+	}
+
+	// 5. POST /health with matching extension Origin -> 200 and echoes ACAO
+	req = newLoopbackReq(http.MethodPost, "http://127.0.0.1:8081/api/hub/bridge/health", "")
+	req.Header.Set("Authorization", "Bearer "+paired.Token)
+	req.Header.Set("Origin", testExtOrigin)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /health with extension Origin = %d %s, want 200", rec.Code, rec.Body.String())
+	}
+	if acao := rec.Header().Get("Access-Control-Allow-Origin"); acao != testExtOrigin {
+		t.Fatalf("POST /health ACAO = %q, want %q", acao, testExtOrigin)
+	}
+
+	// 6. POST /health without Origin -> must remain 403
+	req = newLoopbackReq(http.MethodPost, "http://127.0.0.1:8081/api/hub/bridge/health", "")
+	req.Header.Set("Authorization", "Bearer "+paired.Token)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST /health without Origin = %d, want 403", rec.Code)
+	}
+
+	// 7. POST /sync without Origin -> must remain 403
+	req = newLoopbackReq(http.MethodPost, "http://127.0.0.1:8081/api/hub/bridge/sync", `{}`)
+	req.Header.Set("Authorization", "Bearer "+paired.Token)
+	req.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("POST /sync without Origin = %d, want 403", rec.Code)
+	}
+}
+
 func TestBridgeChallengePollingMultiProfileCoexistenceAndSelfRevoke(t *testing.T) {
 	srv, _, _, dataDir := newBridgeTestAdminServer(t, map[ProviderID]http.Handler{
 		"gemini": http.NotFoundHandler(),
