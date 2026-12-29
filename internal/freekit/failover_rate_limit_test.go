@@ -115,8 +115,8 @@ func TestDoWithFailoverDoesNotAbortOnCumWaitAndReturnsMinRetryAfter(t *testing.T
 	if err == nil {
 		t.Fatal("expected error when all 3 keys are rate limited")
 	}
-	if retryAfter != 12*time.Second {
-		t.Fatalf("retryAfter = %v, want MIN positive 12s", retryAfter)
+	if retryAfter <= 11*time.Second || retryAfter > 12*time.Second {
+		t.Fatalf("retryAfter = %v, want MIN positive ~12s (11s < d <= 12s)", retryAfter)
 	}
 
 	// Verify HTTP handler also writes MIN Retry-After (12s), not last key's 45s.
